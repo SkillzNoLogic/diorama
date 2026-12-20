@@ -20,6 +20,74 @@ struct WinProgram: Codable, Identifiable, Hashable {
     var windowsPath: String { WindowsPath.windows(fromRelative: relativePath) }
 }
 
+/// Wine's own accessory programs. The bundle has them as signed native ARM64 code
+/// (scripts/dll-sets/accessories.txt), every bottle has them in C:\windows\system32, and they
+/// are the only ARM64 programs that run without JIT: the first thing to try in a new bottle.
+struct IncludedProgram: Identifiable, Hashable {
+    /// File name in C:\windows\system32 and in the bundle, e.g. `winemine.exe`.
+    var file: String
+    var name: String
+    var summary: String
+    /// Display for programs that can't use the automatic one (0 = automatic, as in RunOptions).
+    var scale: Double = 0
+    var dpi = 0
+
+    var id: String { file }
+    var relativePath: String { Self.systemFolder + "/" + file }
+
+    static let systemFolder = "windows/system32"
+    /// Where the bundle (WiniOS.app) keeps Wine's ARM64 Windows modules.
+    static let bundleFolder = "wine/lib/wine/aarch64-windows"
+
+    static let all: [IncludedProgram] = [
+        IncludedProgram(file: "notepad.exe", name: "Notepad", summary: "A plain text editor."),
+        IncludedProgram(file: "wordpad.exe", name: "WordPad", summary: "A word processor for formatted text."),
+        // Draws fixed-size bitmaps: at the automatic 200 % on native pixels it would be a
+        // stamp in a corner. One Windows pixel per point instead.
+        IncludedProgram(file: "winemine.exe", name: "Minesweeper", summary: "The classic game. Tap opens a square, a long press flags it.",
+                        scale: 1, dpi: 96),
+        IncludedProgram(file: "winefile.exe", name: "File Manager", summary: "Browse the files on the bottle's drives."),
+        IncludedProgram(file: "regedit.exe", name: "Registry Editor", summary: "View and change this bottle's Windows registry."),
+        IncludedProgram(file: "taskmgr.exe", name: "Task Manager", summary: "See what is running in Windows."),
+        IncludedProgram(file: "winecfg.exe", name: "Wine Configuration", summary: "Windows version, drives and other Wine settings."),
+        IncludedProgram(file: "clock.exe", name: "Clock", summary: "An analogue or digital clock."),
+        IncludedProgram(file: "control.exe", name: "Control Panel", summary: "Wine's control panel."),
+    ]
+
+    /// The lowercased file name if the path (relative to drive_c, either slash, any case) is
+    /// a file directly in C:\windows\system32.
+    static func systemFileName(ofRelativePath relative: String) -> String? {
+        let parts = relative.replacingOccurrences(of: "\\", with: "/").split(separator: "/").map { $0.lowercased() }
+        guard parts.count == 3, parts[0] == "windows", parts[1] == "system32", !parts[2].isEmpty else { return nil }
+        return parts[2]
+    }
+
+    /// The rule for "runs without JIT although it is ARM64": the program is one of Wine's
+    /// own, i.e. it is in C:\windows\system32 and the bundle has a module of the same name.
+    /// `bundleHas` is asked with the lowercased file name (Runtime.bundleHasWindowsProgram).
+    static func isWineOwn(relativePath: String, bundleHas: (String) -> Bool) -> Bool {
+        guard let file = systemFileName(ofRelativePath: relativePath) else { return false }
+        return bundleHas(file)
+    }
+
+    static func entry(forRelativePath relative: String) -> IncludedProgram? {
+        guard let file = systemFileName(ofRelativePath: relative) else { return nil }
+        return all.first { $0.file == file }
+    }
+
+    /// The entries the bundle really has, in the table's order.
+    static func available(bundleHas: (String) -> Bool) -> [IncludedProgram] {
+        all.filter { bundleHas($0.file) }
+    }
+
+    /// Scale and DPI for a run of the program at `relative`: what was asked for (a launch
+    /// argument), else the entry's own display, else automatic (0, 0).
+    static func display(forRelativePath relative: String, scale: Double, dpi: Int) -> (scale: Double, dpi: Int) {
+        guard scale == 0, dpi == 0, let entry = entry(forRelativePath: relative) else { return (scale, dpi) }
+        return (entry.scale, entry.dpi)
+    }
+}
+
 enum WindowsVersion: String, Codable, CaseIterable, Identifiable {
     case win11, win10, win7, winxp
     var id: String { rawValue }

@@ -542,6 +542,68 @@ group("end screen: crash") {
     check(RunRecord.load(from: url) == saved, "a crashed record is saved and loaded")
 }
 
+group("included programs") {
+    let bundle: Set<String> = ["notepad.exe", "winemine.exe", "clock.exe", "kernel32.dll", "winver.exe", "cmd.exe"]
+    func has(_ file: String) -> Bool { bundle.contains(file) }
+
+    // The rule: in C:\windows\system32, and the bundle has a module of that name.
+    check(IncludedProgram.isWineOwn(relativePath: "windows/system32/winemine.exe", bundleHas: has), "an accessory")
+    check(IncludedProgram.isWineOwn(relativePath: "Windows/System32/WineMine.EXE", bundleHas: has)
+        && IncludedProgram.isWineOwn(relativePath: "windows\\system32\\notepad.exe", bundleHas: has), "any case, either slash")
+    check(IncludedProgram.isWineOwn(relativePath: "windows/system32/winver.exe", bundleHas: has)
+        && IncludedProgram.isWineOwn(relativePath: "windows/system32/cmd.exe", bundleHas: has), "also one that is not in the table")
+    check(!IncludedProgram.isWineOwn(relativePath: "windows/system32/wordpad.exe", bundleHas: has), "not in this bundle")
+    check(!IncludedProgram.isWineOwn(relativePath: "Programs/npp/notepad.exe", bundleHas: has)
+        && !IncludedProgram.isWineOwn(relativePath: "windows/notepad.exe", bundleHas: has)
+        && !IncludedProgram.isWineOwn(relativePath: "windows/system32/sub/notepad.exe", bundleHas: has)
+        && !IncludedProgram.isWineOwn(relativePath: "windows/syswow64/notepad.exe", bundleHas: has)
+        && !IncludedProgram.isWineOwn(relativePath: "notepad.exe", bundleHas: has)
+        && !IncludedProgram.isWineOwn(relativePath: "windows/system32", bundleHas: has)
+        && !IncludedProgram.isWineOwn(relativePath: "", bundleHas: has), "an imported program of the same name is not Wine's own")
+    var asked: [String] = []
+    _ = IncludedProgram.isWineOwn(relativePath: "WINDOWS/SYSTEM32/Clock.Exe", bundleHas: { asked.append($0); return true })
+    check(asked == ["clock.exe"], "the bundle is asked with the lowercased file name")
+    // A path as -run-exe gives it.
+    check(WindowsPath.relative(from: "C:\\windows\\system32\\winemine.exe").map { IncludedProgram.isWineOwn(relativePath: $0, bundleHas: has) } == true, "from a Windows path")
+
+    // What that does to "can it run": ARM64 without JIT.
+    func arm64(_ wineOwn: Bool, jit: Bool, signed: Bool) -> Runnability {
+        let pe = PEInfo(machine: .arm64, subsystem: .gui, isDotNet: false)
+        return pe.runnability(jitAttached: jit, signedCode: signed, wineOwn: wineOwn)
+    }
+    check(arm64(true, jit: false, signed: true).isReady && arm64(true, jit: true, signed: true).isReady && arm64(true, jit: true, signed: false).isReady, "Wine's own ARM64: runs without JIT")
+    check(!arm64(true, jit: false, signed: false).canRun, "but not without signed code and without JIT")
+    check(!arm64(false, jit: false, signed: true).canRun && arm64(false, jit: false, signed: true).note.contains("need JIT"), "an imported ARM64 program still needs JIT")
+    check(arm64(false, jit: true, signed: true).canRun && !arm64(false, jit: true, signed: true).isReady, "and keeps its caveat with JIT")
+    let x64 = PEInfo(machine: .x64, subsystem: .gui, isDotNet: false)
+    check(x64.runnability(jitAttached: false, signedCode: true, wineOwn: true) == x64.runnability(jitAttached: false, signedCode: true), "the rule changes nothing for x64")
+
+    // The table.
+    let files = IncludedProgram.all.map(\.file)
+    check(files == ["notepad.exe", "wordpad.exe", "winemine.exe", "winefile.exe", "regedit.exe", "taskmgr.exe", "winecfg.exe", "clock.exe", "control.exe"], "the nine programs, in order")
+    check(!files.contains("winver.exe") && Set(files).count == files.count && files.allSatisfy { $0 == $0.lowercased() && $0.hasSuffix(".exe") }, "no winver, lowercase names")
+    check(IncludedProgram.all.allSatisfy { !$0.name.isEmpty && !$0.summary.isEmpty && !$0.summary.contains("\n") }, "names and one-line descriptions")
+    check(IncludedProgram.entry(forRelativePath: "windows/system32/winemine.exe")?.name == "Minesweeper"
+        && IncludedProgram.entry(forRelativePath: "Windows\\System32\\NOTEPAD.EXE")?.name == "Notepad"
+        && IncludedProgram.entry(forRelativePath: "windows/system32/winver.exe") == nil
+        && IncludedProgram.entry(forRelativePath: "Programs/winemine.exe") == nil, "entry by path")
+    check(IncludedProgram.all.first { $0.file == "winemine.exe" }?.relativePath == "windows/system32/winemine.exe"
+        && WindowsPath.windows(fromRelative: "windows/system32/winemine.exe") == "C:\\windows\\system32\\winemine.exe", "paths")
+    check(IncludedProgram.available(bundleHas: has).map(\.name) == ["Notepad", "Minesweeper", "Clock"], "only what the bundle has, in the table's order")
+    check(IncludedProgram.available(bundleHas: { _ in false }).isEmpty, "a bundle without them: no section")
+
+    // Display: Minesweeper one Windows pixel per point at 96 DPI, the others automatic.
+    func display(_ path: String, _ scale: Double = 0, _ dpi: Int = 0) -> String {
+        let d = IncludedProgram.display(forRelativePath: path, scale: scale, dpi: dpi)
+        return "\(d.scale) \(d.dpi)"
+    }
+    check(display("windows/system32/winemine.exe") == "1.0 96", "Minesweeper's own display")
+    check(display("windows/system32/notepad.exe") == "0.0 0" && display("Programs/npp/notepad++.exe") == "0.0 0", "automatic for the others")
+    check(display("windows/system32/winemine.exe", 2) == "2.0 0" && display("windows/system32/winemine.exe", 0, 144) == "0.0 144"
+        && display("windows/system32/winemine.exe", 3, 192) == "3.0 192", "-wine-scale / -wine-dpi win")
+    check(IncludedProgram.all.filter { $0.scale != 0 || $0.dpi != 0 }.map(\.file) == ["winemine.exe"], "only Minesweeper has an override")
+}
+
 // MARK: on-screen keyboard (Models/KeyboardInput.swift)
 
 group("keyboard: US layout") {

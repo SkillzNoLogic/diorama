@@ -132,4 +132,31 @@ enum Runtime {
     static var isInstalled: Bool { wi_wine_runtime_present() }
     /// The bundle has Wine's own code as signed pages: programs can start without a debugger.
     static var hasSignedCode: Bool { wi_wine_signed_code_present() }
+
+    /// The bundle has Wine's module `file` (lowercase, e.g. "winemine.exe") as ARM64 code.
+    static func bundleHasWindowsProgram(_ file: String) -> Bool {
+        !file.isEmpty && !file.contains("/")
+            && FileManager.default.fileExists(atPath: Bundle.main.bundlePath + "/" + IncludedProgram.bundleFolder + "/" + file)
+    }
+
+    /// Whether a program can start right now. The one place that knows about Wine's own
+    /// programs, which run without JIT although they are ARM64.
+    static func runnability(of pe: PEInfo, relativePath: String, jitAttached: Bool) -> Runnability {
+        pe.runnability(jitAttached: jitAttached, signedCode: hasSignedCode,
+                       wineOwn: IncludedProgram.isWineOwn(relativePath: relativePath, bundleHas: bundleHasWindowsProgram))
+    }
+
+    /// The included programs this bundle has, ready to run (the bottle page's "Included
+    /// programs"). The PE header comes from the bundle's file, so a bottle whose Windows
+    /// files aren't set up yet lists them too. Read once: the bundle doesn't change.
+    static let includedPrograms: [WinProgram] = IncludedProgram.available(bundleHas: bundleHasWindowsProgram).map { entry in
+        let url = URL(fileURLWithPath: Bundle.main.bundlePath).appendingPathComponent(IncludedProgram.bundleFolder)
+            .appendingPathComponent(entry.file)
+        return WinProgram(name: entry.name, relativePath: entry.relativePath, pe: try? PEInfo.read(from: url))
+    }
+
+    static func includedProgram(atRelativePath relative: String) -> WinProgram? {
+        guard let entry = IncludedProgram.entry(forRelativePath: relative) else { return nil }
+        return includedPrograms.first { $0.relativePath == entry.relativePath }
+    }
 }

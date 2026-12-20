@@ -43,7 +43,7 @@ enum RunStarter {
             return "A Windows program already ran in this session. Close WiniOS (swipe it away in the app switcher) and open it again to run another one."
         }
         if let pe = program.pe,
-           case .blocked(let why) = pe.runnability(jitAttached: jit.debuggerAttached, signedCode: Runtime.hasSignedCode) {
+           case .blocked(let why) = Runtime.runnability(of: pe, relativePath: program.relativePath, jitAttached: jit.debuggerAttached) {
             return why
         }
         // Without a debugger Wine starts in its no-JIT mode (signed code + x86 interpreter),
@@ -64,7 +64,9 @@ enum RunStarter {
         let layout = store.layout(for: bottle)
         let exe = layout.unixPath(forRelative: program.relativePath)
         // The prefix may not exist yet (first run): only check the file when it can be there.
-        if layout.prefixIsReady, !FileManager.default.fileExists(atPath: exe.path) {
+        // Wine's own programs come from the bundle; the bottle may only have a stand-in file.
+        let wineOwn = IncludedProgram.isWineOwn(relativePath: program.relativePath, bundleHas: Runtime.bundleHasWindowsProgram)
+        if !wineOwn, layout.prefixIsReady, !FileManager.default.fileExists(atPath: exe.path) {
             return "\(program.windowsPath) is no longer in this bottle."
         }
         let arguments = options.arguments ?? ArgumentSplitter.split(program.arguments ?? "")
@@ -93,10 +95,14 @@ enum RunStarter {
         request.jitMode = options.jitMode
         request.jitReserveMB = options.jitReserveMB
         request.serverDebug = options.serverDebug
-        request.scale = options.scale
-        request.dpi = options.dpi
+        // An included program with a display of its own (Minesweeper) gets it unless the
+        // caller asked for one.
+        let display = IncludedProgram.display(forRelativePath: program.relativePath, scale: options.scale, dpi: options.dpi)
+        request.scale = display.scale
+        request.dpi = display.dpi
         request.preparePrefix = true
-        request.workingDirectory = exe.deletingLastPathComponent().path
+        // An accessory starts on C:\ rather than in system32 (its Open dialog begins there).
+        request.workingDirectory = wineOwn ? layout.driveC.path : exe.deletingLastPathComponent().path
         request.screen = screen
         request.record = record
         request.title = program.name

@@ -19,3 +19,18 @@ run at full speed with **no JIT and no debugger**. Everything they import was al
 | winemine.exe (Minesweeper) | 0.02 s | draws fixed-size bitmaps: a 172 x 210 pixel window at any DPI, so it wants a 1 pixel per point desktop |
 
 They are the only ARM64 programs that run without JIT (imported ARM64 programs are not signed).
+
+## From a bottle
+
+The bottle page lists them under "Included programs" (Notepad, WordPad, Minesweeper, File Manager,
+Registry Editor, Task Manager, Wine Configuration, Clock, Control Panel). An ARM64 program in
+`C:\windows\system32` whose file is also in the bundle does not need JIT; imported ARM64 programs
+still do. Minesweeper runs on a 1 pixel per point desktop (402 x 778 on the phone), the others on
+the automatic native / 200 % one.
+
+Verified on the phone with no debugger (2026-12-21):
+
+| Command | Result |
+|---|---|
+| `-run-bottle=tools '-run-exe=C:\windows\system32\winemine.exe' '-wine-tap=40,120@4;80,160@5;120,200@6'` | window in 0.01 s, the three taps uncover cells, timer counts |
+| `-run-bottle=tools '-run-exe=C:\windows\system32\notepad.exe' '-wine-type=...@5'` | maximized at 1206 x 2334, typed text shown |

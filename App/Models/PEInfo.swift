@@ -135,13 +135,19 @@ enum Runnability: Equatable {
         if case .blocked = self { return false }
         return true
     }
+    var isReady: Bool {
+        if case .ready = self { return true }
+        return false
+    }
 }
 
 extension PEInfo {
     /// `jitAttached`: a debugger is attached now (JIT). `signedCode`: the bundle has Wine's
     /// modules as signed code, which is what a run without a debugger uses
-    /// (docs/m3/signed-dlls.md). Mirrors wi_wine.c setup_jit().
-    func runnability(jitAttached: Bool, signedCode: Bool) -> Runnability {
+    /// (docs/m3/signed-dlls.md). Mirrors wi_wine.c setup_jit(). `wineOwn`: the program is one
+    /// of Wine's own in C:\windows\system32 with its code in the bundle
+    /// (IncludedProgram.isWineOwn): signed native code, so no JIT is needed.
+    func runnability(jitAttached: Bool, signedCode: Bool, wineOwn: Bool = false) -> Runnability {
         if isDLL { return .blocked("A library (DLL), not a program.") }
         switch machine {
         case .unknown:
@@ -154,6 +160,10 @@ extension PEInfo {
             if signedCode { return .warning("No JIT right now: runs in the Box64 interpreter, which is slow.") }
             return .blocked("Needs JIT, and this build has no signed Wine code to run without it.")
         case .arm64, .arm64ec:
+            if wineOwn {
+                if signedCode || jitAttached { return .ready("Comes with WiniOS: runs at full speed, no JIT needed.") }
+                return .blocked("Needs JIT, and this build has no signed Wine code to run without it.")
+            }
             if !jitAttached { return .blocked("ARM64 programs need JIT. Enable it on the JIT screen first.") }
             return .warning("ARM64 program: only programs that leave register x18 alone work on iOS.")
         }

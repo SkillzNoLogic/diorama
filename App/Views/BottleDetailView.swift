@@ -34,6 +34,7 @@ struct BottleDetailView: View {
                 LastRunSection(bottle: bottle, record: record)
             }
             programsSection
+            includedSection
             foldersSection
             screenSection
             bottleSection
@@ -107,6 +108,36 @@ struct BottleDetailView: View {
         }
     }
 
+    /// Wine's own accessories that this build has: nothing to import, no JIT needed.
+    @ViewBuilder private var includedSection: some View {
+        let programs = Runtime.includedPrograms
+        if !programs.isEmpty {
+            Section {
+                ForEach(programs) { program in
+                    let state = program.pe.map { Runtime.runnability(of: $0, relativePath: program.relativePath, jitAttached: jit.debuggerAttached) }
+                    HStack {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(program.name).font(.headline)
+                            if let entry = IncludedProgram.entry(forRelativePath: program.relativePath) {
+                                Text(entry.summary).font(.caption).foregroundStyle(.secondary)
+                            }
+                            // Only when something is in the way: "runs at full speed" is the caption's job.
+                            if let state, !state.isReady { RunnabilityLabel(state: state) }
+                        }
+                        Spacer()
+                        Button("Run") { run(program) }
+                            .buttonStyle(.bordered)
+                            .disabled(state?.canRun == false)
+                    }
+                }
+            } header: {
+                Text("Included programs")
+            } footer: {
+                Text("These come with WiniOS and run at full speed without JIT.")
+            }
+        }
+    }
+
     private var programsSection: some View {
         Section {
             if bottle.programs.isEmpty {
@@ -114,7 +145,7 @@ struct BottleDetailView: View {
                     .foregroundStyle(.secondary)
             }
             ForEach(bottle.programs) { program in
-                let state = program.pe?.runnability(jitAttached: jit.debuggerAttached, signedCode: Runtime.hasSignedCode)
+                let state = program.pe.map { Runtime.runnability(of: $0, relativePath: program.relativePath, jitAttached: jit.debuggerAttached) }
                 HStack {
                     VStack(alignment: .leading, spacing: 4) {
                         Text(program.name).font(.headline)

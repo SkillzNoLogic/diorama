@@ -122,7 +122,10 @@ enum RunHook {
             }
             relativeExe = suggested[0].relativePath
         }
-        guard let program = onMain({ BottleStore.shared.program(atRelativePath: relativeExe, inBottle: bottle.id) }) else {
+        // One of the included programs (C:\windows\system32\winemine.exe ...) is taken from the
+        // table, as the bottle page does; anything else has to be a program file in the bottle.
+        guard let program = Runtime.includedProgram(atRelativePath: relativeExe)
+                ?? onMain({ BottleStore.shared.program(atRelativePath: relativeExe, inBottle: bottle.id) }) else {
             log("RESULT run: \(WindowsPath.windows(fromRelative: relativeExe)) is not in the bottle, or not a Windows program")
             return
         }
@@ -162,6 +165,10 @@ enum RunHook {
         if let obstacle = onMain({ RunStarter.start(program, in: bottle, options: options) }) {
             log("RESULT run: can't start: \(obstacle)")
             return
+        }
+        let display = IncludedProgram.display(forRelativePath: program.relativePath, scale: options.scale, dpi: options.dpi)
+        if display.scale != options.scale || display.dpi != options.dpi {
+            log("run: \(program.name) has its own display: scale \(display.scale), \(display.dpi) DPI (-wine-scale= / -wine-dpi= override it)")
         }
         log("run: started \(program.windowsPath) \(arguments) in \"\(bottle.name)\" (jit \(jit), screen \(screen.text), "
             + "WINEDEBUG=\(options.winedebug ?? RunStarter.defaultWinedebug)); log Documents/wine.log")
