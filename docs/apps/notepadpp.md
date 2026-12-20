@@ -49,3 +49,20 @@ scripts/device-jit-test.sh $U $B -wine-hello -wine-fresh -wine-gui -wine-scale=2
 
 Abnormal ends go through `_exit()`, which skips the app's exit handlers: ntdll now writes
 `winios: Windows process terminated, status 0x...` to the log first (`patches/wine/apps/0003`).
+
+## From a bottle (the app's own flow), 2026-12-20
+
+```sh
+scripts/device-jit-test.sh $U $B [--no-debugger] -run-bottle=npp -import-from-documents=npp \
+  -run-exe='Programs\npp\notepad++.exe' '-run-args=C:\Programs\npp\langs.model.xml' \
+  -run-screen=fit-landscape -wine-scale=2 -wine-shot=10
+```
+
+| Run | Result |
+|---|---|
+| lldb, 1024x768 | bottle created (0.56 s), 228 files imported (0.07 s), window up in landscape |
+| no debugger, fit-landscape (1500x764) | first window 0.43 to 0.46 s after the driver starts; the 585 KB `langs.model.xml` is open with syntax colouring by the 2 s screenshot |
+| no debugger, switch to Settings for 15 s and back | iOS suspends the app, it resumes intact, keys still arrive |
+
+Known: when Notepad++ restores a saved window size that fits the desktop it is not maximized
+(`WINIOS_AUTO_MAXIMIZE=1` forces it).

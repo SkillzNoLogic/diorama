@@ -1,0 +1,61 @@
+From 26a7b59ccf8ad54572dd4cfefa99909ea3e7c7e5 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Sun, 20 Dec 2026 23:34:18 +1100
+Subject: [PATCH 4/4] wineuikit.drv: Accept text from an on-screen keyboard
+ (WINIOS_KEY_UNICODE).
+
+---
+ dlls/wineuikit.drv/window.c   | 13 +++++++++++--
+ include/wine/winios_display.h |  5 ++++-
+ 2 files changed, 15 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/wineuikit.drv/window.c b/dlls/wineuikit.drv/window.c
+index e14dc4c..556f8e0 100644
+--- a/dlls/wineuikit.drv/window.c
++++ b/dlls/wineuikit.drv/window.c
+@@ -620,8 +620,17 @@ static void process_event( const struct host_event *event )
+ 
+     case EVENT_KEY:
+         input.type       = INPUT_KEYBOARD;
+-        input.ki.wScan   = event->data & 0xff;
+-        input.ki.dwFlags = KEYEVENTF_SCANCODE;
++        if (event->flags & WINIOS_KEY_UNICODE)
++        {
++            /* text from an on-screen keyboard: no key, just the character (VK_PACKET -> WM_CHAR) */
++            input.ki.wScan   = event->data & 0xffff;
++            input.ki.dwFlags = KEYEVENTF_UNICODE;
++        }
++        else
++        {
++            input.ki.wScan   = event->data & 0xff;
++            input.ki.dwFlags = KEYEVENTF_SCANCODE;
++        }
+         if (event->flags & WINIOS_KEY_UP) input.ki.dwFlags |= KEYEVENTF_KEYUP;
+         if (event->flags & WINIOS_KEY_EXTENDED) input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
+         TRACE( "key scan %#x flags %#x\n", input.ki.wScan, (int)input.ki.dwFlags );
+diff --git a/include/wine/winios_display.h b/include/wine/winios_display.h
+index 3652c5f..0f5eed8 100644
+--- a/include/wine/winios_display.h
++++ b/include/wine/winios_display.h
+@@ -85,6 +85,8 @@ struct winios_display_host
+ /* key event flags */
+ #define WINIOS_KEY_UP              0x0001
+ #define WINIOS_KEY_EXTENDED        0x0002   /* scancode has the 0xE0 prefix */
++#define WINIOS_KEY_UNICODE         0x0004   /* scancode is a UTF-16 code unit, not a key: the focus window
++                                             * gets it as WM_CHAR (text from an on-screen keyboard) */
+ 
+ /* Functions exported by wineuikit.so. The event functions may be called from any thread
+  * (normally the app's main thread); events are queued and delivered by the Windows
+@@ -94,7 +96,8 @@ struct winios_display_host
+ extern WINIOS_DISPLAY_API int __wine_uikit_set_host( const struct winios_display_host *host );
+ /* x, y: desktop pixel coordinates. */
+ extern WINIOS_DISPLAY_API int __wine_uikit_pointer_event( int x, int y, unsigned int flags, int wheel );
+-/* scancode: PC keyboard scan code set 1 (make code, without the 0xE0 prefix). */
++/* scancode: PC keyboard scan code set 1 (make code, without the 0xE0 prefix), or a UTF-16 code
++ * unit with WINIOS_KEY_UNICODE. */
+ extern WINIOS_DISPLAY_API int __wine_uikit_key_event( unsigned int scancode, unsigned int flags );
+ /* Nonzero once the Windows desktop exists and events are delivered. */
+ extern WINIOS_DISPLAY_API int __wine_uikit_is_running(void);
+-- 
+2.54.0 (Apple Git-157)
+

@@ -87,6 +87,8 @@ struct winios_display_host
 /* key event flags */
 #define WINIOS_KEY_UP              0x0001
 #define WINIOS_KEY_EXTENDED        0x0002   /* scancode has the 0xE0 prefix */
+#define WINIOS_KEY_UNICODE         0x0004   /* scancode is a UTF-16 code unit, not a key: the focus window
+                                             * gets it as WM_CHAR (text from an on-screen keyboard) */
 
 /* Functions exported by wineuikit.so. The event functions may be called from any thread
  * (normally the app's main thread); events are queued and delivered by the Windows
@@ -96,7 +98,8 @@ struct winios_display_host
 extern WINIOS_DISPLAY_API int __wine_uikit_set_host( const struct winios_display_host *host );
 /* x, y: desktop pixel coordinates. */
 extern WINIOS_DISPLAY_API int __wine_uikit_pointer_event( int x, int y, unsigned int flags, int wheel );
-/* scancode: PC keyboard scan code set 1 (make code, without the 0xE0 prefix). */
+/* scancode: PC keyboard scan code set 1 (make code, without the 0xE0 prefix), or a UTF-16 code
+ * unit with WINIOS_KEY_UNICODE. */
 extern WINIOS_DISPLAY_API int __wine_uikit_key_event( unsigned int scancode, unsigned int flags );
 /* Nonzero once the Windows desktop exists and events are delivered. */
 extern WINIOS_DISPLAY_API int __wine_uikit_is_running(void);

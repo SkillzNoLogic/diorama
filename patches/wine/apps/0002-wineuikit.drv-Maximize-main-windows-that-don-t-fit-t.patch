@@ -1,7 +1,7 @@
 From c144c8803569414db582418dfb25b0b2877b848d Mon Sep 17 00:00:00 2001
 From: WiniOS <noreply@winios.invalid>
 Date: Sun, 20 Dec 2026 22:29:54 +1100
-Subject: [PATCH 2/3] wineuikit.drv: Maximize main windows that don't fit the
+Subject: [PATCH 2/4] wineuikit.drv: Maximize main windows that don't fit the
  desktop, report the first window.
 
 WINIOS_AUTO_MAXIMIZE=0 turns it off, =1 maximizes every resizable main window.

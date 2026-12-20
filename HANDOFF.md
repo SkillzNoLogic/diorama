@@ -14,9 +14,14 @@ team for dev). Repo: https://github.com/SkillzNoLogic/winios (private, branch `m
   screen with taps and keys reaching them; fonts work (bundled + iOS system fonts); ARM64 and
   x86-64 (interpreter) programs, console and windowed, run with **no debugger at all** from
   signed DLL code. Wine branch `winios/m3`. Not run yet: Part 2 (StikDebug in-app, real finger).
-- **Now (night of 2026-12-20):** target program is Notepad++ portable x64
-  (`build/apps/npp`, downloaded, not in git); work on the DLL set it needs, raw performance,
-  and the app's import/run flow.
+- **Real programs run (night of 2026-12-20):** Notepad++ 8.9.9.1 x64 and PuTTY x64 run on the
+  phone, with JIT (lldb) and with no debugger (Box64 interpreter): `docs/apps/`. The app flow is
+  real: a bottle owns a prefix made from the template, a program (exe, folder or zip) is
+  imported into `C:\Programs\<name>`, Run starts it in the desktop view, the next app start
+  shows what happened (`App/RunHook.swift` drives the same path from the Mac). Wine branch
+  `winios/apps` (= `winios/m3` + `patches/wine/apps`). Device numbers: `docs/perf/results.md`
+  (dynarec 46 % of native, interpreter 5 %; JIT cache starts at 8 MB and grows).
+  IPA for Sideloadly: 76 MB.
 
 ## Read in this order
 1. `docs/ROADMAP.md`: milestones and status
@@ -69,15 +74,21 @@ first in PATH (scripts handle it). The current `vendor/` checkouts already have 
   profile trusted. Free Personal Team `46656N78RW` → bundle id `dev.winios.app.46656N78RW`
   (entitlements `App/Resources/WiniOS-FreeTeam.entitlements`; extended-VA isn't allowed on free teams).
 - Build + install: `scripts/device-build.sh 00008160-001529522180000A 46656N78RW`
-- Run x64 hello: `scripts/device-jit-test.sh 00008160-001529522180000A dev.winios.app.46656N78RW -wine-hello -wine-fresh -wine-jit-mb=8 -wine-exe=hello-x86_64.exe`
-  → output in `build/wine.log`.
+- Stage everything first: `scripts/stage-all.sh --x64 --apps` (Wine runtime with the desktop-app DLL
+  set, fonts, signed code), then build + install.
+- Run x64 hello: `scripts/device-jit-test.sh 00008160-001529522180000A dev.winios.app.46656N78RW -wine-hello -wine-fresh -wine-exe=hello-x86_64.exe`
+  → output in `build/wine.log`. Add `--no-debugger` right after the bundle id for the no-JIT mode.
+- Run a program in a bottle as the UI would (`docs/apps/notepadpp.md`):
+  `... -run-bottle=npp -import-from-documents=npp -run-exe='Programs\npp\notepad++.exe' -run-screen=fit-landscape -wine-shot=10`
+- In zsh keep argument lists in arrays (`P=(-wine-hello -wine-fresh)`): a plain `$P` string is passed
+  as one argument and the app silently ignores it.
 - Gotchas:
   - lldb misses the attach in ~1 of 10 runs: check the log says `jit attached`, else retry.
   - The phone must be unlocked (Auto-Lock: Never while testing).
   - Mac lldb sometimes segfaults; the script retries.
   - Only one agent may use the phone at a time.
 - Sideloadly IPA: `scripts/package-ipa.sh` → `build/WiniOS.ipa`.
-- StikDebug on-device JIT is **not yet tested** (needs the user to install and pair StikDebug).
+- StikDebug 3.4.0 is installed and attaches to WiniOS; the JIT protocol through it is **not yet tested** (needs the user at the phone).
 
 ## Working conventions (the user's preferences)
 - **Name every sub-agent after its job** (e.g. Display-Driver, Font-Builder) and report by that name.
@@ -89,26 +100,27 @@ first in PATH (scripts handle it). The current `vendor/` checkouts already have 
 - Agents must not edit `docs/ROADMAP.md` / `docs/ARCHITECTURE.md`; the coordinator updates them.
 - Explain plans briefly before big new phases; keep reports short with tables.
 
-## Next: M3 plan (was about to start)
-1. **Display-Driver** (device owner): new Wine user driver `wineuikit.drv`, modelled on
-   `dlls/wineandroid.drv` / win32u window surfaces. **Virtual desktop** composited into one
-   buffer shown in a UIView. Input: touch → mouse (tap/long-press/drag), hardware keyboard.
-   The explorer.exe `/desktop` and rpcss functionality must run **in-process** (no child
-   processes). Branch `winios/m3-display` from `winios/m2-integrate`; patches →
-   `patches/wine/m3-display/`. Target: `tests/pe-hello/build/hello-gui-x86_64.exe` (MessageBox)
-   visible on device, then clicks reach it. Docs: `docs/m3/display-driver.md`.
-2. **Font-Builder** (no device): FreeType for iOS (bundle-signed dylib or static in
-   win32u.so), Wine's fonts, iOS system fonts via CoreText if readable from the sandbox,
-   else bundled open fonts + registry substitutes (Arial, Tahoma, Segoe UI, …) merged into
-   the prefix template. Branch `winios/m3-fonts` (worktree `vendor/wine-fonts-wt`).
-   Docs: `docs/m3/fonts.md`.
-3. Then: **Signed-DLLs** (ship Wine's PE code as signed pages, so no priming and a debugger
-   detach becomes possible), **StikDebug** on-device test (needs the user), the
-   no-debugger interpreter mode, and per-app JIT pool sizing / lazy priming.
+## Next
+1. **With the user at the phone** (not done yet): `docs/m3/device-test-plan.md` Part 2 (StikDebug
+   from inside the app, its priming speed, a real finger on a window), the bottle UI by hand
+   (create, import from Files, Run, come back), the on-screen keyboard.
+2. **Input design** (the user wants to discuss it): touch-to-mouse modes, on-screen keyboard and
+   key bar, pointer speed, zoom and pan of the desktop.
+3. **Interpreter speed**: the no-debugger mode is the default experience without StikDebug and
+   runs CPU-bound x86-64 code at about 1 % of native (`docs/perf/results.md`); ideas in
+   `docs/IDEAS.md`.
+4. **More programs**: stage the DLL set per need (`scripts/dll-closure.py`, `scripts/dll-sets/apps.txt`),
+   then M4 (Direct3D through DXVK/DXMT + MoltenVK, audio, controllers) and M5 (child processes,
+   installers).
 
 ## Open issues to remember
 - One Windows process per app; a program's `exit()` ends the app; child processes unsupported.
 - wineboot can't run on device (the template replaces it); explorer/rpcss launches are pending (M3/M5).
 - box64ec fault paths (self-modifying code, KUSER fallback, alignment) are untested on device.
-- JIT pool priming dominates startup (32 MB ≈ 2.3 s over USB lldb).
+- JIT cache: 8 MB primed before start (0.36 s over USB lldb, `pair` mode), grows in 8 MB chunks to
+  256 MB; every grow stops all threads for 0.2 to 0.4 s. Box64 has no eviction when the cache is full.
+- An existing bottle keeps what its prefix had when it was created; only `box64ec.dll` is refreshed
+  from the bundle at every launch. A changed prefix template does not reach old bottles.
+- Bottle "Windows version" setting is not applied to the registry (template says Windows 10).
+- Wine's file dialogs show a "/" entry (the iOS sandbox root as seen by the unixfs shell folder).
 - Mixed code+data 16 KB pages use store emulation in ntdll (`unix/winios_store.c`), which is slow under a debugger.
