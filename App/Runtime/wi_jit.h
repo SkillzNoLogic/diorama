@@ -40,13 +40,30 @@ typedef struct {
 } wi_jit_block;
 
 typedef struct {
-    size_t reserve;      // bytes of code cache (rounded up to 16 KB). Required.
-    size_t prime_chunk;  // 0 = prepare everything during init (eager).
-                         // >0 = prepare lazily, this many bytes at a time, as
-                         // allocations reach them (needs the debugger to stay
-                         // attached until wi_jit_detach).
+    size_t reserve;      // address range reserved for the code cache: the most it can
+                         // ever hold (rounded up to 16 KB). Required.
+    size_t prime_chunk;  // 0 = fixed pool: all of `reserve` is prepared during init.
+                         // >0 = growing pool: prepared this many bytes at a time, as
+                         // allocations need them (the debugger must stay attached;
+                         // after wi_jit_detach the pool stops growing).
     void  *base_hint;    // preferred address of the r-x region, or NULL
+    // ---- growing pools only (prime_chunk > 0); 0 / NULL / false = default ----
+    size_t initial;      // bytes prepared during init (0 = one prime_chunk)
+    size_t low_water;    // prime ahead: when less prepared room than this is left
+                         // behind the last allocation, a helper thread prepares the
+                         // next chunk, so allocating threads only wait when the pool
+                         // really runs dry. 0 = no helper thread: chunks are prepared
+                         // by the thread whose allocation needs them.
+    void  *rw_hint;      // preferred address of the RW alias (WI_JIT_RW_HIGH keeps it
+                         // out of the scarce range below 64 GB), or NULL
+    bool   reclaim_idle; // MADV_FREE_REUSABLE whole pages of freed blocks, so they
+                         // leave the memory footprint until they are allocated again
 } wi_jit_options;
+
+/// rw_hint that puts the RW alias in the app's high address range (iOS: free
+/// space is 0x70_0000_0000-0x80_0000_0000 there). Only r-x memory has to be below
+/// 64 GB, and that range is small (about 2 GB, shared with all native code).
+#define WI_JIT_RW_HIGH ((void *)0x7800000000ull)
 
 /// Status of the debugger/JIT environment, for UI and logs.
 typedef struct {
@@ -55,15 +72,44 @@ typedef struct {
     bool server_extensions;  // the debugger is WiniOS's lldb server (not stock StikDebug)
     bool initialized;        // wi_jit_init succeeded
     bool detached;           // wi_jit_detach was called
-    size_t reserve, primed, used;
+    size_t reserve, primed, used;   // code cache: address range, prepared bytes, allocated bytes
     double prime_seconds;    // total time spent waiting for the debugger to prepare pages
+                             // (code cache and wi_jit_make_executable_at)
+    // ---- growth of the code cache ----
+    size_t initial, chunk, low_water;  // as configured (chunk 0 = fixed pool)
+    size_t peak_used;        // highest `used` so far
+    size_t reusable;         // bytes of freed blocks currently marked MADV_FREE_REUSABLE
+    double init_seconds;     // wi_jit_init: preparing the first `initial` bytes
+    unsigned grows;          // chunks prepared after init
+    unsigned grows_blocking; // ... of those, by an allocation that could not be served without it
+    unsigned grow_failures;  // preparations that failed (debugger gone, ...)
+    double grow_seconds;     // time those `grows` took in total, and the longest one
+    double grow_max_seconds;
+    unsigned alloc_waits;    // allocations that had to wait for a chunk
+    double alloc_wait_seconds;
+    // ---- wi_jit_make_executable_at ----
+    size_t fixed_bytes;      // bytes prepared at fixed addresses so far
+    double fixed_seconds;
+    void *rx_base, *rw_base; // the two views of the code cache
 } wi_jit_status;
 
-/// Reserves `reserve` bytes of code cache (eager priming). NULL on success,
-/// otherwise an error message (static storage, also in wi_jit_error()).
+/// Reserves `reserve` bytes of code cache and prepares all of it (fixed pool).
+/// NULL on success, otherwise an error message (static storage, also in
+/// wi_jit_error()).
 const char *wi_jit_init(size_t reserve);
+/// Fixed or growing pool, see wi_jit_options. A growing pool reserves the
+/// address range for `reserve` bytes (if that much is not free below 64 GB it
+/// takes half, a quarter, ... but never less than `initial`), prepares `initial`
+/// bytes, and prepares more in `prime_chunk` steps while a debugger is attached:
+/// ahead of need on a helper thread ("wi_jit primer") when `low_water` is set,
+/// and in the allocating thread when an allocation does not fit otherwise.
+/// Blocks are placed address-ordered first-fit over the whole range, so freed
+/// blocks are used again before the pool grows.
 const char *wi_jit_init_ex(const wi_jit_options *opts);
 bool wi_jit_is_initialized(void);
+/// Waits until no chunk is being prepared and none is due (growing pools: the
+/// primer thread has caught up). For tests and measurements.
+void wi_jit_settle(void);
 /// Gives the code cache back: every block from wi_jit_alloc becomes invalid, and
 /// wi_jit_init can be called again (the prime time in the status starts at 0).
 /// Ranges from wi_jit_make_executable_at are not affected. For the diagnostics
@@ -100,13 +146,31 @@ void *wi_jit_make_executable_at(void *addr, size_t len);
 /// stays (unmap it yourself). Returns false if the range is unknown.
 bool wi_jit_release_alias(void *addr);
 
-/// Lazily-primed mode: prepares everything not yet prepared (if prime_rest),
-/// then tells the debugger to detach (StikDebug: script ends, debugger leaves;
-/// signals then no longer go through the debugger). Afterwards no new memory
-/// can be made executable until a debugger attaches again.
+/// Prepares everything of the code cache not yet prepared (if prime_rest: for a
+/// growing pool that is all of `reserve`, so size it for that), then tells the
+/// debugger to detach (StikDebug: script ends, debugger leaves; signals then no
+/// longer go through the debugger). Afterwards no new memory can be made
+/// executable: the pool keeps serving what is prepared and stops growing.
 bool wi_jit_detach(bool prime_rest);
 
 wi_jit_status wi_jit_get_status(void);
+/// One line for logs: prepared / used / peak, grows and the time they took.
+/// Never blocks for long (safe in an atexit handler). Returns the length.
+size_t wi_jit_status_line(char *buf, size_t len);
+/// Gets one line per event of the code cache (init, every grow, the first
+/// failure of a kind). Called on the thread the event happens on, possibly a
+/// Wine thread inside ntdll's virtual memory lock: only write() it somewhere,
+/// and call nothing of wi_jit from it.
+void wi_jit_set_log(void (*log)(const char *line));
+
+/// How the debugger writes when it prepares pages. Only WiniOS's lldb server
+/// (scripts/lldb_wait_attach.py) has a choice; stock StikDebug always does
+/// "byte". Returns false (wi_jit_error()) if the debugger is not that server or
+/// does not know the mode. Modes: "byte" (one 1-byte write per page, the
+/// default), "pair" (one 2-byte write across every second page boundary),
+/// "byte-raw" / "pair-raw" (the same writes sent as raw packets, skipping
+/// lldb's memory layer), "zero" (bulk zero writes).
+bool wi_jit_set_prime_mode(const char *mode);
 /// Last error message on this thread ("" if none).
 const char *wi_jit_error(void);
 
@@ -132,6 +196,8 @@ uint64_t wi_jit_dbg_ping(void);
 #define WI_JIT_CMD_PING    0x57490000u /* WiniOS lldb server only */
 #define WI_JIT_CMD_ALLOC   0x57490001u /* x0 = size, x1 = perms(rwx bits 1/2/4) -> addr */
 #define WI_JIT_CMD_COPY    0x57490002u /* x0 = dst, x1 = src, x2 = len -> 1/0 */
+#define WI_JIT_CMD_PRIME_MODE 0x57490003u /* x0 = mode index -> WI_JIT_PRIME_MODE_REPLY + index */
+#define WI_JIT_PRIME_MODE_REPLY 0x57490100ull
 
 /// Raw trap: brk #0xf00d with x16 = cmd, x0..x2 = args. Returns x0.
 uint64_t wi_jit_trap(uint64_t cmd, uint64_t a0, uint64_t a1, uint64_t a2);

@@ -1,0 +1,17 @@
+# perfgui-aarch64: Mac host Wine (Apple M2 Pro), native, 2026-12-20 22:28, wall 4.1 s, exit 0. Sanity check only: NOT comparable with the device.
+[perf] gui arch aarch64 ptr 64 qpf 10000000
+[perf] fillrect_mem 1792630.9 calls/s
+[perf] textout_mem 892933.7 calls/s
+[perf] shapes_mem 13278.1 calls/s
+[perf] bitblt_mem_mem 216640.1 calls/s
+[perf] fillrect_win 1727501.0 calls/s
+[perf] textout_win 869052.2 calls/s
+[perf] bitblt_mem_win 145752.6 calls/s
+[perf] paint_roundtrip 5529.4 paints/s
+[perf] postmessage_peek 18839.4 msgs/s
+[perf] sendmessage 5232417.4 msgs/s
+[perf] getdc_release 959310.5 pairs/s
+[perf] brush_create_delete 13501486.7 pairs/s
+[perf] window_create_destroy 876.0 pairs/s
+[perf] total 3.96 s
+[perf] done

@@ -94,6 +94,7 @@ App side (`wi_jit.h`): `brk #0xf00d` with x16 = command, exactly as universal.js
 | 1 prepare | StikDebug + our lldb | all priming (`wi_jit_init`, lazy chunks, `wi_jit_make_executable_at`) |
 | 0x57490000 ping | our lldb only | returns 0x57494E494F53 ("WINIOS"); stock StikDebug returns 0 |
 | 0x57490001 alloc / 0x57490002 copy | our lldb only | used only by the M0/M1 spikes (`wi_dbg_alloc/copy`) |
+| 0x57490003 prime mode | our lldb only | x0 = index into byte, zero, pair, byte-raw, pair-raw; returns 0x57490100 + index (`wi_jit_set_prime_mode`, `docs/perf/jit-pool.md` section 4). Stock StikDebug leaves x0 alone, which the app reports as "not known" |
 
 The old `brk #0xf00d` (x0 = size, x1 = perms) collided with universal.js, so it was replaced.
 `brk #0xf00e` is no longer emitted; the lldb server still accepts it.
@@ -102,6 +103,11 @@ The old `brk #0xf00d` (x0 = size, x1 = perms) collided with universal.js, so it 
 every page start, like StikDebug; `jit_serve --prime=zero` (or `PRIME=zero` for
 `device-jit-test.sh`) uses one bulk zero write instead. On detach it calls `proc.Detach()`,
 and `device-jit-test.sh` then waits for the app to log `done`.
+
+Added 2026-12-20 (Mac-tested only, see `docs/perf/jit-pool.md`): `--prime=pair|byte-raw|pair-raw`
+(fewer packets per page; default still `byte`); when several threads are reported in one stop,
+`jit_serve` serves the one that is on the `brk` instead of the first one with a stop reason; and
+it writes x0 before it moves the pc.
 
 ### 2.1 New finding: only never-touched pages can be made runnable
 
@@ -126,7 +132,8 @@ cache costs 64 MB of real memory as soon as it is primed. Lazy priming avoids th
 
 ```c
 const char  *wi_jit_init(size_t reserve);                 // NULL = ok, else error text
-const char  *wi_jit_init_ex(const wi_jit_options *);      // .reserve, .prime_chunk (0 = eager), .base_hint
+const char  *wi_jit_init_ex(const wi_jit_options *);      // .reserve, .prime_chunk (0 = eager), .base_hint,
+                                                          // .initial, .low_water, .rw_hint, .reclaim_idle
 wi_jit_block wi_jit_alloc(size_t size, size_t align);    // {rx, rw, size}; rx NULL on failure
 void         wi_jit_free(wi_jit_block);
 void         wi_jit_flush(void *rx, size_t len);          // icache
@@ -137,7 +144,17 @@ bool         wi_jit_detach(bool prime_rest);              // finish priming, let
 wi_jit_status wi_jit_get_status(void);                    // cs_debugged, traced, server, sizes, prime time
 const char  *wi_jit_error(void);                          // per-thread message
 bool         wi_jit_debugger_attached(void);              // P_TRACED: attached *now*
+// growing code cache (docs/perf/jit-pool.md):
+void         wi_jit_settle(void);                         // wait until the primer thread is idle
+size_t       wi_jit_status_line(char *buf, size_t len);   // one line for a log
+void         wi_jit_set_log(void (*log)(const char *));   // init, every grow, first failures
+bool         wi_jit_set_prime_mode(const char *mode);     // lldb server only
 ```
+
+- **Growing code cache** (`initial`, `prime_chunk`, `low_water`; since 2026-12-20, not yet run on
+  the phone): the launcher primes `initial` bytes, and a primer thread prepares the next chunk
+  when less than `low_water` of prepared room is left. Design, launch arguments, log lines and
+  the device verification steps are in `docs/perf/jit-pool.md`.
 
 - Code cache: a PROT_NONE reservation at most 64 GB up, plus a PROT_NONE alias reservation.
   Each chunk is made r-x, prepared, then `vm_remap`ped over the alias reservation, so

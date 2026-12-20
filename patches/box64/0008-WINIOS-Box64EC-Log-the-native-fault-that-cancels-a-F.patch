@@ -1,7 +1,7 @@
 From 3ab9d6b7fcd06764bbaba995e997b34551bf4e2a Mon Sep 17 00:00:00 2001
 From: SkillzNoLogic <ar.filmstudios85@gmail.com>
 Date: Sun, 20 Dec 2026 16:05:19 +1100
-Subject: [PATCH 8/8] [WINIOS] Box64EC: Log the native fault that cancels a
+Subject: [PATCH 08/10] [WINIOS] Box64EC: Log the native fault that cancels a
  FillBlock
 
 "FillBlock ... triggered a segfault" didn't say what faulted. Log the

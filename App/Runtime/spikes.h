@@ -11,8 +11,8 @@ void wi_spike_log_line(const char *line);
 /// entry-prime, protect, codecache. Needs an attached debugger running jit_serve.
 void wi_spike_run_jit(const char *name);
 
-/// wi_jit API tests (wi_jit_test.c): jitapi, jitapi-lazy, prime-bench.
-/// jitapi / jitapi-lazy also run without a debugger, to check the error path.
+/// wi_jit API tests (wi_jit_test.c): jitapi, jitapi-grow, jitapi-lazy, prime-bench,
+/// prime-modes. The jitapi* ones also run without a debugger, to check the error path.
 void wi_jit_run_test(const char *name);
 
 /// Environment checks: page granularity, big reservations, low-4GB mapping,

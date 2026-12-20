@@ -5,6 +5,7 @@ import UIKit
 /// hardware-keyboard input. Presented by RootView while WineSession is active.
 struct DesktopScreen: View {
     @Environment(WineSession.self) private var session
+    @State private var viewSize = CGSize.zero
 
     var body: some View {
         ZStack {
@@ -12,6 +13,16 @@ struct DesktopScreen: View {
             // Inside the safe area: the Dynamic Island and the home indicator would cover
             // parts of the Windows desktop otherwise.
             DesktopRepresentable(session: session)
+                .background(GeometryReader { geometry in
+                    Color.clear
+                        .onAppear { viewSize = geometry.size }
+                        .onChange(of: geometry.size) { _, new in viewSize = new }
+                })
+                // The session menu is an overlay sized to itself, so it takes touches only
+                // where it is drawn; everything else goes to the desktop.
+                .overlay(alignment: .top) {
+                    if session.state == .running { SessionMenu(container: viewSize) }
+                }
             overlay
         }
         .statusBarHidden()
@@ -23,14 +34,15 @@ struct DesktopScreen: View {
         case .waitingForView, .starting:
             VStack(spacing: 12) {
                 ProgressView().tint(.white)
-                Text("Starting Windows…").foregroundStyle(.white)
+                if let title = session.request?.title { Text(title).font(.headline).foregroundStyle(.white) }
+                Text(session.statusText).foregroundStyle(.white)
             }
             .padding(24)
             .background(.black.opacity(0.6), in: RoundedRectangle(cornerRadius: 16))
         case .failed(let message):
             VStack(spacing: 12) {
                 Text("Couldn't start the program").font(.headline)
-                Text(message).font(.footnote).multilineTextAlignment(.center)
+                Text(verbatim: message).font(.footnote).multilineTextAlignment(.center).lineLimit(10)
                 Button("Close") { session.dismissAfterFailure() }.buttonStyle(.borderedProminent)
             }
             .padding(24)
@@ -42,12 +54,105 @@ struct DesktopScreen: View {
     }
 }
 
+/// The way out of the desktop: a small handle at the top (drag it out of the way) that opens
+/// three actions. Not an input device: touch and keyboard handling stay in WineDesktopUIView.
+private struct SessionMenu: View {
+    @Environment(WineSession.self) private var session
+    let container: CGSize
+    @State private var expanded = false
+    @State private var position = CGSize.zero
+    @GestureState private var drag = CGSize.zero
+    @State private var confirmEnd = false
+
+    private var title: String { session.request?.title ?? "Windows program" }
+
+    private func clamped(_ offset: CGSize) -> CGSize {
+        let halfWidth = max(container.width / 2 - 30, 0)
+        return CGSize(width: min(max(offset.width, -halfWidth), halfWidth),
+                      height: min(max(offset.height, 0), max(container.height - 40, 0)))
+    }
+
+    var body: some View {
+        VStack(spacing: 6) {
+            Button {
+                expanded.toggle()
+            } label: {
+                Image(systemName: expanded ? "chevron.up" : "ellipsis")
+                    .font(.system(size: 13, weight: .bold))
+                    .foregroundStyle(.white)
+                    .frame(width: 46, height: 22)
+                    .background(.black.opacity(0.55), in: Capsule())
+                    .overlay(Capsule().strokeBorder(.white.opacity(0.35), lineWidth: 1))
+                    .opacity(expanded ? 1 : 0.6)
+                    .padding(4)                      // a bigger target than the drawing
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("Session menu")
+            .highPriorityGesture(
+                DragGesture(minimumDistance: 8)
+                    .updating($drag) { value, state, _ in state = value.translation }
+                    .onEnded { value in
+                        position = clamped(CGSize(width: position.width + value.translation.width,
+                                                  height: position.height + value.translation.height))
+                    })
+            if expanded { panel }
+        }
+        .offset(clamped(CGSize(width: position.width + drag.width, height: position.height + drag.height)))
+        .confirmationDialog("End \(title)?", isPresented: $confirmEnd, titleVisibility: .visible) {
+            Button("End Session", role: .destructive) { session.endSession() }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("The Windows program stops at once and unsaved changes are lost. WiniOS closes with it: one Windows session per app launch.")
+        }
+        .onChange(of: confirmEnd) { _, showing in
+            // The dialog took the keyboard focus away from the desktop.
+            if !showing { NotificationCenter.default.post(name: WineDesktopUIView.refocus, object: nil) }
+        }
+    }
+
+    private var panel: some View {
+        VStack(alignment: .leading, spacing: 0) {
+            Text(title).font(.caption).foregroundStyle(.secondary).lineLimit(1)
+                .padding(.horizontal, 14).padding(.top, 10).padding(.bottom, 4)
+            action("Close Window", "xmark.square") {
+                expanded = false
+                session.sendCloseWindow()
+            }
+            Divider()
+            action("Hide Desktop", "rectangle.on.rectangle") {
+                expanded = false
+                session.hideDesktop()
+            }
+            Divider()
+            action("End Session…", "power", destructive: true) {
+                expanded = false
+                confirmEnd = true
+            }
+        }
+        .frame(width: 210)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private func action(_ title: String, _ symbol: String, destructive: Bool = false,
+                        _ run: @escaping () -> Void) -> some View {
+        Button(role: destructive ? .destructive : nil, action: run) {
+            Label(title, systemImage: symbol)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.horizontal, 14).padding(.vertical, 11)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .foregroundStyle(destructive ? Color.red : Color.primary)
+    }
+}
+
 private struct DesktopRepresentable: UIViewRepresentable {
     let session: WineSession
 
     func makeUIView(context: Context) -> WineDesktopUIView {
         let view = WineDesktopUIView()
-        view.onFirstLayout = { size in session.desktopViewReady(size: size) }
+        view.onLayout = { size in session.desktopViewReady(size: size) }
         return view
     }
 
@@ -59,9 +164,14 @@ private struct DesktopRepresentable: UIViewRepresentable {
 /// button up, holding still for 0.6 s = right click, two-finger pan = mouse wheel.
 /// Hardware keyboard keys arrive as UIPress and are sent as PC scan codes.
 final class WineDesktopUIView: UIView {
-    var onFirstLayout: ((CGSize) -> Void)?
-    private var reportedLayout = false
+    /// Called after every layout with a non-empty size. The session starts Wine on the
+    /// first one that has the orientation the desktop asked for, and ignores the rest.
+    var onLayout: ((CGSize) -> Void)?
     private var displayLink: CADisplayLink?
+    private var filterKey = CGSize.zero
+    private var framesWithoutImage = 0
+    /// Posted when something else (a dialog) had the keyboard focus and gave it up.
+    static let refocus = Notification.Name("WineDesktopUIView.refocus")
 
     private var primaryTouch: UITouch?
     private var touchStart = CGPoint.zero
@@ -83,6 +193,9 @@ final class WineDesktopUIView: UIView {
         pan.minimumNumberOfTouches = 2
         pan.maximumNumberOfTouches = 2
         addGestureRecognizer(pan)
+        NotificationCenter.default.addObserver(forName: Self.refocus, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { if self?.window != nil { self?.becomeFirstResponder() } }
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -102,16 +215,37 @@ final class WineDesktopUIView: UIView {
 
     override func layoutSubviews() {
         super.layoutSubviews()
-        if !reportedLayout, bounds.width > 0, bounds.height > 0 {
-            reportedLayout = true
-            onFirstLayout?(bounds.size)
-        }
+        if bounds.width > 0, bounds.height > 0 { onLayout?(bounds.size) }
+        updateFilters()
+    }
+
+    /// A desktop shown at a whole number of screen pixels per Windows pixel stays crisp with
+    /// nearest-neighbour (the 1:1 "fit" modes). A fixed-size desktop scaled by 1.49 would
+    /// get uneven pixel columns that way: it is filtered instead.
+    private func updateFilters() {
+        let size = wi_display_size()
+        guard size.width > 0, size.height > 0, bounds.width > 0, bounds.height > 0 else { return }
+        let key = CGSize(width: size.width * 10000 + bounds.width, height: size.height * 10000 + bounds.height)
+        guard key != filterKey else { return }
+        filterKey = key
+        let pixelsPerWindowsPixel = min(bounds.width / size.width, bounds.height / size.height) * (window?.screen.scale ?? 3)
+        let whole = pixelsPerWindowsPixel >= 1 && abs(pixelsPerWindowsPixel - pixelsPerWindowsPixel.rounded()) < 0.02
+        layer.magnificationFilter = whole ? .nearest : .linear
+        layer.minificationFilter = whole ? .linear : .trilinear
     }
 
     @objc private func tick() {
         DesktopDiagnostics.shared.tick(view: self)
-        guard wi_display_needs_refresh() else { return }
+        if layer.contents == nil {
+            // A view that joins a running desktop (the cover was closed and reopened) has
+            // to fetch the image itself: nothing may change on the Windows side for a while.
+            framesWithoutImage += 1
+            guard wi_display_needs_refresh() || framesWithoutImage % 20 == 1 else { return }
+        } else {
+            guard wi_display_needs_refresh() else { return }
+        }
         guard let image: CGImage = wi_display_copy_image(nil) else { return }
+        updateFilters()
         CATransaction.begin()
         CATransaction.setDisableActions(true)
         layer.contents = image

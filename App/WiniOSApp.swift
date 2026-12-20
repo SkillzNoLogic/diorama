@@ -2,11 +2,15 @@ import SwiftUI
 
 @main
 struct WiniOSApp: App {
-    @State private var store = BottleStore()
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate   // orientation lock (Runtime/Orientation.swift)
+    @State private var store = BottleStore.shared
     @State private var jit = JITMonitor.shared
 
     init() {
-        if ProcessInfo.processInfo.arguments.contains("-selftest") {
+        // How did the last Windows program end? (Its end was the end of the previous process.)
+        RunTracker.resolvePreviousRuns()
+        let arguments = ProcessInfo.processInfo.arguments
+        if arguments.contains("-selftest") || RunHook.isRequested(arguments) {
             DiagnosticReport.start()
         }
     }
@@ -48,6 +52,9 @@ struct WiniOSApp: App {
 ///                        on it through the UIKit display driver; -wine-scale=<f> Windows pixels
 ///                        per point (default 1). Unattended input/evidence: -wine-tap=, -wine-rtap=,
 ///                        -wine-key=, -wine-shot= (DesktopDiagnostics in Views/DesktopView.swift)
+///   -run-bottle=<name>   run a program in a bottle exactly as the bottle UI does, optionally after
+///                        importing it from Documents: -run-exe=, -run-args=, -run-screen=,
+///                        -import-from-documents= ... (all in RunHook.swift). Implies -selftest
 ///   -selftest-stop       raise SIGSTOP when finished, handing control back to lldb
 ///                        (skipped if the debugger already detached, e.g. after wi_jit_detach)
 enum DiagnosticReport {
@@ -156,6 +163,8 @@ enum DiagnosticReport {
             String(spike).withCString { wi_spike_run_jit($0) }
         } else if args.contains("-wine-hello") {
             wineHello()
+        } else if RunHook.isRequested(args) {
+            RunHook.run(args)   // -run-bottle= / -import-from-documents=: RunHook.swift
         } else if args.contains("-machport") {
             wi_spike_run_machport()
         } else if args.contains("-inproc") {

@@ -2,26 +2,38 @@ import Foundation
 import Observation
 import UIKit
 
-/// What to run. Built by the bottle UI (Run button) or by the diagnostic launch arguments.
+/// What to run. Built by RunStarter (the bottle UI's Run button and the -run-bottle launch
+/// arguments) or by the -wine-hello diagnostic launch arguments.
 struct WineLaunchRequest {
     var prefix: String
-    /// Windows path of the program, e.g. `C:\Program Files\App\app.exe`.
+    /// Windows path of the program, e.g. `C:\Programs\App\app.exe`.
     var program: String
     var arguments: [String] = []
     var winedebug: String?
     var logPath: String?
     var jitMode: wi_wine_jit_mode = WI_WINE_JIT_ATTACHED
-    var jitReserveMB = 32
+    var jitReserveMB = 8
     var serverDebug: Int32 = 0
-    /// Windows pixels per screen point. 1 = a 402 x 780 desktop on an iPhone in portrait.
+    /// Windows pixels per screen point for the "fit" screen modes. 1 = a 402 x 778 desktop
+    /// on an iPhone in portrait.
     var scale: Double = 1
     /// Copy the bundled prefix template / builtin DLLs into `prefix` before launching.
     var preparePrefix = true
+    /// Unix path that becomes the program's current directory (ntdll maps the Unix cwd to a
+    /// DOS path through dosdevices). nil: Wine starts the program in C:\windows.
+    var workingDirectory: String?
+    /// Desktop size (ScreenMode in Models/Bottle.swift).
+    var screen: ScreenMode = .fit
+    /// Set for runs of a bottle program: the run gets a last-run record (RunTracker).
+    var record: RunRecord?
+    /// Shown while starting and in the desktop's session menu.
+    var title: String?
 }
 
 /// One Windows program on screen. Wine can start once per app process, and the desktop size
-/// is fixed when it starts, so the order is: present the desktop view, wait for its first
-/// layout (that gives the size), then boot Wine. See docs/m3/display-driver.md.
+/// is fixed when it starts, so the order is: present the desktop view, wait for its layout
+/// in the wanted orientation (that gives the size), then boot Wine.
+/// See docs/m3/display-driver.md.
 @Observable
 @MainActor
 final class WineSession {
@@ -37,34 +49,71 @@ final class WineSession {
 
     private(set) var state: State = .idle
     private(set) var request: WineLaunchRequest?
-    /// Drives the full-screen cover in RootView.
-    var isPresented = false
+    /// Drives the full-screen cover in RootView. While a program runs the cover can be
+    /// closed and reopened (hideDesktop / showDesktop); the program keeps running.
+    var isPresented = false {
+        didSet { if isPresented != oldValue { applyOrientation() } }
+    }
     private(set) var desktopSize: CGSize = .zero   // Windows pixels
     private(set) var launchTime: Date?
+    /// What the starting overlay says ("Setting up the bottle…").
+    private(set) var statusText = "Starting Windows…"
 
     var canStart: Bool { state == .idle }
+    /// A program was started in this process (running, or its launch failed half way):
+    /// no other one can start until the app is reopened.
+    var isRunning: Bool { state == .running || state == .starting || state == .waitingForView }
+
+    @ObservationIgnored private var lastViewSize: CGSize = .zero
+    @ObservationIgnored private var orientationDeadline = Date.distantPast
+    /// How long to wait for the rotation to the wanted orientation before starting anyway.
+    static let orientationWait: TimeInterval = 2.5
 
     func begin(_ request: WineLaunchRequest) {
         guard canStart else { return }
         self.request = request
+        statusText = "Starting Windows…"
+        lastViewSize = .zero
         state = .waitingForView
-        isPresented = true
+        orientationDeadline = Date().addingTimeInterval(Self.orientationWait)
+        isPresented = true   // also asks for the orientation (didSet)
+        if request.screen.orientation != nil, request.screen.dependsOnView {
+            // If the rotation never comes (iPad in a split view, a refused request) the
+            // view isn't laid out again either: start with what there is.
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.orientationWait + 0.1) { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self, self.state == .waitingForView, self.lastViewSize != .zero else { return }
+                    self.desktopViewReady(size: self.lastViewSize)
+                }
+            }
+        }
     }
 
-    /// Called by the desktop view after its first layout with a non-empty size (points).
+    /// Called by the desktop view after every layout with a non-empty size (points). The
+    /// first size in the wanted orientation starts Wine; later calls do nothing.
     func desktopViewReady(size: CGSize) {
         guard state == .waitingForView, let request else { return }
-        let w = max(Int((size.width * request.scale).rounded()), 320)
-        let h = max(Int((size.height * request.scale).rounded()), 200)
-        desktopSize = CGSize(width: w, height: h)
+        lastViewSize = size
+        if request.screen.dependsOnView, let wanted = request.screen.orientation, Date() < orientationDeadline {
+            let isLandscape = size.width > size.height
+            if (wanted == .landscape) != isLandscape { return }   // the rotation is still to come
+        }
+        let d = request.screen.desktopSize(viewWidth: size.width, viewHeight: size.height, scale: request.scale)
+        desktopSize = CGSize(width: d.width, height: d.height)
         state = .starting
         launchTime = Date()
-        wi_display_configure(Int32(w), Int32(h), 96)
+        wi_display_configure(Int32(d.width), Int32(d.height), 96)
+        if let record = request.record { RunTracker.begin(record) }
         Thread.detachNewThread {
-            let error = Self.launch(request)
+            let error = Self.launch(request) { text in
+                DispatchQueue.main.async { MainActor.assumeIsolated { self.statusText = text } }
+            }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
                     self.state = error.map { .failed($0) } ?? .running
+                    if request.record != nil {
+                        if let error { RunTracker.launchFailed(error) } else { RunTracker.launched() }
+                    }
                 }
             }
         }
@@ -74,13 +123,79 @@ final class WineSession {
         guard case .failed = state else { return }
         isPresented = false
         // Wine may be half started: no second attempt in this process unless nothing ran.
-        if !wi_display_active() { state = .idle; request = nil }
+        if !wi_display_active() && !wi_wine_launch_started() { state = .idle; request = nil }
     }
 
-    /// Runs on a background thread: JIT priming alone takes seconds. Returns an error message.
-    private nonisolated static func launch(_ r: WineLaunchRequest) -> String? {
-        if r.preparePrefix, wi_wine_prepare_prefix(r.prefix, nil, nil) != 0 {
-            return "Couldn't prepare the bottle: " + String(cString: wi_wine_error())
+    /// Leaves the desktop; the Windows program keeps running (it has no other way to live:
+    /// one Wine per app process).
+    func hideDesktop() {
+        guard state == .running else { return }
+        isPresented = false
+    }
+
+    func showDesktop() {
+        guard state == .running else { return }
+        isPresented = true
+    }
+
+    /// Asks the active Windows window to close, as Alt+F4 on a keyboard does. A program
+    /// with unsaved work shows its own dialog; when the last window closes the program
+    /// exits, and with it the app.
+    func sendCloseWindow() {
+        guard state == .running else { return }
+        let alt: UInt32 = 0x38, f4: UInt32 = 0x3E
+        wi_display_key(alt, 0)
+        wi_display_key(f4, 0)
+        wi_display_key(f4, UInt32(WINIOS_KEY_UP))
+        wi_display_key(alt, UInt32(WINIOS_KEY_UP))
+    }
+
+    /// Ends the Windows program now by ending the process (the only way: Wine can't be
+    /// unloaded). The run record and the log are completed first.
+    func endSession() -> Never {
+        RunTracker.userEnded()
+        exit(0)
+    }
+
+    #if DEBUG
+    /// -ui-show=desktop-demo (UIHook.swift): the desktop cover in its "running" state with
+    /// no Wine behind it, to look at the session menu and at where touches go.
+    func debugPresentRunningDesktop(screen: ScreenMode) {
+        guard canStart else { return }
+        var demo = WineLaunchRequest(prefix: "", program: "")
+        demo.title = "Demo"
+        demo.screen = screen
+        request = demo
+        state = .running
+        isPresented = true
+    }
+    #endif
+
+    // MARK: orientation
+
+    /// The desktop asks for landscape when it is wider than tall (and portrait the other way
+    /// round) while it is on screen. "Fit" leaves the device alone, as before.
+    private func applyOrientation() {
+        guard isPresented, let wanted = request?.screen.orientation else {
+            OrientationLock.set(nil)
+            return
+        }
+        OrientationLock.set(wanted == .landscape ? .landscape : .portrait)
+    }
+
+    // MARK: launch
+
+    /// Runs on a background thread: the template copy and JIT priming take seconds.
+    /// Returns an error message.
+    private nonisolated static func launch(_ r: WineLaunchRequest, status: @escaping (String) -> Void) -> String? {
+        if r.preparePrefix {
+            if !FileManager.default.fileExists(atPath: r.prefix + "/system.reg") { status("Setting up the bottle…") }
+            if let error = PrefixPreparer.prepare(prefix: r.prefix) { return "Couldn't prepare the bottle: " + error }
+            status("Starting Windows…")
+        }
+        if let cwd = r.workingDirectory, chdir(cwd) != 0 {
+            // Not fatal: the program starts in C:\windows instead.
+            NSLog("WiniOS: chdir(%@) failed: %s", cwd, strerror(errno))
         }
         var o = wi_wine_default_options()
         o.jit_mode = r.jitMode

@@ -1,0 +1,33 @@
+From c914a082c296070312df2c73c5edc5b9c200aae5 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 22:29:45 +1100
+Subject: [PATCH 10/10] [WINIOS] Box64EC: Define Box64EC_FinishBeginSimulation
+ under its plain name too
+
+module.S defined only the ARM64EC-mangled "#Box64EC_FinishBeginSimulation",
+unlike its neighbours (Box64EC_JumpSetStack, Box64EC_SetJmp, ...). A ThinLTO
+link resolves the C caller's reference by the plain name and failed with an
+undefined symbol. No change for a normal build.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ wine/box64ec/module.S | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/wine/box64ec/module.S b/wine/box64ec/module.S
+index 9413e26..44f489e 100644
+--- a/wine/box64ec/module.S
++++ b/wine/box64ec/module.S
+@@ -685,7 +685,9 @@ BeginSimulation:
+ 
+     /* Complete BeginSimulation without another call after restoring guest SP.
+      * x0 = ContextAmd64, x1 = native target, x2 = native callback SP. */
++    .globl Box64EC_FinishBeginSimulation
+     .globl "#Box64EC_FinishBeginSimulation"
++Box64EC_FinishBeginSimulation:
+ "#Box64EC_FinishBeginSimulation":
+     mov     x16, x0
+     mov     x15, x1
+-- 
+2.54.0 (Apple Git-157)
+

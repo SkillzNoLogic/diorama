@@ -15,11 +15,18 @@
 # Usage: scripts/build-box64-ios.sh [arm64ec|ios-core|all] [--keep-going]
 # Env:   JOBS (default 4), BUILD_TYPE (default RelWithDebInfo), BOX64_FROM_TREE,
 #        WINIOS_DUALMAP, WINIOS_TEB_TSD_SLOT, WINIOS_USD_REDIRECT, WINIOS_USD_ADDRESS (see step 3a)
+#        BOX64_OUT    output directory instead of vendor/box64-build-ios (source copy and build
+#                     trees both go there), e.g. BOX64_OUT=build/box64-ios-perf: a second build
+#                     that leaves the DLL scripts/stage-wine-runtime.sh stages alone.
+#        BOX64_OPT    C flags that replace CMake's "-O2 -g -DNDEBUG" for box64ec.dll, e.g.
+#                     BOX64_OPT="-O3 -g -DNDEBUG -mcpu=apple-a14" (docs/perf/benchmarks.md)
+#        BOX64_LTO=1  link box64ec.dll with ThinLTO (-flto=thin)
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC_ORIG="${ROOT}/vendor/box64"
-OUT="${ROOT}/vendor/box64-build-ios"
+OUT="${BOX64_OUT:-${ROOT}/vendor/box64-build-ios}"
+[[ "${OUT}" == /* ]] || OUT="${ROOT}/${OUT}"
 SRC="${OUT}/src"                     # patched copy of vendor/box64
 PATCHES="${ROOT}/patches/box64"
 JOBS="${JOBS:-4}"
@@ -116,6 +123,17 @@ build_arm64ec() {
     B="${OUT}/arm64ec-stock"
     winios_args=(-DWINIOS=OFF)
     echo "== box64ec.dll (stock: RWX JIT, x18 TEB) -> ${B}"
+  fi
+  if [[ -n "${BOX64_OPT:-}" || "${BOX64_LTO:-0}" == 1 ]]; then
+    local opt="${BOX64_OPT:--O2 -g -DNDEBUG}"
+    if [[ "${BOX64_LTO:-0}" == 1 ]]; then
+      # -u "#sincos": the interpreter's sincos() call is only visible to lld after LTO code
+      # generation, too late for it to pull the ARM64EC symbol out of libmingwex.
+      opt="${opt} -flto=thin"
+      winios_args+=("-DCMAKE_SHARED_LINKER_FLAGS=-flto=thin -Wl,-u,#sincos")
+    fi
+    winios_args+=("-DCMAKE_C_FLAGS_RELWITHDEBINFO=${opt}" "-DCMAKE_C_FLAGS_RELEASE=${opt}")
+    echo "   C flags: ${opt}"
   fi
   PATH="${LLVM_MINGW}/bin:${PATH}" cmake -S "${SRC}/wine/box64ec" -B "${B}" -G Ninja \
     -DCMAKE_TOOLCHAIN_FILE="${SRC}/wine/toolchain_mingw_arm64ec.cmake" \

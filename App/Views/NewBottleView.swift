@@ -6,12 +6,23 @@ struct NewBottleView: View {
     @State private var name = ""
     @State private var version: WindowsVersion = .win10
 
+    private var trimmed: String { name.trimmingCharacters(in: .whitespaces) }
+    private var nameTaken: Bool { store.bottles.contains { $0.name.caseInsensitiveCompare(trimmed) == .orderedSame } }
+
     var body: some View {
         NavigationStack {
             Form {
-                TextField("Name", text: $name)
-                Picker("Windows version", selection: $version) {
-                    ForEach(WindowsVersion.allCases) { Text($0.label).tag($0) }
+                Section {
+                    TextField("Name", text: $name)
+                    Picker("Windows version", selection: $version) {
+                        ForEach(WindowsVersion.allCases) { Text($0.label).tag($0) }
+                    }
+                } footer: {
+                    if nameTaken {
+                        Text("There is already a bottle with this name.").foregroundStyle(.red)
+                    } else {
+                        Text("A bottle gets its own Windows C: drive and settings (about 50 MB).")
+                    }
                 }
             }
             .navigationTitle("New Bottle")
@@ -19,10 +30,10 @@ struct NewBottleView: View {
                 ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("Create") {
-                        store.create(name: name.trimmingCharacters(in: .whitespaces), version: version)
+                        store.create(name: trimmed, version: version)
                         dismiss()
                     }
-                    .disabled(name.trimmingCharacters(in: .whitespaces).isEmpty)
+                    .disabled(trimmed.isEmpty || nameTaken)
                 }
             }
         }

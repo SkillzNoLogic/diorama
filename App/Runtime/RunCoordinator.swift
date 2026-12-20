@@ -1,0 +1,203 @@
+import Foundation
+import UIKit
+
+/// How a bottle program is started. One place for the Run button and for the -run-bottle
+/// launch arguments (RunHook), so both go through the same checks and the same launcher.
+struct RunOptions {
+    /// nil: the arguments saved with the program.
+    var arguments: [String]?
+    /// nil: the bottle's screen setting.
+    var screen: ScreenMode?
+    /// nil: `RunStarter.defaultWinedebug`.
+    var winedebug: String?
+    var jitMode: wi_wine_jit_mode = WI_WINE_JIT_ATTACHED
+    var jitReserveMB = 8
+    var serverDebug: Int32 = 0
+    var scale: Double = 1
+    /// A second name (hard link) for the run's log, e.g. Documents/wine.log for the Mac scripts.
+    var mirrorLogTo: URL?
+}
+
+@MainActor
+enum RunStarter {
+    /// Wine's default classes (err, fixme) plus one line per loaded DLL: small, and the
+    /// first thing needed when a program doesn't start.
+    nonisolated static let defaultWinedebug = "+loaddll"
+
+    /// Why the program can't be started right now, or nil.
+    static func obstacle(for program: WinProgram) -> String? {
+        let session = WineSession.shared, jit = JITMonitor.shared
+        jit.refresh()
+        guard Runtime.isInstalled else {
+            return "This build has no Wine runtime bundled (scripts/stage-all.sh)."
+        }
+        if session.isRunning {
+            return "\(session.request?.title ?? "A Windows program") is running. WiniOS runs one Windows program at a time: end it first (the menu on the desktop), then open WiniOS again."
+        }
+        guard session.canStart else {
+            return "A Windows program already ran in this session. Close WiniOS (swipe it away in the app switcher) and open it again to run another one."
+        }
+        if let pe = program.pe,
+           case .blocked(let why) = pe.runnability(jitAttached: jit.debuggerAttached, signedCode: Runtime.hasSignedCode) {
+            return why
+        }
+        // Without a debugger Wine starts in its no-JIT mode (signed code + x86 interpreter),
+        // which needs the signed code in the bundle.
+        guard jit.debuggerAttached || Runtime.hasSignedCode else {
+            return "JIT isn't enabled. Open StikDebug (or your JIT enabler), enable JIT for WiniOS, then try again."
+        }
+        return nil
+    }
+
+    /// Starts `program` of `bottle`: desktop cover, prefix check, Wine. Returns an error
+    /// message if it can't even begin; later failures show on the desktop screen and in the
+    /// bottle's last-run record.
+    @discardableResult
+    static func start(_ program: WinProgram, in bottle: Bottle, options: RunOptions = RunOptions()) -> String? {
+        let store = BottleStore.shared, session = WineSession.shared, jit = JITMonitor.shared
+        if let obstacle = obstacle(for: program) { return obstacle }
+        let layout = store.layout(for: bottle)
+        let exe = layout.unixPath(forRelative: program.relativePath)
+        // The prefix may not exist yet (first run): only check the file when it can be there.
+        if layout.prefixIsReady, !FileManager.default.fileExists(atPath: exe.path) {
+            return "\(program.windowsPath) is no longer in this bottle."
+        }
+        let arguments = options.arguments ?? ArgumentSplitter.split(program.arguments ?? "")
+        let screen = options.screen ?? bottle.screen
+        let log = store.newLogURL(for: bottle)
+        // The file exists from now on, so a mirror name can point at it and "share log"
+        // works even if Wine never opens it.
+        FileManager.default.createFile(atPath: log.path, contents: Data())
+        if let mirror = options.mirrorLogTo {
+            try? FileManager.default.removeItem(at: mirror)
+            if link(log.path, mirror.path) != 0 { NSLog("WiniOS: can't link %@: %s", mirror.path, strerror(errno)) }
+        }
+
+        var record = RunRecord(bottleID: bottle.id, bottleName: bottle.name, programName: program.name,
+                               programPath: program.windowsPath)
+        record.arguments = arguments
+        record.logFile = log.lastPathComponent
+        record.screen = screen.text
+        record.jit = jit.debuggerAttached
+        record.pid = getpid()
+
+        var request = WineLaunchRequest(prefix: layout.prefix.path, program: program.windowsPath)
+        request.arguments = arguments
+        request.winedebug = options.winedebug ?? defaultWinedebug
+        request.logPath = log.path
+        request.jitMode = options.jitMode
+        request.jitReserveMB = options.jitReserveMB
+        request.serverDebug = options.serverDebug
+        request.scale = options.scale
+        request.preparePrefix = true
+        request.workingDirectory = exe.deletingLastPathComponent().path
+        request.screen = screen
+        request.record = record
+        request.title = program.name
+        session.begin(request)
+        return nil
+    }
+}
+
+/// File descriptor of the current run's events file. Global and lock-free because the exit
+/// handler below runs on whatever thread calls exit() (a Wine thread, normally).
+nonisolated(unsafe) private var runEventsFD: Int32 = -1
+
+private func appendRunEvent(_ name: RunEvent.Name, _ text: String = "") {
+    guard runEventsFD >= 0 else { return }
+    let line = RunEvent(name: name, time: Date(), text: text).line
+    _ = line.withCString { write(runEventsFD, $0, strlen($0)) }
+}
+
+/// Keeps the last-run record of the bottle whose program runs in this process: writes it
+/// before Wine starts, notes what happens to the app while it runs, and at the next app
+/// start works out how the run ended (RunResolver).
+@MainActor
+enum RunTracker {
+    private(set) static var current: RunRecord?
+    private static var heartbeat: Timer?
+    private static var observers: [NSObjectProtocol] = []
+    private static var exitHandlerInstalled = false
+
+    /// Call once at app start, before any run: closes the books on the previous process.
+    static func resolvePreviousRuns() {
+        let store = BottleStore.shared
+        for (id, record) in store.lastRuns where !record.isResolved && record.id != current?.id {
+            let layout = store.layout(forID: id)
+            let events = RunEvent.parse((try? String(contentsOf: layout.lastRunEvents, encoding: .utf8)) ?? "")
+            let tail = store.logURL(for: record).map { RunResolver.tail(of: $0, maxBytes: 32 * 1024) } ?? ""
+            store.setLastRun(RunResolver.resolve(record, events: events, logTail: tail))
+        }
+    }
+
+    static func begin(_ record: RunRecord) {
+        let store = BottleStore.shared
+        var record = record
+        record.startedAt = Date()
+        record.pid = getpid()
+        current = record
+        store.setLastRun(record)
+
+        let events = store.layout(forID: record.bottleID).lastRunEvents
+        if runEventsFD >= 0 { close(runEventsFD) }
+        runEventsFD = open(events.path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0o644)
+        appendRunEvent(.start, record.programPath)
+        if !exitHandlerInstalled {
+            exitHandlerInstalled = true
+            // The Windows program's end is the process's exit(): this is the only notice.
+            atexit { appendRunEvent(.exit) }
+        }
+        startWatching()
+    }
+
+    static func launched() { appendRunEvent(.launched) }
+
+    /// Wine didn't start; the app lives on, so the record can be completed right away.
+    static func launchFailed(_ message: String) {
+        let store = BottleStore.shared
+        appendRunEvent(.launchFailed, message)
+        stopWatching()
+        guard var record = current else { return }
+        record.outcome = .launchFailed
+        record.endedAt = Date()
+        record.detail = message
+        record.seen = true          // the desktop screen has just shown it
+        store.setLastRun(record)
+        current = nil
+        if runEventsFD >= 0 { close(runEventsFD); runEventsFD = -1 }
+    }
+
+    /// "End session": written before exit() so the next start knows it was on purpose.
+    static func userEnded() {
+        appendRunEvent(.userEnd)
+        // A line in the Wine log too (the launcher's own exit line follows it).
+        let path = String(cString: wi_wine_log_path())
+        if !path.isEmpty, let handle = FileHandle(forWritingAtPath: path) {
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: Data("[winios] session ended by the user from the desktop menu\n".utf8))
+            try? handle.close()
+        }
+    }
+
+    private static func startWatching() {
+        stopWatching()
+        let timer = Timer(timeInterval: 5, repeats: true) { _ in appendRunEvent(.alive) }
+        RunLoop.main.add(timer, forMode: .common)
+        heartbeat = timer
+        let center = NotificationCenter.default
+        func watch(_ name: Notification.Name, _ event: RunEvent.Name) {
+            observers.append(center.addObserver(forName: name, object: nil, queue: .main) { _ in appendRunEvent(event) })
+        }
+        watch(UIApplication.didEnterBackgroundNotification, .background)
+        watch(UIApplication.willEnterForegroundNotification, .foreground)
+        watch(UIApplication.willTerminateNotification, .terminate)
+        watch(UIApplication.didReceiveMemoryWarningNotification, .memoryWarning)
+    }
+
+    private static func stopWatching() {
+        heartbeat?.invalidate()
+        heartbeat = nil
+        observers.forEach(NotificationCenter.default.removeObserver)
+        observers = []
+    }
+}

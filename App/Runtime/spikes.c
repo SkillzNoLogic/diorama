@@ -269,7 +269,7 @@ static void spike_appmap(int debugger_after_protect) {
 
 void wi_spike_run_jit(const char *name) {
     L("spike: %s", name);
-    if (!strcmp(name, "jitapi") || !strcmp(name, "jitapi-lazy")) { wi_jit_run_test(name); return; }
+    if (!strncmp(name, "jitapi", 6)) { wi_jit_run_test(name); return; }   // jitapi, jitapi-grow, jitapi-lazy
     if (!wi_process_is_debugged()) { L("spike: needs a debugger, skipped"); return; }
     if (!strcmp(name, "mirror")) spike_mirror(0);
     else if (!strcmp(name, "mirror-prime")) spike_mirror(1);
@@ -283,7 +283,7 @@ void wi_spike_run_jit(const char *name) {
     else if (!strcmp(name, "appmap-rw")) spike_appmap(0);
     else if (!strcmp(name, "purge")) wi_spike_run_purge();
     else if (!strcmp(name, "purge-pool")) wi_spike_run_purge_pool();
-    else if (!strcmp(name, "prime-bench") || !strncmp(name, "dirty-", 6)) wi_jit_run_test(name);
+    else if (!strncmp(name, "prime-", 6) || !strncmp(name, "dirty-", 6)) wi_jit_run_test(name);   // prime-bench, prime-modes
     else L("spike: unknown");
 }
 

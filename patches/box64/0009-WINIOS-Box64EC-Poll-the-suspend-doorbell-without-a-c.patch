@@ -1,0 +1,43 @@
+From 90dd947d3bbfa278cc7eb32ed5f49c6fc8cf6f7c Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 22:29:45 +1100
+Subject: [PATCH 09/10] [WINIOS] Box64EC: Poll the suspend doorbell without a
+ call in the interpreter
+
+Run() called Box64EC_PollSuspend() before every interpreted instruction: a
+function call that reads the TEB (TPIDRRO_EL0 + TSD slot on WiniOS), the CPU
+area, the doorbell pointer and then the doorbell. The doorbell Wine rings is
+this thread's emu->suspend_doorbell (ThreadInit), which the dynarec already
+reads straight from the emu. Test that first and only call
+Box64EC_PollSuspend() when it is set, so the behaviour is unchanged.
+
+Measured on the Mac host Wine (M2 Pro, BOX64_DYNAREC=0): +7 to 8 % on integer
+loops and recursive calls.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ src/emu/x64run.c | 8 ++++++--
+ 1 file changed, 6 insertions(+), 2 deletions(-)
+
+diff --git a/src/emu/x64run.c b/src/emu/x64run.c
+index 96c9fe6..9465f41 100644
+--- a/src/emu/x64run.c
++++ b/src/emu/x64run.c
+@@ -82,8 +82,12 @@ x64emurun:
+ #endif
+     {
+ #if defined(BOX64EC) && !defined(TEST_INTERPRETER)
+-        /* Suspension must also be noticed inside a single-page loop. */
+-        if (Box64EC_PollSuspend()) {
++        /* Suspension must also be noticed inside a single-page loop.
++         * The doorbell Wine rings is this thread's emu->suspend_doorbell (ThreadInit),
++         * the one the dynarec polls too: read it directly instead of calling
++         * Box64EC_PollSuspend() (TEB -> CPU area -> doorbell pointer) for every
++         * interpreted instruction. */
++        if (__builtin_expect(emu->suspend_doorbell != 0, 0) && Box64EC_PollSuspend()) {
+             Box64EC_HandleSuspend(emu);
+             return 0;
+         }
+-- 
+2.54.0 (Apple Git-157)
+

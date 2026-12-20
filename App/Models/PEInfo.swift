@@ -33,6 +33,30 @@ struct PEInfo: Codable, Hashable {
     var machine: Machine
     var subsystem: Subsystem
     var isDotNet: Bool
+    /// IMAGE_FILE_DLL: a library, whatever its file name says.
+    var isDLL = false
+
+    init(machine: Machine, subsystem: Subsystem, isDotNet: Bool, isDLL: Bool = false) {
+        self.machine = machine
+        self.subsystem = subsystem
+        self.isDotNet = isDotNet
+        self.isDLL = isDLL
+    }
+
+    enum CodingKeys: String, CodingKey { case machine, subsystem, isDotNet, isDLL }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        machine = (try? c.decode(Machine.self, forKey: .machine)) ?? .unknown
+        subsystem = (try? c.decode(Subsystem.self, forKey: .subsystem)) ?? .other
+        isDotNet = (try? c.decode(Bool.self, forKey: .isDotNet)) ?? false
+        isDLL = (try? c.decode(Bool.self, forKey: .isDLL)) ?? false
+    }
+
+    var summary: String {
+        [machine.label, subsystem.label, isDotNet ? ".NET" : nil, isDLL ? "DLL" : nil]
+            .compactMap { $0 }.joined(separator: " · ")
+    }
 
     enum ParseError: LocalizedError {
         case notPE
@@ -42,8 +66,17 @@ struct PEInfo: Codable, Hashable {
     static func read(from url: URL) throws -> PEInfo {
         let handle = try FileHandle(forReadingFrom: url)
         defer { try? handle.close() }
-        // Headers live in the first few KB.
-        let data = try handle.read(upToCount: 4096) ?? Data()
+        // Headers live in the first few KB, unless the DOS stub is unusually large.
+        var data = try handle.read(upToCount: 4096) ?? Data()
+        if data.count >= 0x40, data[data.startIndex] == 0x4D, data[data.startIndex + 1] == 0x5A {
+            let lfanew = Int(data[data.startIndex + 0x3C]) | Int(data[data.startIndex + 0x3D]) << 8
+                | Int(data[data.startIndex + 0x3E]) << 16 | Int(data[data.startIndex + 0x3F]) << 24
+            let needed = lfanew + 0x200
+            if lfanew > 0, needed > data.count, needed <= 16 << 20 {
+                try handle.seek(toOffset: 0)
+                data = try handle.read(upToCount: needed) ?? data
+            }
+        }
         return try parse(data)
     }
 
@@ -68,6 +101,7 @@ struct PEInfo: Codable, Hashable {
         case 0xA641: .arm64ec
         default: .unknown
         }
+        let isDLL = ((u16(coff + 18) ?? 0) & 0x2000) != 0
 
         let opt = coff + 20
         let magic = u16(opt)
@@ -82,6 +116,46 @@ struct PEInfo: Codable, Hashable {
         let dirCount = u32(opt + (magic == 0x20B ? 108 : 92)) ?? 0
         let isDotNet = dirCount > 14 && (u32(dirs + 14 * 8) ?? 0) != 0
 
-        return PEInfo(machine: machine, subsystem: subsystem, isDotNet: isDotNet)
+        return PEInfo(machine: machine, subsystem: subsystem, isDotNet: isDotNet, isDLL: isDLL)
+    }
+}
+
+/// Whether a program can start, given how the app can get executable memory right now.
+enum Runnability: Equatable {
+    case ready(String)       // expected to start; the text says how it runs
+    case warning(String)     // will be started, with a caveat
+    case blocked(String)     // can't start in this mode
+
+    var note: String {
+        switch self {
+        case .ready(let s), .warning(let s), .blocked(let s): s
+        }
+    }
+    var canRun: Bool {
+        if case .blocked = self { return false }
+        return true
+    }
+}
+
+extension PEInfo {
+    /// `jitAttached`: a debugger is attached now (JIT). `signedCode`: the bundle has Wine's
+    /// modules as signed code, which is what a run without a debugger uses
+    /// (docs/m3/signed-dlls.md). Mirrors wi_wine.c setup_jit().
+    func runnability(jitAttached: Bool, signedCode: Bool) -> Runnability {
+        if isDLL { return .blocked("A library (DLL), not a program.") }
+        switch machine {
+        case .unknown:
+            return .blocked("Not built for a processor WiniOS can run.")
+        case .x86:
+            return .blocked("32-bit programs aren't supported yet. Look for a 64-bit (x64) version.")
+        case .x64:
+            if isDotNet { return .warning(".NET program: the .NET runtime (Mono) isn't installed, so it will probably not start.") }
+            if jitAttached { return .ready("Runs through Box64 with JIT.") }
+            if signedCode { return .warning("No JIT right now: runs in the Box64 interpreter, which is slow.") }
+            return .blocked("Needs JIT, and this build has no signed Wine code to run without it.")
+        case .arm64, .arm64ec:
+            if !jitAttached { return .blocked("ARM64 programs need JIT. Enable it on the JIT screen first.") }
+            return .warning("ARM64 program: only programs that leave register x18 alone work on iOS.")
+        }
     }
 }

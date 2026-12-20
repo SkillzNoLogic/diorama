@@ -12,9 +12,11 @@
 # serve the app's debugger-assisted JIT traps (scripts/lldb_wait_attach.py),
 # then pull Documents/selftest.txt.
 # App args: -jit-assisted | -env | -spike=<name>  (M1 spikes in spikes.c;
-#           wi_jit API tests: jitapi, jitapi-lazy, prime-bench)
-# Env: PRIME=zero  -> lldb prepares regions with one bulk zero write instead of
-#                     StikDebug's 1 byte per page (see lldb_wait_attach.py)
+#           wi_jit API tests: jitapi, jitapi-grow, jitapi-lazy, prime-bench, prime-modes)
+# Env: PRIME=<mode> -> how lldb prepares regions instead of StikDebug's 1 byte per page:
+#                     pair, byte-raw, pair-raw (fewer packets; docs/perf/jit-pool.md) or
+#                     zero (bulk zero write). The app can also switch it itself
+#                     (-wine-jit-prime=<mode>, -spike=prime-modes). See lldb_wait_attach.py
 #      WAIT=<s>    -> how long to wait for the app (no debugger / after detach)
 #      PASS_SIGNALS=1 -> lldb hands Wine's signals/exceptions to the app instead of stopping
 #                     (automatic for -wine* args); see jit_serve --pass-signals
@@ -100,7 +102,7 @@ for d in json.load(open("build/devices.json"))["result"]["devices"]:
     -o "jit_serve $SERVE_ARGS" \
     -o "process kill" > build/lldb.log 2>&1 || true
   if [ -n "$SHOT_PID" ]; then kill "$SHOT_PID" 2>/dev/null || true; wait "$SHOT_PID" 2>/dev/null || true; fi
-  grep -E "^stopped:|^process state|^prepare|^detach|^passing|^thread #|^  #|^  regs|failed" build/lldb.log | sed 's/^/lldb: /' || true
+  grep -E "^stopped:|^process state|^prepare|^prime mode|^detach|^passing|^thread #|^  #|^  regs|failed" build/lldb.log | sed 's/^/lldb: /' || true
   # If the app asked the debugger to detach (wi_jit_detach) it is still running: wait for it.
   if grep -q "^process state: detached" build/lldb.log; then
     WAIT="${WAIT:-60}"

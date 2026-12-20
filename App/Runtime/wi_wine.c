@@ -7,6 +7,7 @@
 #include "winios_host.h"
 
 #include <copyfile.h>
+#include <crt_externs.h>
 #include <removefile.h>
 #include <dirent.h>
 #include <strings.h>
@@ -122,7 +123,7 @@ bool wi_wine_signed_code_present(void) {
 wi_wine_options wi_wine_default_options(void) {
     wi_wine_options o = {0};
     o.jit_mode = WI_WINE_JIT_NONE;
-    o.jit_reserve = 32u << 20;
+    o.jit_reserve = 8u << 20;
     o.capture_stdio = true;
     return o;
 }
@@ -275,6 +276,9 @@ static void at_exit(void) {
     fflush(stdout);
     fflush(stderr);
     wi_wine_log("exit() called: the Windows process ended (or Wine hit a fatal error); app terminates");
+    char jit[640];
+    wi_jit_status_line(jit, sizeof jit);   // never blocks for long
+    wi_wine_log("jit: final: %s", jit);
     if (g_log_fd >= 0) fsync(g_log_fd);
 }
 
@@ -333,6 +337,38 @@ static void server_exited(int status, const char *message, void *ctx) {
 static bool g_no_jit;       // no debugger was attached when Wine was launched
 static bool g_no_dynarec;   // no code cache: BOX64_DYNAREC=0
 
+// Value of the launch argument -<name>=<value> ("" for a bare -<name>), or NULL. The code
+// cache knobs are read here from the process arguments, so every way of starting Wine has
+// them (docs/perf/jit-pool.md):
+//   -wine-jit-mb=<n>        primed before Wine starts (the caller puts it in jit_reserve)
+//   -wine-jit-max-mb=<n>    the most the cache may grow to (default 256; <= -wine-jit-mb: fixed size)
+//   -wine-jit-chunk-mb=<n>  primed per growth step (default 4)
+//   -wine-jit-low-mb=<n>    the next chunk is primed ahead when less room is left (default 3;
+//                           0: no primer thread, a chunk is primed when an allocation needs it)
+//   -wine-jit-fixed         prime -wine-jit-mb up front and never grow (the old behaviour)
+//   -wine-jit-rw-low        let the kernel place the RW alias (default: above 64 GB)
+//   -wine-jit-reclaim       MADV_FREE_REUSABLE the pages of freed blocks
+//   -wine-jit-prime=<mode>  how the Mac lldb server primes: byte (default), pair, byte-raw, pair-raw, zero
+static const char *launch_arg(const char *name) {
+    int argc = *_NSGetArgc();
+    char **argv = *_NSGetArgv();
+    size_t len = strlen(name);
+    for (int i = 1; i < argc; i++) {
+        const char *a = argv[i];
+        if (a[0] != '-' || strncmp(a + 1, name, len)) continue;
+        if (a[1 + len] == '=') return a + 2 + len;
+        if (!a[1 + len]) return "";
+    }
+    return NULL;
+}
+
+static size_t launch_arg_mb(const char *name, size_t fallback) {
+    const char *v = launch_arg(name);
+    return v && *v ? (size_t)(strtod(v, NULL) * 1048576.0) : fallback;
+}
+
+static void jit_log(const char *line) { wi_wine_log("jit: %s", line); }
+
 static int setup_jit(const wi_wine_options *o) {
     if (!wi_jit_debugger_attached()) {
         // Never touch wi_jit here: there is nobody to prime a pool. Whatever mode was asked for.
@@ -346,25 +382,50 @@ static int setup_jit(const wi_wine_options *o) {
                     "Box64 runs its interpreter");
         return 0;
     }
-    size_t reserve = o->jit_reserve ? o->jit_reserve : (32u << 20);
+    size_t reserve = o->jit_reserve ? o->jit_reserve : (8u << 20);
+    // `reserve` is primed now; with the debugger staying attached the cache then grows on
+    // demand up to `max`. A pool that will be detached can't grow, so it stays fixed.
+    wi_jit_options jo = { .reserve = reserve };
+    size_t max = launch_arg_mb("wine-jit-max-mb", o->jit_max ? o->jit_max : (256u << 20));
+    if (!o->jit_fixed && !launch_arg("wine-jit-fixed") && o->jit_mode != WI_WINE_JIT_DETACH && max > reserve) {
+        jo.reserve = max;
+        jo.initial = reserve;
+        jo.prime_chunk = launch_arg_mb("wine-jit-chunk-mb", o->jit_chunk ? o->jit_chunk : (8u << 20));
+        if (!jo.prime_chunk) jo.prime_chunk = 4u << 20;
+        jo.low_water = launch_arg_mb("wine-jit-low-mb", o->jit_low_water ? o->jit_low_water : (6u << 20));
+        jo.rw_hint = launch_arg("wine-jit-rw-low") ? NULL : WI_JIT_RW_HIGH;
+        jo.reclaim_idle = launch_arg("wine-jit-reclaim") != NULL;
+    }
+    wi_jit_set_log(jit_log);   // one "jit: ..." line per grow
+    const char *prime = launch_arg("wine-jit-prime");
+    if (prime && *prime && !wi_jit_set_prime_mode(prime))
+        wi_wine_log("jit: -wine-jit-prime=%s ignored: %s", prime, wi_jit_error());
     if (wi_jit_is_initialized()) {
         // Somebody else set up a code cache in this process; there can be only one.
         wi_wine_log("jit: using the existing code cache (%zu MB asked for)", reserve >> 20);
     } else {
-        const char *err = wi_jit_init(reserve);
+        const char *err = wi_jit_init_ex(&jo);
         if (err) { set_error("jit: wi_jit_init(%zu MB): %s", reserve >> 20, err); return -1; }
     }
     wi_jit_status s = wi_jit_get_status();
-    wi_wine_log("jit: %zu MB code cache primed in %.2f s (server ext %d)", s.reserve >> 20,
-                s.prime_seconds, s.server_extensions);
+    bool grows = s.chunk && s.primed < s.reserve;
+    char growth[160] = "";
+    if (grows)
+        snprintf(growth, sizeof growth, "; grows on demand to %zu MB (chunk %.1f MB, primed ahead below %.1f MB)",
+                 s.reserve >> 20, (double)s.chunk / 1048576, (double)s.low_water / 1048576);
+    wi_wine_log("jit: %zu MB code cache primed in %.2f s (server ext %d)%s", s.primed >> 20,
+                s.prime_seconds, s.server_extensions, growth);
     if (o->jit_mode == WI_WINE_JIT_DETACH) {
         if (!wi_jit_detach(true)) { set_error("jit: detach: %s", wi_jit_error()); return -1; }
         wi_wine_log("jit: debugger detached (signals no longer go through it)");
         wi_wine_log("mode: jit detached (%zu MB code cache for the Box64 dynarec; nothing new can be primed)",
-                    s.reserve >> 20);
+                    wi_jit_get_status().primed >> 20);
+    } else if (grows) {
+        wi_wine_log("mode: jit attached (%zu MB code cache for the Box64 dynarec, growing on demand to %zu MB; "
+                    "native code is primed on demand)", s.primed >> 20, s.reserve >> 20);
     } else {
         wi_wine_log("mode: jit attached (%zu MB code cache for the Box64 dynarec; native code is primed on demand)",
-                    s.reserve >> 20);
+                    s.primed >> 20);
     }
     return 0;
 }
