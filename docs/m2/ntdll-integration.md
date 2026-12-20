@@ -1,226 +1,261 @@
 # M2: ntdll on the iOS memory model (host hooks, executable memory, JIT exports, KUSER)
 
 Status: 2026-12-20. Branch `winios/m2-integrate` in `vendor/wine` (on top of `winios/m2-merge`),
-6 commits, exported to `patches/wine/m2-integrate/0001…0006`. Builds for iOS; **not yet run on the
-device**. The app-side contract is in `ntdll-host-hooks.md` (read that first if you implement the
-hooks).
+10 commits, exported to `patches/wine/m2-integrate/0001…0010`. Builds for iOS. The first device run
+(`first-device-run.md` §5, 64 KB-aligned hello with two local hacks) printed "hello from aarch64";
+commits 0007–0010 fix the blockers it found (§6 there: 1, 2, 3, 6). **Those fixes have not run on the
+device yet.** The app-side contract is in `ntdll-host-hooks.md` (hook table **version 2**).
 
 ## 1. Commits
 
 | # | Commit | What |
 |---|---|---|
 | 0001 | include: Add the WiniOS host hooks interface for ntdll | `include/wine/winios_host.h`: the table the app passes to `__wine_winios_set_host_hooks()` |
-| 0002 | ntdll: Move KUSER_SHARED_DATA to 0x7fffe0000 on iOS | `include/wine/winios.h` (`WINE_USER_SHARED_DATA_ADDRESS`, `WINIOS_USD_*`); ntdll PE+Unix, kernel32, kernelbase, win32u; reserved in `virtual_init()` (§4) |
-| 0003 | ntdll: Use the real address space limit on iOS | `get_host_addr_space_limit()` asks `TASK_VM_INFO.max_address` instead of assuming macOS's 128 TB (top-down allocations, e.g. the ARM64EC code map, failed outright) |
-| 0004 | ntdll: Add the WiniOS host hooks and primed range tracking | new `dlls/ntdll/unix/winios.c`: hook storage + validation, the sorted list of primed host-page ranges, `winios_prime/_done/unprime`, `winios_log` |
-| 0005 | ntdll: Make native code executable through the host hooks on iOS | `virtual.c`: the policy (§2), image loading fast path (§3), `STATUS_DYNAMIC_CODE_BLOCKED`, W^X fault flip off |
-| 0006 | ntdll: Add `__wine_winios_jit_alloc/free/host_page_size` for box64ec | PE exports (`loader.c`, `ntdll.spec`), unix calls (`unixlib.h`, `unix/loader.c`), JIT pool views (§5) |
+| 0002 | ntdll: Move KUSER_SHARED_DATA to 0x7fffe0000 on iOS | `include/wine/winios.h` (`WINE_USER_SHARED_DATA_ADDRESS`, `WINIOS_USD_*`); ntdll PE+Unix, kernel32, kernelbase, win32u; reserved in `virtual_init()` (address superseded by 0007) |
+| 0003 | ntdll: Use the real address space limit on iOS | `get_host_addr_space_limit()` asks `TASK_VM_INFO.max_address` (0x80_0000_0000 on the device) instead of assuming macOS's 128 TB |
+| 0004 | ntdll: Add the WiniOS host hooks and primed range tracking | new `dlls/ntdll/unix/winios.c`: hook storage + validation, the sorted list of primed host-page ranges, prime helpers, `winios_log` |
+| 0005 | ntdll: Make native code executable through the host hooks on iOS | `virtual.c`: the policy (§2), image fast path (§3), `STATUS_DYNAMIC_CODE_BLOCKED`, W^X fault flip off |
+| 0006 | ntdll: Add `__wine_winios_jit_alloc/free/host_page_size` for box64ec | PE exports (`loader.c`, `ntdll.spec`), unix calls, JIT pool views (§5) |
+| 0007 | ntdll: Move KUSER_SHARED_DATA to 0x707ffe0000 on iOS | device blocker 1: 0x7_fffe_0000 is inside the dyld shared region (§4) |
+| 0008 | ntdll: Take the executable address limit from the host and keep data above it | blocker 6 / architecture: hooks v2 `exec_address_limit`; native code below it, everything else above it (§2.4) |
+| 0009 | ntdll: Don't use the server's image ASLR addresses on iOS | blocker 2: no server map addresses (they're outside the iOS map); main EXE may be not-at-base (§3.1) |
+| 0010 | ntdll: Keep mixed code/data host pages executable and emulate their stores on iOS | blocker 3: 4 KB-aligned images; persistent aliases, store emulation in the SIGSEGV handler (new `unix/winios_store.c`), `munmap` before replacing primed pages (§2.2) |
 
-Build: `scripts/build-wine-ios.sh` now knows the series chain (`ios-build` → `inproc-server` → `m2-integrate`);
-`--apply-patches [--series=…]` recreates the branches from `patches/wine/*` on a fresh `wine-12.0-rc3`
-checkout. Verified: applying the three series to a clean `wine-12.0-rc3` worktree gives a tree identical
-to the branch (tree `81652d1a`). Every commit compiles `ntdll.so` on its own (0 warnings); the whole
-tree builds (§7).
+Build: `scripts/build-wine-ios.sh` knows the series chain (`ios-build` → `inproc-server` → `m2-integrate`);
+`--apply-patches [--series=…]` recreates the branches on a fresh `wine-12.0-rc3` checkout. Verified:
+applying the three series to a clean `wine-12.0-rc3` worktree gives a tree identical to the branch
+(tree `a3ea13c6`). Every commit compiles `ntdll.so` on its own (0 warnings); the whole tree builds (§7).
 
-## 2. Executable memory: the model
+## 2. Executable memory
 
-Device rules (M1, `jit-protocol.md` §2.1): a page runs code only if it was never touched, was made
-r-x, and was then written once by the debugger ("primed"). After that it is written through an RW
-alias. A page that was ever touched while RW can't be primed in place — it has to be replaced by
-fresh pages and its contents copied back (move-and-copy, which `wi_jit_make_executable_at` does).
+Device rules (M1, `jit-protocol.md` §2.1, `first-device-run.md`): a page runs code only if it was never
+touched, was made r-x, and was then written once by the debugger ("primed"); afterwards it is written
+through an RW alias. A page that was touched while RW can't be primed in place: it is moved aside,
+fresh pages are primed and the contents copied back (move-and-copy, done by `wi_jit_make_executable_at`).
+New from the device: **`mmap(MAP_FIXED)` over primed pages fails with `EPERM`**, so primed pages can
+never be replaced in place, only unmapped.
 
-**Which memory needs host `PROT_EXEC`.** Only native code. New per-view flag `VPROT_NATIVE_CODE`:
-- images whose machine is ARM64 or that are hybrid (ARM64EC / ARM64X: `pe_image_info.is_hybrid`) —
-  i.e. all of Wine's own DLLs, box64ec.dll, ARM64 exes;
+### 2.1 Which memory needs host `PROT_EXEC`
+Only native code. Per-view flag `VPROT_NATIVE_CODE`:
+- images whose machine is ARM64 or that are hybrid (ARM64EC / ARM64X, `pe_image_info.is_hybrid`):
+  Wine's own DLLs, box64ec.dll, ARM64 EXEs;
 - `NtAllocateVirtualMemory[Ex]` with `MEM_EXTENDED_PARAMETER_EC_CODE`, and every allocation in a
   native ARM64 process (`!is_arm64ec()`);
 - the JIT pool blocks (§5).
 
-Everything else is x86-64 guest memory: box64ec reads guest code as data, so a guest
-`PAGE_EXECUTE_*` page simply never gets `PROT_EXEC` on the host (Windows still sees the protection it
-asked for). This is what makes the common case — x64 apps with their own JITs — cheap: no priming,
-no debugger involvement.
+x86-64 guest memory never gets `PROT_EXEC` on the host (box64ec reads guest code as data); Windows still
+sees the protection it asked for. x64 apps with their own JITs therefore need no priming at all.
 
-**Per host page (16 KB)** the wanted host protection is still the union of the four 4 KB Windows
-protections (Wine's existing 4 KB-in-16 KB bookkeeping is unchanged: `pages_vprot` stays per 4 KB,
-`get_host_page_vprot()` makes the union). `mprotect_range()` has an iOS version that applies it:
+### 2.2 Per host page (16 KB): the policy
+The wanted host protection is the union of the four 4 KB Windows protections (Wine's 4 KB-in-16 KB
+bookkeeping is unchanged). The iOS `mprotect_range()`:
 
-| wanted (native view) | page not primed | page primed |
-|---|---|---|
-| r-x | **prime** (hook; move-and-copy if touched) | nothing |
-| rw- / rwx | `mprotect` (X dropped: writable wins) | **unprime**: copy out, fresh RW pages, copy back; no longer executable |
-| r-- / --- | `mprotect` | stays r-x (readable; un-priming would cost a re-prime) |
+| host page | action |
+|---|---|
+| not primed, union executable (native view) | **prime** (hook; move-and-copy if touched). Also when the union is writable too: **executable wins** |
+| primed | **nothing, ever**: it stays r-x. Writable 4 KB pages on it get their stores emulated (below); no-access/guard/read-only aren't enforced on it |
+| otherwise | `mprotect` |
 
-Primed ranges are tracked in `winios.c` (sorted, merged) and forgotten whenever ntdll unmaps or
-replaces the pages (`unmap_area`, decommit, placeholders, `map_fixed_area`, file mmaps). JIT pool
-views and `VPROT_SYSTEM` views are never touched by `mprotect_range`.
+The RW alias returned by each prime is **kept** while the pages stay primed. When ntdll unmaps or
+replaces pages (`unmap_area`, decommit, placeholders, `map_fixed_area`, file mmaps), primed ones are
+`munmap`ed first and their aliases released (`jit_release_alias`), because `MAP_FIXED` over them fails.
 
-**Writable wins** on a host page that mixes native code and writable data: such a page can't run code
-while it is writable. When the data goes back to read-only, the page is primed again (move-and-copy),
-which works while the debugger is attached. Wine's own DLLs (64 KB section alignment) never mix.
-box64ec.dll (4 KB alignment) does: its `.hexpthk` code shares a host page with the start of `.rdata`
-(IAT, hybrid metadata), so the loader's IAT binding and `arm64ec_update_hybrid_metadata` cost one
-unprime + re-prime of that page each. Recommendation for the Box64 build: link with
-`-Wl,--section-alignment=0x4000` (or 0x10000) so code never shares a host page with data.
+**Store emulation (commit 0010).** A store to a primed page faults. `segv_handler` (after
+`virtual_handle_fault`) calls `winios_emulate_store()` (`unix/winios_store.c`): it decodes the A64
+instruction at PC — STR/STUR/STRB/STRH in every addressing mode (unsigned imm, unscaled, pre/post-index
+with writeback, register offset LSL/UXTW/SXTW/SXTX), GPR and FP/SIMD (B…Q), STP/STNP (W/X/S/D/Q),
+STLR/STLLR, STXR/STLXR/STXP (status 0), CAS, LSE atomics (LDADD/CLR/EOR/SET/SMAX/SMIN/UMAX/UMIN, SWP)
+and DC ZVA — and hands the bytes to `virtual_winios_write()`. That checks that every 4 KB page the store
+touches is committed, not guard, and writable in its *Windows* protection, writes through the alias
+(parts on ordinary writable pages directly), clears write-watch bits, flushes the icache if a 4 KB page
+is executable, and the instruction is skipped. Anything else (a load, an unknown store form, a
+read-only 4 KB page) falls through to the normal access violation. All emulated stores are serialized
+by one lock, so emulated atomics are atomic among themselves (every store to such a page is emulated).
+This covers both Windows code (CRT `.data`, the loader binding the IAT, security cookies, ARM64EC
+hybrid metadata) and Wine's Unix-side stores into PE memory.
 
-**Failure = `STATUS_DYNAMIC_CODE_BLOCKED`** (Windows' arbitrary-code-guard status; apps handle it):
-- native `PAGE_EXECUTE_READWRITE`/`EXECUTE_WRITECOPY` (allocation or protection change);
-- native execute request while `jit_available()` is false and the range isn't already primed;
-- priming failed (hook returned NULL). `NtAllocateVirtualMemory` deletes the view again in that case
-  instead of returning non-executable memory.
+**Trade-off: persistent alias + emulation vs. a "data shadow".**
+- *Alias + emulation (chosen):* exact Windows semantics for every address, no layout change, no
+  writes lost, works after the debugger detaches (aliases stay mapped; nothing new needs priming).
+  Cost: every store to a writable 4 KB page that shares a 16 KB host page with code is a fault (a few
+  µs without debugger; **while a debugger is attached each one is a round trip through it**). Fine for
+  IAT binding and CRT bookkeeping (hello: a few dozen faults); bad for a hot `.data` variable in a tiny
+  4 KB-aligned EXE (its whole `.data` may sit next to `.text`). Kernel writes (`read()` into such a
+  buffer) don't fault but return `EFAULT`, so Unix-side syscalls targeting those pages fail.
+- *Data shadow (not chosen):* give the writable 4 KB pages their own fresh RW host page and redirect
+  accesses — impossible without moving them to another address (one virtual address can only have one
+  mapping), i.e. relocating sections inside an image, which breaks RVAs, `.pdata`, and any code that
+  computes addresses. Feasible only as a build-time fix: link with ≥ 16 KB section alignment
+  (`-Wl,--section-alignment,0x4000`), as `hello-aarch64-64k.exe` and Wine's own DLLs (64 KB) do.
+- Recommendation: keep emulation as the correctness path; ship WiniOS-built native binaries
+  (box64ec.dll!) with 16 KB+ section alignment so they never hit it.
 
-**Placement.** Native images and native executable allocations are limited to < 64 GB (the JIT
-protocol's address encoding).
+**Writable + executable requested explicitly** (native `PAGE_EXECUTE_READWRITE`/`WRITECOPY`
+allocation or protection change) is still refused with `STATUS_DYNAMIC_CODE_BLOCKED`: it would work
+through emulation, but a JIT writing code that way would fault on every store; failing lets such apps
+fall back (Windows' arbitrary-code-guard status).
 
-**Disabled:** the macOS W^X "fault flip" (`is_write_exec_fault` → FALSE). Flipping a page between rw-
-and r-x on faults can't work on iOS. A write fault on a primed page / exec fault on an unprimed native
-page is an ordinary access violation.
+Also `STATUS_DYNAMIC_CODE_BLOCKED`: native execute request while `jit_available()` is false and the range
+isn't already primed, or priming failed (`NtAllocateVirtualMemory` deletes the view again).
 
-### Already-written data made executable (VirtualProtect `PAGE_EXECUTE_READ` on own data)
-Implemented: this is the "prime, touched" cell above. `winios_prime` first makes the range readable,
-then the hook moves the touched pages aside, maps fresh ones, makes them r-x, has the debugger prime
-them and copies the contents back through the alias (one memcpy). Contents are preserved. Needs the
-debugger attached. Making it writable again unprimes it (copy), and so on: each RW→RX round trip
-costs one prime (~1 ms per 16 KB page over USB). Only native processes / EC-code allocations do this;
-x64 apps never reach it.
+**Disabled:** the macOS W^X fault flip (`is_write_exec_fault` → FALSE).
 
-## 3. PE images (fast path)
+### 2.3 Already-written data made executable (VirtualProtect `PAGE_EXECUTE_READ` on own data)
+The "not primed, executable" case: `winios_prime` makes the range readable, the hook moves the touched
+pages aside, primes fresh ones and copies the contents back. Contents preserved; needs the debugger.
+Making it writable again keeps it r-x; stores are then emulated.
 
+### 2.4 Placement: the exec address limit (commit 0008)
+
+Facts (device, iOS 27.0.1, no extended-VA entitlement; `first-device-run.md` §4 run 4):
+the map ends at 0x80_0000_0000; 0x1_8000_0000–0x70_0000_0000 is the dyld shared region plus kernel
+reservations; free space is the app's own ~2 GB (0x1_0000_0000–0x1_8000_0000, shared with malloc,
+stacks and the wi_jit pool) and 0x70_0000_0000–0x80_0000_0000 (64 GB). StikDebug's `universal.js`
+encodes addresses in 36 bits, so **primed memory must be < 64 GB**, i.e. in the app's 2 GB. Our Mac
+lldb server has no such limit.
+
+Design:
+- Hooks v2 `exec_address_limit`: exclusive upper bound of primeable addresses. 0 / v1 table → 64 GB;
+  `(size_t)-1` → no limit. Logged at startup (`host hooks v2: … exec limit 0x…`).
+- **Below the limit:** native images (`map_image_view` caps `limit_high`), native executable
+  allocations (`allocate_virtual_memory` caps `limit_high`), JIT pool blocks (checked). These use Wine's
+  normal reserved-area allocator; `virtual_init`'s `reserve_area` already reserves the free holes below
+  8 GB, i.e. the rest of the app's 2 GB, so Wine owns that space for native code.
+- **Above the limit:** every other new view (data, heaps, stacks, TEBs, x86-64 images, native-process
+  data allocations) when no fixed base is requested: `winios_map_data_area()` does `mmap(hint = limit)`
+  and the kernel returns the first fit above it (0x70_…). If that fails (no room, or no limit) the normal
+  placement is used. Fixed-base requests (e.g. an EXE's preferred base 0x1_4000_0000) are unchanged.
+- With the limit unlimited (Mac lldb), nothing is diverted; native code can go anywhere. (`wi_jit` itself
+  also refuses ≥ 64 GB today; the app has to relax that too when it passes `(size_t)-1`.)
+- Consequence: native code + the JIT cache must fit into ~1.5 GB with StikDebug. Native-process
+  allocations made RW first and executable later (ARM64 JITs) land above the limit and get
+  `STATUS_DYNAMIC_CODE_BLOCKED`; EC code via `MEM_EXTENDED_PARAMETER_EC_CODE` and box64ec's pool are fine.
+- Widening StikDebug's encoding (9 hex digits / 5-byte JS parsing → 10/… ) would remove the squeeze;
+  until then this is the budget.
+
+## 3. PE images
+
+### 3.1 Placement (commit 0009)
+The server's image ASLR picks 0x7ff6_0000_0000+ for EXEs and 0x6000_0000_0000+ for DLLs — outside the
+iOS map. On iOS ntdll no longer asks for a server map address (`get_image_map_address`); `map_image_view`
+tries the preferred base, then any address (native: below the exec limit; others: above it, §2.4).
+EXE bases (0x1_4000_0000) are usually free; DLL bases (0x1_8000_0000) are inside the shared region, so
+DLLs are relocated. The server reports `STATUS_IMAGE_NOT_AT_BASE` for those; for the main EXE
+`virtual_map_main_module` now returns success on iOS (it was treated as "failed to load" → start.exe).
+
+### 3.2 Mapping a native image (fast path)
 `map_image_into_view()` for a `VPROT_NATIVE_CODE` view (`winios_prime_image` + `image_writer`):
-1. The view is freshly mapped (`map_view` never gives `PROT_EXEC` and the pages are untouched).
-2. The header is `pread` into a temporary buffer; the host-page ranges of all executable sections
-   (shared-writable sections excluded) are computed, sorted and merged ("runs").
-3. **Before anything is written**, each run goes through `jit_make_executable_at` (fresh pages: just
-   r-x + prime). The returned RW aliases are kept in the writer.
-4. The normal mapping code runs, but every write that falls into a run goes through the alias:
-   header and section data are `pread` through the alias instead of `mmap`/`read` into the target
-   (`image_pread`/`image_memset`, split at run boundaries); BSS clearing, ARM64X fixups
-   (`apply_arm64x_relocations`), base relocations (`process_relocation_block`) and the `ImageBase`
-   header update use `image_wptr()`. Sections outside runs are still `mmap`ed from the file.
-5. **All relocations happen here**: not only the server's dynamic base, but also any image that didn't
-   land at its preferred base (Wine's DLLs all have base 0x180000000, so most are relocated). The header
-   `ImageBase` is updated, so the PE loader's `perform_relocations` / `virtual_relocate_module` see
-   nothing left to do and never need to write code pages.
-6. Gaps between sections are set read-only first (they'd otherwise keep the view's initial RWX
-   protection and make a code host page "writable").
-7. Runs are flushed (`jit_flush`) and the aliases released (`jit_release_alias`). The final
-   `set_vprot` calls find the code pages already primed and leave them alone.
+1. The view is freshly mapped (never `PROT_EXEC`, untouched).
+2. The header is `pread` into a buffer; the host-page ranges of all executable sections ("runs") are
+   computed, sorted and merged.
+3. **Before anything is written**, each run is primed (fresh pages: r-x + prime).
+4. The mapping code runs with every write that falls into a run going through the alias: header and
+   section data are `pread` through it (sections outside runs are still `mmap`ed from the file); BSS
+   clearing, ARM64X fixups, base relocations and the `ImageBase` update use `image_wptr()`.
+5. **All relocations happen here** (also for images not at their preferred base); the header
+   `ImageBase` is updated, so the PE loader and `virtual_relocate_module` find nothing left to do.
+6. Gaps between sections are set read-only first.
+7. Runs are flushed; the aliases stay (§2.2) — needed for 4 KB-aligned images, whose IAT/`.data` share
+   host pages with code.
 
-If `jit_available()` is false or a prime fails, the load fails with `STATUS_DYNAMIC_CODE_BLOCKED` and
-an ERROR log line naming the image. Pure x64 images take the unchanged upstream path (no priming).
+If `jit_available()` is false or a prime fails, the load fails with `STATUS_DYNAMIC_CODE_BLOCKED` and an
+ERROR log line naming the image. Pure x64 images take the unchanged upstream path.
+
+Test case: `tests/pe-hello/build/hello-aarch64.exe` (4 KB alignment): header, `.text` (0x1000) and
+`.rdata` with the IAT (0x2000, IAT at 0x25a8) all sit in host page 0, which is one run; `.data` (0x4000)
+is its own host page. IAT binding = emulated stores on page 0.
 
 ## 4. KUSER_SHARED_DATA
 
-- **Address: `0x7_FFFE_0000`** (`WINE_USER_SHARED_DATA_ADDRESS` in `include/wine/winios.h`, also
-  `WINIOS_USD_ADDRESS`). That is the Windows address + `WINIOS_USD_GUEST_DELTA` = `0x7_8000_0000`:
-  same low 32 bits, 64 KB aligned, ≈ 32 GB, below the 64 GB JIT limit and away from the dyld shared
-  region and PE bases. Non-iOS builds keep `0x7ffe0000`.
-- Users switched to the constant: ntdll PE (`thread.c`, which feeds `time.c`, `exception.c`,
-  `signal_arm64*.c`), ntdll Unix (`virtual.c`), kernel32 (`process.c`, `sync.c`), kernelbase
-  (`memory.c`, `sync.c`), win32u (`message.c`). Checked in the binaries: `GetTickCount64` in
-  kernelbase loads from `0x7fffe0320`; ntdll's `user_shared_data` initialiser is `0x7fffe0000`.
-- `virtual_init()` reserves the 64 KB at that address before any other allocation and aborts with a
-  message if it can't (the PE side has the address compiled in). It logs
-  `KUSER_SHARED_DATA at 0x7fffe0000` through the log hook. The rest is unchanged: the view is created in
-  `virtual_alloc_first_thread_data()` and the server's USD section mapped over it in
-  `virtual_map_user_shared_data()`.
-- Not changed (not built for iOS or not executed natively): `ntoskrnl.exe/instr.c` (x86-64 only),
-  `signal_x86_64.c`/`signal_i386.c`, `winternl.h INTERNAL_TS_ACTIVE_CONSOLE_ID` (unused).
+- **Address: `0x70_7FFE_0000`** (`WINE_USER_SHARED_DATA_ADDRESS` / `WINIOS_USD_ADDRESS` in
+  `include/wine/winios.h`) = Windows address + **`WINIOS_USD_GUEST_DELTA` = `0x70_0000_0000`**; same
+  low 32 bits, first free 4 GB-aligned slot above the shared region/kernel reservation. Never executable,
+  so the 64 GB limit doesn't apply. Non-iOS builds keep `0x7ffe0000`. (0x7_FFFE_0000, the first choice,
+  is inside the dyld shared region on iOS 27.)
+- Users: ntdll PE (`thread.c` → `time.c`, `exception.c`, `signal_arm64*.c`), ntdll Unix (`virtual.c`),
+  kernel32 (`process.c`, `sync.c`), kernelbase (`memory.c`, `sync.c`), win32u (`message.c`). Checked in
+  the binaries: kernelbase `GetTickCount64` builds `0x70_7ffe_0320`; ntdll's `user_shared_data` (both
+  halves) is `0x707ffe0000`; win32u and kernel32 likewise.
+- `virtual_init()` reserves the 64 KB there before anything else and aborts with a message if it
+  can't (the PE side has the address compiled in). Logs `KUSER_SHARED_DATA at 0x707ffe0000`. Risk: the
+  app's own large `mmap`s also land at 0x70_0000_0000+ (that's where `mmap(NULL, 64 GB)` went); keep
+  big app allocations after `__wine_main` has started, or reserve this slot early.
 
-**What box64ec must do (Box64 change, not done here):** x86-64 guest code reads the Windows address
-directly. Wine's own example: the ARM64EC ntdll's x64 syscall thunks (`EXP+#Nt*`, `include/wine/asm.h`
-`__arm64ec_x64__`) do `testb $1, 0x7ffe0308`; the byte pattern is fixed because Chromium checks it.
-Inlined `GetTickCount`/`QueryInterruptTime` in MSVC CRTs, games and Chromium do the same. box64ec has
-to redirect guest data accesses to `[0x7ffe0000, 0x7ffe1000)` by `+0x780000000` (`WINIOS_USD_GUEST_DELTA`)
-in its address translation (interpreter memory accessors and the dynarec's address generation for
-absolute/`disp32` operands — a fault-and-fixup in the SIGSEGV path is the cheap first version, since
-these reads fault: nothing can be mapped below 4 GB). Box64's copy of `winios.h`
-(`vendor/box64/wine/include/wine/winios.h`) should get the `WINIOS_USD_*` constants from Wine's
-`include/wine/winios.h`. Native third-party ARM64 code reading 0x7ffe0000 stays unsupported (it needs
-x18 anyway).
+**What box64ec must do (Box64 change):** x86-64 guest code reads the Windows address directly (Wine's
+ARM64EC x64 syscall thunks `EXP+#Nt*` do `testb $1, 0x7ffe0308`; MSVC-inlined `GetTickCount`, Chromium,
+games). box64ec must redirect guest data accesses to `[0x7ffe0000, 0x7ffe1000)` by
+`+WINIOS_USD_GUEST_DELTA` (`0x70_0000_0000`) — in the interpreter's memory accessors and the dynarec's
+address generation, or as a first version in its SIGSEGV path (these reads always fault: nothing can be
+mapped below 4 GB). The macro names (`WINIOS_USD_WINDOWS_ADDRESS`, `WINIOS_USD_ADDRESS`,
+`WINIOS_USD_GUEST_DELTA`, `WINIOS_USD_SIZE`) are stable.
 
 ## 5. JIT pool exports for box64ec
 
-`__wine_winios_jit_alloc(size, &rx, &rw)`, `__wine_winios_jit_free(rx)`, `__wine_winios_host_page_size()`
-are exported from ntdll.dll (`-arch=win64`, so both the aarch64 and the arm64ec halves of the ARM64X
-DLL) and call the Unix side through ntdll's unix-call table. Against `box64ec-port.md` §3:
+`__wine_winios_jit_alloc(size, &rx, &rw)`, `__wine_winios_jit_free(rx)`, `__wine_winios_host_page_size()`:
+exported from ntdll.dll (both the native and the ARM64EC export tables), implemented in the Unix side.
+Against `box64ec-port.md` §3:
 
 | Contract point | Implementation |
 |---|---|
-| 1. size rounded to host page; host-page aligned; `rx + size <= 64 GB` | rounded in ntdll; alignment and limit checked, block returned to the app and `STATUS_NO_MEMORY` otherwise |
-| 2. constant `rw - rx` | first block sets the delta; a block with a different delta is refused (`STATUS_NO_MEMORY`, logged) |
+| 1. size rounded to host page; host-page aligned; `rx + size` below the limit | rounded in ntdll; alignment and `exec_address_limit` checked, block returned to the app and `STATUS_NO_MEMORY` otherwise |
+| 2. constant `rw - rx` | first block sets the delta; a different delta is refused (`STATUS_NO_MEMORY`, logged) |
 | 3. zero-filled, pre-primed | the app's pool is primed (`wi_jit_init`); ntdll `memset`s through rw and flushes rx |
-| 4. committed `MEM_PRIVATE` `PAGE_EXECUTE_READ` view, EC bitmap, faults like EC code, growable function tables | view with `VPROT_JIT_POOL\|VPROT_NATIVE_CODE`; in an x64 process `commit_arm64ec_map` + `set_arm64ec_range`; so `NtQueryVirtualMemory`, the dispatcher (`is_emulated_code`) and `RtlAddGrowableFunctionTable` treat it as ARM64EC code |
-| 5. rw never handed out via Nt* APIs | rw is never registered; the rx view refuses `NtFreeVirtualMemory`, `NtProtectVirtualMemory` and commits; ntdll never unmaps its memory |
-| 6. no Notify callbacks, thread safe | done in the Unix side under `virtual_mutex`, no emulator callbacks |
-| 7. `STATUS_SUCCESS` / `STATUS_NO_MEMORY` / `STATUS_DYNAMIC_CODE_BLOCKED`, NULL outputs on failure | no hooks / no `jit_alloc` hook / `WINIOS_JIT_UNAVAILABLE` → `STATUS_DYNAMIC_CODE_BLOCKED` |
-| `__wine_winios_host_page_size` | ntdll's host page size (sysconf, checked against the hook): 16384 on iOS |
+| 4. committed `MEM_PRIVATE` `PAGE_EXECUTE_READ` view, EC bitmap, faults like EC code, growable function tables | view with `VPROT_JIT_POOL\|VPROT_NATIVE_CODE`; in an x64 process `commit_arm64ec_map` + `set_arm64ec_range` |
+| 5. rw never handed out via Nt* APIs | rw is never registered; the rx view refuses free/protect/commit; ntdll never unmaps it |
+| 6. no Notify callbacks, thread safe | Unix side under `virtual_mutex` |
+| 7. status codes, NULL outputs on failure | no hooks / no `jit_alloc` / `WINIOS_JIT_UNAVAILABLE` → `STATUS_DYNAMIC_CODE_BLOCKED` |
 
-On non-iOS builds the exports exist too and return `STATUS_DYNAMIC_CODE_BLOCKED` (no hooks), so
-box64ec falls back to its interpreter there; the previous plan of an RWX fallback on macOS Wine needs
-box64ec to treat "export present but blocked" as "try RWX" if wanted.
+On non-iOS builds the exports exist and return `STATUS_DYNAMIC_CODE_BLOCKED` (no hooks).
 
-## 6. The first device run should exercise
+## 6. The next device run should exercise
 
-App side (`ntdll-host-hooks.md`): hooks set before `__wine_main`, `wi_jit_init` before it, **debugger
-attached for the whole run** (no `wi_jit_detach`). Suggested `WINEDEBUG=err+all,warn+virtual,+module`
-for the first run (`+virtual` too if it fails; it logs every prime/unprime).
-
-1. Log lines from ntdll's hooks: `host hooks v1: jit_alloc yes, jit_available yes` and
-   `KUSER_SHARED_DATA at 0x7fffe0000`. If the latter aborts, something else took 32 GB: check
-   `vmmap`.
-2. ntdll.dll / kernel32 / kernelbase / ucrtbase load: `+module` shows `relocating … dynamic base` for
-   each (all are based at 0x180000000), `+virtual` shows `primed …(image)` runs. Count `jit_make_executable_at`
-   calls and the priming time (expected ~1 ms per 16 KB page over USB; ntdll's code is a few MB).
-3. **ARM64 `hello.exe`** (native ARM64 process): prints. This exercises the image fast path only.
-4. An x64 `hello.exe` with box64ec.dll as `xtajit64`: box64ec.dll itself is primed as an ARM64EC image
-   (watch for the `write+exec requested for native code` warning on its `.hexpthk` page during import
-   binding, followed by a re-prime); `__wine_winios_jit_alloc` returns blocks with a constant delta
-   (`+virtual` traces them); with `BOX64_DYNAREC=0` no JIT alloc happens at all. Expect the guest USD
-   read in the x64 syscall thunk to fault until box64ec redirects it (§4).
-5. Error paths: run once without the hooks (expect `no host hooks set` and a clean
-   `STATUS_DYNAMIC_CODE_BLOCKED` load failure for ntdll.dll, not a crash), and once after
-   `wi_jit_detach` (same, for every DLL loaded afterwards).
-6. Measure: total priming time and resident memory after startup (primed pages are resident).
+App: hooks v2 (or v1) set before `__wine_main`, `wi_jit_init` before it, debugger attached for the
+whole run. `WINEDEBUG=err+all,warn+all,+module,+loaddll` (+`+virtual` for prime/emulation traces).
+1. `host hooks v2: … exec limit 0x1000000000` and `KUSER_SHARED_DATA at 0x707ffe0000`.
+2. **Stock `hello-aarch64.exe` (4 KB alignment)**: loads at 0x1_4000_0000 (preferred base, no
+   relocation), `winios_prime_image … 1 code run(s) primed`, IAT binding via emulated stores
+   (`+virtual`: `… mixes code and writable data; writes will be emulated`), prints, exits. No
+   `dropping exec` / `can't replace` lines any more.
+3. A dynamic-base EXE that can't get its base (e.g. place something at 0x1_4000_0000 first): runs
+   instead of falling back to start.exe.
+4. Wine DLLs: relocated into 0x1_0000_0000–0x1_8000_0000; heaps/stacks/TEBs at 0x70_…+ (`+virtual`:
+   `got mem above the exec limit`). Watch how much of the app's 2 GB is left after startup.
+5. x64 hello with box64ec.dll: JIT blocks below 64 GB, constant delta; guest USD reads fault until
+   box64ec redirects them (§4).
+6. Error paths: no hooks / after `wi_jit_detach` → clean `STATUS_DYNAMIC_CODE_BLOCKED` for native loads.
+7. Unloading a native DLL (FreeLibrary) and loading it again: exercises munmap-before-replace (§2.2).
 
 ## 7. Verification on the Mac
 
 | What | Result |
 |---|---|
-| `scripts/build-wine-ios.sh -j6` (whole tree, iOS) | ✅ "Wine build complete.", 0 errors (incremental: 1 min 42 s; every DLL relinks against the new `libntdll.a`) |
-| `make dlls/ntdll/ntdll.so` at each of the 6 commits | ✅ builds, 0 warnings |
-| exports | `ntdll.so`: `___wine_winios_set_host_hooks`. `ntdll.dll` (ARM64X): `__wine_winios_jit_alloc/free/host_page_size` in both the native and the hybrid (ARM64EC) export tables (`llvm-readobj --coff-exports`) |
-| KUSER address in binaries | ✅ kernelbase `GetTickCount64`: `mov x8, #0x7fffe0000`; ntdll `user_shared_data` = `0x7fffe0000` |
-| patch chain → branch tree | ✅ identical (`81652d1a`) |
-| `tests/ntdll-winios/run.sh` (host, macOS arm64) | ✅ 25 checks: hook table validation (bad size/version/missing hooks, too late), 20,000 random add/remove ops on the primed-range list against a bitmap model, prime of touched pages with contents preserved + code written through the alias runs, unprime keeps contents and makes the page writable, re-prime of written data, failure path (hook refuses → logged, not recorded). Uses a Mac stand-in for `wi_jit_make_executable_at` (move-and-copy + `vm_remap` alias). |
-| `virtual.c` policy on a real device | ❌ not run (needs the App side and the phone) |
+| `scripts/build-wine-ios.sh -j6` (whole tree, iOS) | ✅ "Wine build complete.", 0 errors |
+| `make dlls/ntdll/ntdll.so` at each of the 10 commits | ✅ builds, 0 warnings |
+| exports | `ntdll.so`: `___wine_winios_set_host_hooks`. `ntdll.dll` (ARM64X): the three `__wine_winios_*` in both export tables |
+| KUSER address in binaries | ✅ `0x70_7ffe_0000` in ntdll (both halves), kernel32, kernelbase, win32u |
+| patch chain → branch tree | ✅ identical (`a3ea13c6`) |
+| `tests/ntdll-winios/run.sh` → `test` (winios.c) | ✅ 30 checks: hook table v1/v2 validation, exec limit, 20,000 random ops on the primed-range list vs a bitmap model, prime of touched pages (contents kept, code via alias runs), alias kept and looked up, forget unmaps + releases aliases, prime of written data, failure path |
+| `tests/ntdll-winios/run.sh` → `store_test` (winios_store.c) | ✅ 21 checks, **64 real faulting stores** on an r-x page emulated through a `vm_remap` alias: STR/STRB/STRH/STR w, STUR, pre/post-index writeback, register offset LSL/SXTW, STP x/w/q, STR q/d/s, STNP, LDXR/STXR loop, STLR, LDADD, SWP, CAS hit/miss, DC ZVA, compiler-generated memset/memcpy/struct copy |
+| `virtual.c` policy on a real device | ❌ not yet with commits 0007–0010 |
 
 ## 8. Known gaps / open issues
 
-1. **Detaching ends native loading.** After `wi_jit_detach`, every native DLL load and every native
-   `VirtualProtect(PAGE_EXECUTE_*)` fails (`STATUS_DYNAMIC_CODE_BLOCKED`). Fixes, later: a pre-primed
-   image arena (load relocatable DLLs into primed pool pages, swap data pages for fresh RW pages), or
-   signed-code remapping of Wine's DLL code (`M2-signed-code-results.md`), which needs no debugger.
-2. **Mixed host pages** (native code + writable data in one 16 KB page): writable wins, so such code
-   can't run while the data is writable. Fine for Wine's DLLs; costs re-primes for box64ec.dll (fix:
-   16 KB section alignment, §2); third-party 4 KB-aligned ARM64EC images with `.text` next to `.data`
-   would break.
-3. **Native RWX** is refused (`STATUS_DYNAMIC_CODE_BLOCKED`). Native ARM64/ARM64EC JITs in Windows
-   apps (rare; x64 JITs are fine) don't work. Hotpatching native images with
-   `PAGE_EXECUTE_READWRITE` is refused; `PAGE_READWRITE` + restore works (re-prime) while attached.
-4. **Protection not enforced on primed pages:** `PAGE_NOACCESS`/`PAGE_GUARD`/`PAGE_READONLY` on a primed
-   page leaves it r-x on the host (keeping it executable is worth more than the fault). Guard pages
-   inside native code are unusual.
-5. Native file mappings with execute (non-image `SEC_COMMIT` sections mapped executable in a native
-   process) are not primed (exec dropped). Shared writable image sections next to code: warning, code
-   on that page won't run.
-6. Each prime/unprime runs with `virtual_mutex` held and may take a second or more (lazy priming,
-   big images): other threads' page faults wait. Acceptable at startup; watch for stalls.
-7. Primed memory is resident (one dirty byte per page plus the code itself); images' code is no longer
-   file-backed. Memory budget: ~6 GB.
-8. box64ec still has to redirect guest KUSER accesses (§4) and update its copy of `winios.h`.
-9. `TASK_VM_INFO.max_address` is assumed to reflect the iOS map size (it does on macOS: 0x7ffffe000000);
-   not yet checked on the device. Fallback is 64 GB. The ARM64EC code map reserves 4 GB of address
-   space top-down (upstream behaviour), which is fine in a ≥ 64 GB map.
-10. Untested on device: everything in §2–§5 beyond what the host test covers (the range list and the
-    prime/unprime helpers). `virtual.c`'s policy has only been compiled.
+1. **Detaching ends native loading.** After `wi_jit_detach`, new native DLLs and native
+   `VirtualProtect(PAGE_EXECUTE_*)` fail (`STATUS_DYNAMIC_CODE_BLOCKED`). Already-loaded images keep
+   working, including emulated stores (aliases stay mapped). Later: pre-primed image arena or signed-code
+   remapping (`M2-signed-code-results.md`).
+2. **The 64 GB squeeze** (§2.4): with StikDebug, all native code + the JIT cache share the app's ~2 GB.
+3. **Store emulation cost** on mixed pages (§2.2), especially while the debugger is attached; kernel
+   writes into such pages return `EFAULT`. SIMD multi-structure stores (ST1–ST4), STGP/MTE and CASP are
+   not emulated (→ access violation).
+4. **Protection not enforced on primed pages** (no-access, guard, read-only).
+5. Native RWX is refused; native ARM64/ARM64EC JITs in apps don't work (x64 JITs are fine).
+6. Native file mappings with execute (non-image sections) aren't primed. Shared writable image sections
+   next to code: warning, the code on that page won't run.
+7. Priming runs with `virtual_mutex` held and can take a second or more.
+8. Primed memory is resident; image code is no longer file-backed.
+9. box64ec: guest KUSER redirect (§4); link box64ec.dll with ≥ 16 KB section alignment (its `.hexpthk`
+   shares a host page with the IAT — works now, but every IAT store is an emulated fault).
+10. `munmap` of primed pages (instead of `MAP_FIXED` over them) is the assumption behind unloading and
+    re-mapping; the EPERM was observed for `MAP_FIXED`, `munmap` itself is untested on the device.
+11. Unix-side `try_map_free_area … 0x100000000` (first-device-run blocker 5) not investigated.

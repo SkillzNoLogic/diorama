@@ -1,6 +1,7 @@
 # M2: ntdll host hooks (contract between the app and ntdll.so)
 
-Status: 2026-12-20. Header: `vendor/wine/include/wine/winios_host.h` (branch `winios/m2-integrate`).
+Status: 2026-12-20, **version 2** (adds `exec_address_limit`; version 1 tables are still
+accepted, and then mean "64 GB"). Header: `vendor/wine/include/wine/winios_host.h` (branch `winios/m2-integrate`).
 The header is plain C with no Wine includes; copy it or add `vendor/wine/include/wine` to the app's
 header path. Background: `ntdll-integration.md` (what ntdll does with the hooks).
 
@@ -28,16 +29,16 @@ if (set(&hooks)) fail();                 // 2. before __wine_main
 - Call `wi_jit_init` **before** `__wine_main`. ntdll reserves most free address space below 8 GB
   when it starts (`reserve_area`) and grows that by 4 GB at a time; a pool created first is
   simply skipped. A pool created later still works, as long as it lands below 64 GB.
-- `__wine_winios_set_host_hooks` returns 0 (ok), -1 (bad table: `size` smaller than version 1's struct,
-  `version` != 1, or a required hook is NULL), -2 (Wine already started; ignored). ntdll copies the
-  table, so it may live on the stack.
+- `__wine_winios_set_host_hooks` returns 0 (ok), -1 (bad table: version not 1 or 2, `size` smaller than
+  that version's struct (`WINIOS_HOST_HOOKS_V1_SIZE` / `sizeof`), or a required hook is NULL), -2 (Wine
+  already started; ignored). ntdll copies the table, so it may live on the stack.
 
 ## The hooks
 
 | Hook | Req. | wi_jit implementation | Called when |
 |---|---|---|---|
 | `jit_make_executable_at(addr, len)` → RW alias or NULL | yes | `wi_jit_make_executable_at` | loading a native (ARM64 / ARM64EC / ARM64X) PE image; `NtProtectVirtualMemory` / `NtAllocateVirtualMemory` adding execute on native memory |
-| `jit_release_alias(addr)` → nonzero ok | yes | `wi_jit_release_alias` | always, right after ntdll finishes writing through the alias |
+| `jit_release_alias(addr)` → nonzero ok | yes | `wi_jit_release_alias` | when ntdll unmaps or replaces primed pages (it keeps the alias until then) |
 | `jit_flush(rx, len)` | yes | `wi_jit_flush` | after writing code through an alias, after zero-filling a JIT block |
 | `jit_available()` → nonzero = yes | no (NULL = yes) | `wi_jit_debugger_attached() && !wi_jit_get_status().detached` | before an execute request that needs priming, to fail early with `STATUS_DYNAMIC_CODE_BLOCKED` |
 | `jit_alloc(size, align, &rx, &rw)` → `WINIOS_JIT_*` | no | `wi_jit_alloc(size, align)`; `!wi_jit_is_initialized()` → `WINIOS_JIT_UNAVAILABLE`; `rx == NULL` → `WINIOS_JIT_NO_MEMORY` | `__wine_winios_jit_alloc` (box64ec dynarec chunks) |
@@ -45,6 +46,7 @@ if (set(&hooks)) fail();                 // 2. before __wine_main
 | `host_page_size()` | no (NULL = `sysconf`) | `return WI_JIT_PAGE;` | once at startup (checked against `sysconf(_SC_PAGESIZE)`) |
 | `log(level, msg)` | no (NULL = stderr) | `wi_wine_log("ntdll[%d]: %s", level, msg)` | WiniOS-specific events only (levels `WINIOS_LOG_ERROR..TRACE`) |
 | `jit_error()` | no | `wi_jit_error` | after a failed `jit_*` call, to add the reason to ntdll's log line |
+| `exec_address_limit` (v2, a value) | no (0 = 64 GB) | 64 GB with StikDebug; `(size_t)-1` with the WiniOS lldb server (no limit) | placement: native code below it, other memory above it when possible |
 
 ### Exact semantics
 
@@ -58,16 +60,17 @@ Wine thread could hold while calling into the app. They may block for seconds (p
 `jit_alloc` and `jit_free` is a multiple of the host page size (16 KB). `jit_flush` takes any range.
 
 **`jit_make_executable_at(addr, len)`**
-- The range is already mapped by ntdll (anonymous memory: `PROT_NONE`, `r--` or `rw-`), never above
-  64 GB if ntdll can help it (it places native images and native executable allocations below 64 GB).
+- The range is already mapped by ntdll (ntdll makes it `r--` just before the call), below
+  `exec_address_limit` if ntdll can help it (native images and native executable allocations are
+  placed below it).
 - Must **preserve the current contents** (move-and-copy for touched pages, as `wi_jit_make_executable_at`
   already does; untouched pages are just primed). On return the range is r-x at `addr`.
-- Returns an RW alias of `addr` (same physical pages), or NULL on failure. ntdll then writes through
-  the alias, calls `jit_flush(addr, len)` and **always** calls `jit_release_alias(addr)` before it
-  returns. ntdll never keeps an alias.
-- ntdll may later unmap the r-x pages, replace them with fresh RW pages (when Windows code asks for
-  write access to them), or ask to prime an overlapping range again. The app must not assume a
-  range stays primed and must not keep state beyond the alias.
+- Returns an RW alias of `addr` (same physical pages), or NULL on failure. ntdll writes through the
+  alias, calls `jit_flush(addr, len)`, and **keeps the alias** while the pages stay primed: stores to
+  writable 4 KB Windows pages that share a 16 KB host page with code are emulated through it. Right
+  before ntdll unmaps primed pages it calls `jit_release_alias(addr)` (same `addr` as the prime) and
+  then `munmap`s the r-x pages itself (iOS refuses `MAP_FIXED` over primed pages). It may later prime
+  an overlapping range again. ntdll never makes primed pages writable in place.
 - Fast path ntdll uses for PE images: the image range is freshly mapped and untouched, ntdll calls
   this for the executable sections first and fills them through the alias. Slow path (`VirtualProtect`
   on data an app already wrote): the pages are touched, so the hook does the move-and-copy.
@@ -91,7 +94,7 @@ Wine thread could hold while calling into the app. They may block for seconds (p
 |---|---|
 | hooks not set, or `jit_make_executable_at` fails while loading a native PE image | image load fails with `STATUS_DYNAMIC_CODE_BLOCKED`; the log line names the image and the hook error |
 | `NtProtectVirtualMemory`/`NtAllocateVirtualMemory` asks for execute on native memory and `jit_available()` is false or priming fails | `STATUS_DYNAMIC_CODE_BLOCKED` (Windows' "arbitrary code guard" status; apps already handle it) |
-| native `PAGE_EXECUTE_READWRITE` / `PAGE_EXECUTE_WRITECOPY` allocation or protection | `STATUS_DYNAMIC_CODE_BLOCKED` (W^X can't be honoured at one address) |
+| native `PAGE_EXECUTE_READWRITE` / `PAGE_EXECUTE_WRITECOPY` allocation or protection | `STATUS_DYNAMIC_CODE_BLOCKED` (refused on purpose: every store would be a fault) |
 | `__wine_winios_jit_alloc` with no `jit_alloc` hook / `WINIOS_JIT_UNAVAILABLE` | `STATUS_DYNAMIC_CODE_BLOCKED` |
 | x64 (emulated) code asking for any execute protection | succeeds; the host pages just don't get `PROT_EXEC` (box64ec reads guest code as data) |
 
@@ -123,6 +126,7 @@ static void  h_log(int lvl, const char *m)  { wi_wine_log("ntdll[%d]: %s", lvl, 
 
 static const struct winios_host_hooks hooks = {
     .size = sizeof(hooks), .version = WINIOS_HOST_HOOKS_VERSION,
+    .exec_address_limit = 0,   /* StikDebug: 64 GB. Mac lldb server: (size_t)-1 */
     .jit_make_executable_at = h_make_exec, .jit_release_alias = h_release, .jit_flush = h_flush,
     .jit_available = h_available, .jit_alloc = h_alloc, .jit_free = h_free,
     .host_page_size = h_page, .log = h_log, .jit_error = wi_jit_error,

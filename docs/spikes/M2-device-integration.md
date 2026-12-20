@@ -22,3 +22,12 @@ Run: `scripts/build-inproc-device-test.sh` then `device-jit-test.sh … --no-deb
   (handshake, task-port memory read/write, events, registry, 2nd process + SIGQUIT to its
   thread only, host survives, exit code 42, clean stop + registry flush). Re-verified by main.
 - Merged tree for further work: `vendor/wine` branch **`winios/m2-merge`** (ios-build − 0007 + inproc-server).
+
+## 2026-12-20: clean ARM64 hello + first x64 attempt (m2-integrate 0001–0010, box64 0001–0006)
+- ✅ **Stock 4 KB-section `hello-aarch64.exe`, no local patches:** loaded at preferred base
+  0x140000000, ntdll/kernelbase/kernel32/ucrtbase builtin, prints `hello from aarch64`.
+  Only error: wineboot can't spawn (expected; prefix template pending).
+- 🟡 **x64 `hello-x86_64.exe`** with box64ec.dll bundled as `system32/xtajit64.dll`:
+  ARM64EC mode engages; `xtajit64.dll` loads at 0x118D20000; hello.exe + kernelbase/kernel32/ucrtbase load;
+  then `virtual_setup_exception stack overflow 1632 bytes addr 0x118c0cff8` (inside ntdll.dll) ~5 s in.
+  Log: `docs/m2/x64-first-run.log`. Being debugged by agent x64-Bringup.

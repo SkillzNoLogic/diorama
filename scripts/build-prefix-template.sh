@@ -103,26 +103,17 @@ unset DISPLAY WAYLAND_DISPLAY
 WINE="${BUILD}/wine"
 SERVER="${BUILD}/server/wineserver"
 "${SERVER}" -k 2>/dev/null || true
-"${SERVER}" -p          # persistent: keep the server (and the volatile keys) alive between commands
 "${WINE}" wineboot --init > "${WORK}/wineboot.log" 2>&1 || { tail -30 "${WORK}/wineboot.log"; exit 1; }
-"${WINE}" wineboot --shutdown >/dev/null 2>&1 || true   # stop services.exe etc., keep the server
 
 # ---------------------------------------------------------------- 3. registry
 log "registry tweaks"
-REGDIR="${WORK}/reg"; mkdir -p "${REGDIR}"
-# Keys wineboot creates as REG_OPTION_VOLATILE on every boot. Wineboot never runs on iOS, so
-# they are exported here and re-added as ordinary keys (see prefix-template.md §3.2).
-for k in "HKCU\\Volatile Environment" \
-         "HKLM\\System\\CurrentControlSet\\Control\\ComputerName\\ActiveComputerName"; do
-  f="${REGDIR}/vol-$(echo "$k" | tr '\\ ' '__').reg"
-  "${WINE}" reg export "$k" "Z:${f}" /y > /dev/null 2>&1 || echo "warning: could not export $k"
-done
-cp "${HERE}/template.reg" "${REGDIR}/template.reg"
-"${WINE}" regedit /S "Z:${REGDIR}/template.reg"
-"${SERVER}" -k   # saves system.reg / user.reg / userdef.reg and exits
+"${WINE}" wineboot --shutdown >/dev/null 2>&1 || true
+"${SERVER}" -k 2>/dev/null || true   # flushes system.reg / user.reg / userdef.reg
+"${SERVER}" -w 2>/dev/null || true
 sleep 1
-
-python3 -I "${HERE}/fix-registry.py" "${WINEPREFIX}" "${REGDIR}" "${USERNAME_GENERIC}" "${COMPUTERNAME_GENERIC}" "${WORK}"
+# Everything that must not leak into the template: host name, real user, real home, repo path.
+python3 -I "${HERE}/fix-registry.py" "${WINEPREFIX}" "${USERNAME_GENERIC}" "${COMPUTERNAME_GENERIC}" \
+  "$(hostname -s)" "$(id -un)" "$(eval echo ~"$(id -un)")" "${ROOT}" "${WORK}" | tee "${WORK}/registry-changes.txt"
 
 # ---------------------------------------------------------------- 4. files
 log "files"
@@ -153,7 +144,15 @@ MANIFEST="${WORK}/manifest.txt"
 } > "${MANIFEST}"
 if [[ ${FULL_DLLS} -eq 0 ]]; then
   log "replacing builtin copies with placeholders"
-  python3 -I "${HERE}/mkplaceholder.py" "${P}/drive_c/windows" >> "${MANIFEST}"
+  python3 -I "${HERE}/mkplaceholder.py" "${P}/drive_c" >> "${MANIFEST}"
+  # Files kept whole (export name != file name, e.g. winsxs comctl32 v6): drop their DWARF.
+  grep '^kept' "${MANIFEST}" | cut -f2 | while read -r f; do
+    llvm-strip --strip-debug "${P}/drive_c/${f}" 2>/dev/null || "${MINGW}/bin/aarch64-w64-mingw32-strip" --strip-debug "${P}/drive_c/${f}"
+  done
+else
+  log "stripping DWARF from the full builtin copies"
+  find "${P}/drive_c" -type f \( -iname '*.dll' -o -iname '*.exe' -o -iname '*.sys' -o -iname '*.drv' -o -iname '*.cpl' -o -iname '*.ocx' -o -iname '*.acm' -o -iname '*.ax' -o -iname '*.tlb' \) \
+    -exec "${MINGW}/bin/aarch64-w64-mingw32-strip" --strip-debug {} + 2>/dev/null || true
 fi
 echo "# size after: $(du -sk "${P}" | cut -f1) KiB" >> "${MANIFEST}"
 
