@@ -5,6 +5,7 @@
 //
 // Bundle layout (scripts/stage-wine-runtime.sh, project.yml):
 //   WiniOS.app/wine/lib/wine/aarch64-unix/ntdll.so      (signed dylib)
+//   WiniOS.app/wine/lib/wine/aarch64-unix/{win32u,wineuikit}.so   (windowed programs; wi_display.h)
 //   WiniOS.app/wine/lib/wine/aarch64-windows/*.dll
 //   WiniOS.app/wine/share/wine/nls/*.nls
 //   WiniOS.app/Frameworks/libwineserver_inproc.dylib
@@ -43,7 +44,9 @@ bool wi_wine_runtime_present(void);
 
 /// Prepares `prefix_dir` for a run: if it has no drive_c, copies the bundled prefix
 /// template (WiniOS.app/wine/prefix-template) or creates a minimal prefix
-/// (drive_c/windows/system32, dosdevices/c: -> ../drive_c). Then, if exe_src is not NULL,
+/// (drive_c/windows/system32, dosdevices/c: -> ../drive_c); if it has a drive_c but no
+/// registry (a bottle skeleton made by the app), merges the template in without touching
+/// existing files. Then, if exe_src is not NULL,
 /// copies it to drive_c/<exe_name>. Returns 0, or -1 with wi_wine_error().
 int wi_wine_prepare_prefix(const char *prefix_dir, const char *exe_src, const char *exe_name);
 

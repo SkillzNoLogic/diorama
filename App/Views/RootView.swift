@@ -2,11 +2,13 @@ import SwiftUI
 
 struct RootView: View {
     @Environment(BottleStore.self) private var store
+    @Environment(WineSession.self) private var session
     @State private var showNewBottle = false
     @State private var showJIT = false
 
     var body: some View {
         @Bindable var store = store
+        @Bindable var session = session
         NavigationSplitView {
             List {
                 Section {
@@ -43,6 +45,7 @@ struct RootView: View {
         } detail: {
             ContentUnavailableView("Select a bottle", systemImage: "shippingbox")
         }
+        .fullScreenCover(isPresented: $session.isPresented) { DesktopScreen().environment(session) }
         .sheet(isPresented: $showNewBottle) { NewBottleView() }
         .sheet(isPresented: $showJIT) { NavigationStack { JITStatusView() } }
         .alert("Error", isPresented: Binding(get: { store.lastError != nil },

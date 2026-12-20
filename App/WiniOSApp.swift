@@ -16,6 +16,7 @@ struct WiniOSApp: App {
             RootView()
                 .environment(store)
                 .environment(jit)
+                .environment(WineSession.shared)
         }
     }
 }
@@ -35,6 +36,10 @@ struct WiniOSApp: App {
 ///                        -wine-exe=<file in wine/tests/>  -wine-timeout=<s> (how long to wait for the program, default 90)
 ///                        -wine-env=K=V (repeatable): set an environment variable for Wine and the
 ///                        Windows program (e.g. -wine-env=BOX64_DYNAREC=0 -wine-env=BOX64_LOG=2)
+///                        -wine-gui: show the Windows desktop (DesktopScreen) and run the program
+///                        on it through the UIKit display driver; -wine-scale=<f> Windows pixels
+///                        per point (default 1). Unattended input/evidence: -wine-tap=, -wine-rtap=,
+///                        -wine-key=, -wine-shot= (DesktopDiagnostics in Views/DesktopView.swift)
 ///   -selftest-stop       raise SIGSTOP when finished, handing control back to lldb
 ///                        (skipped if the debugger already detached, e.g. after wi_jit_detach)
 enum DiagnosticReport {
@@ -130,19 +135,36 @@ enum DiagnosticReport {
             setenv(String(pair[..<eq]), String(pair[pair.index(after: eq)...]), 1)
             log("wine: env \(pair)")
         }
-        let rc = wineLog.withCString { lp in
-            debug.withCString { dbg in
-                o.log_path = lp
-                o.winedebug = dbg
-                return wi_wine_launch_ex(&o, prefix, "C:\\hello.exe", 0, nil)
+        if args.contains("-wine-gui") {
+            // The desktop view has to exist first: its size is the Windows desktop size.
+            var request = WineLaunchRequest(prefix: prefix, program: "C:\\hello.exe")
+            request.winedebug = debug
+            request.logPath = wineLog
+            request.jitMode = o.jit_mode
+            request.jitReserveMB = Int(o.jit_reserve >> 20)
+            request.serverDebug = o.server_debug
+            request.scale = Double(arg("wine-scale") ?? "") ?? 1
+            request.preparePrefix = false
+            DispatchQueue.main.async { MainActor.assumeIsolated { WineSession.shared.begin(request) } }
+            log("wine: gui launch requested (jit \(jit), WINEDEBUG=\(debug)); log \(wineLog)")
+        } else {
+            let rc = wineLog.withCString { lp in
+                debug.withCString { dbg in
+                    o.log_path = lp
+                    o.winedebug = dbg
+                    return wi_wine_launch_ex(&o, prefix, "C:\\hello.exe", 0, nil)
+                }
             }
+            guard rc == 0 else { log("RESULT wine: launch failed: \(String(cString: wi_wine_error()))"); return }
+            log("wine: launched (jit \(jit), WINEDEBUG=\(debug)); log \(wineLog)")
         }
-        guard rc == 0 else { log("RESULT wine: launch failed: \(String(cString: wi_wine_error()))"); return }
-        log("wine: launched (jit \(jit), WINEDEBUG=\(debug)); log \(wineLog)")
         let timeout = Double(arg("wine-timeout") ?? "") ?? 90
         let start = Date()
         while Date().timeIntervalSince(start) < timeout {
             sleep(5)
+            if args.contains("-wine-gui"), case .failed(let message) = DispatchQueue.main.sync(execute: { MainActor.assumeIsolated { WineSession.shared.state } }) {
+                log("RESULT wine: gui launch failed: \(message)"); return
+            }
             log(String(format: "wine: still running after %.0f s", Date().timeIntervalSince(start)))
         }
         log("RESULT wine: no exit within \(Int(timeout)) s (hung?), see wine.log")

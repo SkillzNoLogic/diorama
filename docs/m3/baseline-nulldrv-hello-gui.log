@@ -1,0 +1,717 @@
+[winios   0.000s] launch: prefix /var/mobile/Containers/Data/Application/86B254BA-CE7A-4C55-95B0-CAEEBCC7BBA9/Documents/wine-hello-prefix, program C:\hello.exe (+0 args), log /var/mobile/Containers/Data/Application/86B254BA-CE7A-4C55-95B0-CAEEBCC7BBA9/Documents/wine.log
+[winios   0.613s] jit: 8 MB code cache primed in 0.56 s (server ext 1)
+[winios   0.703s] ntdll.so loaded from /private/var/containers/Bundle/Application/2C534086-A15C-4860-A25D-BCE4FCF80B43/WiniOS.app/wine/lib/wine/aarch64-unix/ntdll.so
+[winios   0.703s] hooks: installed (version 2)
+[winios   0.703s] env: WINEPREFIX=/var/mobile/Containers/Data/Application/86B254BA-CE7A-4C55-95B0-CAEEBCC7BBA9/Documents/wine-hello-prefix WINEDEBUG=err+all,warn+all,+loaddll,+module,+process LANG=en_US.UTF-8 HOME=/private/var/mobile/Containers/Data/Application/86B254BA-CE7A-4C55-95B0-CAEEBCC7BBA9
+[winios   0.842s] wineserver: running in-process, client fd 3, WINESERVERSOCKET=3 WINESERVERMACHPORT=14091
+[winios   0.842s] vm (before __wine_main): min_address 0x102748000 max_address 0x8000000000, footprint 31 MB
+[winios   0.842s] vm   0x00103320000-0x00107324000      64 MB prot 3/3
+[winios   0.843s] vm   0x0010ac00000-0x00111340000     103 MB prot 1/3
+[winios   0.846s] vm   0x0016d5b8000-0x0016d5bc000       0 MB prot 0/7
+[winios   0.846s] vm   0x0016d5bc000-0x0016d6b8000       0 MB prot 3/7
+[winios   0.846s] vm   0x0016d6b8000-0x0016d6bc000       0 MB prot 0/7
+[winios   0.846s] vm   0x0016d6bc000-0x0016d744000       0 MB prot 3/7
+[winios   0.846s] vm   0x0016d7d0000-0x0016d7d4000       0 MB prot 0/7
+[winios   0.846s] vm   0x0016d7d4000-0x0016d85c000       0 MB prot 3/7
+[winios   0.846s] vm   0x0016d85c000-0x0016d860000       0 MB prot 0/7
+[winios   0.846s] vm   0x0016d860000-0x0016d8e8000       0 MB prot 3/7
+[winios   0.846s] vm   0x0016d8e8000-0x0016d8ec000       0 MB prot 0/7
+[winios   0.846s] vm   0x0016d8ec000-0x0016d974000       0 MB prot 3/7
+[winios   0.846s] vm   0x0016da8c000-0x0016da90000       0 MB prot 0/7
+[winios   0.846s] vm   0x0016da90000-0x0016db18000       0 MB prot 3/7
+[winios   0.846s] vm   0x0016dba4000-0x0016dba8000       0 MB prot 0/7
+[winios   0.846s] vm   0x0016dba8000-0x0016dc30000       0 MB prot 3/7
+[winios   0.846s] vm   0x0016dc30000-0x0016dc34000       0 MB prot 0/7
+[winios   0.846s] vm   0x0016dc34000-0x0016e43c000       8 MB prot 3/7
+[winios   0.846s] vm   0x00180000000-0x0019a000000     416 MB prot 1/1 submap
+[winios   0.846s] vm   0x0019e000000-0x001fa000000    1472 MB prot 1/1 submap
+[winios   0.847s] vm   0x00200000000-0x00202000000      32 MB prot 1/1 submap
+[winios   0.847s] vm   0x00202000000-0x002021b0000       1 MB prot 1/1 submap
+[winios   0.847s] vm   0x002021b0000-0x002021d4000       0 MB prot 1/3
+[winios   0.847s] vm   0x002021d4000-0x00204408000      34 MB prot 3/3
+[winios   0.847s] vm   0x00204408000-0x0020b4e0000     112 MB prot 1/3
+[winios   0.847s] vm   0x0020b4e0000-0x0020c000000      11 MB prot 1/1 submap
+[winios   0.847s] vm   0x0020c000000-0x00282000000    1888 MB prot 1/1 submap
+[winios   0.847s] vm   0x00282000000-0x00283520000      21 MB prot 1/1 submap
+[winios   0.848s] vm   0x00283520000-0x0028542c000      31 MB prot 1/3
+[winios   0.848s] vm   0x0028542c000-0x00286000000      11 MB prot 1/1 submap
+[winios   0.848s] vm   0x00286000000-0x0028a000000      64 MB prot 1/1 submap
+[winios   0.848s] vm   0x0028a000000-0x0028bafc000      26 MB prot 1/1 submap
+[winios   0.848s] vm   0x0028bafc000-0x0028bb00000       0 MB prot 1/3
+[winios   0.848s] vm   0x0028bb00000-0x0028d53c000      26 MB prot 3/3
+[winios   0.848s] vm   0x0028d53c000-0x0029308c000      91 MB prot 1/3
+[winios   0.848s] vm   0x0029308c000-0x00294000000      15 MB prot 1/1 submap
+[winios   0.848s] vm   0x00294000000-0x002da000000    1120 MB prot 1/1 submap
+[winios   0.848s] vm   0x002da000000-0x002da81c000       8 MB prot 1/1 submap
+[winios   0.848s] vm   0x002da81c000-0x002da820000       0 MB prot 5/7
+[winios   0.848s] vm   0x002da820000-0x002da824000       0 MB prot 5/7
+[winios   0.848s] vm   0x002da824000-0x002dc000000      23 MB prot 1/1 submap
+[winios   0.848s] vm   0x002dc000000-0x002e2000000      96 MB prot 1/1 submap
+[winios   0.848s] vm   0x002e2000000-0x002e34d0000      20 MB prot 1/1 submap
+[winios   0.849s] vm   0x002e34d0000-0x002e5218000      29 MB prot 1/3
+[winios   0.849s] vm   0x002e5218000-0x002e6000000      13 MB prot 1/1 submap
+[winios   0.849s] vm   0x002e6000000-0x002e8000000      32 MB prot 1/1 submap
+[winios   0.849s] vm   0x002e8000000-0x002e9a6c000      26 MB prot 1/1 submap
+[winios   0.849s] vm   0x002e9a6c000-0x002e9a70000       0 MB prot 1/3
+[winios   0.849s] vm   0x002e9a70000-0x002ea994000      15 MB prot 3/3
+[winios   0.849s] vm   0x002ea994000-0x002ee110000      55 MB prot 1/3
+[winios   0.849s] vm   0x002ee110000-0x002f0000000      30 MB prot 1/1 submap
+[winios   0.849s] vm   0x002f0000000-0x00fc0000000   52480 MB prot 1/1 submap
+[winios   0.849s] vm   0x00fc0000000-0x01000000000    1024 MB prot 0/0
+[winios   0.849s] vm   0x01000000000-0x07000000000  393216 MB prot 0/0
+[winios   0.849s] vm (before __wine_main): 1168 regions
+[winios   0.849s] vm probe: vm_allocate FIXED 64 KB at 0x140000000 -> (os/kern) successful
+[winios   0.849s] vm probe: vm_allocate FIXED 64 KB at 0x7fffe0000 -> (os/kern) no space available
+[winios   0.849s] vm probe: vm_allocate FIXED 64 KB at 0x17ffe0000 -> (os/kern) successful
+[winios   0.849s] vm probe: vm_allocate FIXED 64 KB at 0xf7ffe0000 -> (os/kern) no space available
+[winios   0.849s] vm probe: vm_allocate FIXED 64 KB at 0x107ffe0000 -> (os/kern) no space available
+[winios   0.849s] vm probe: vm_allocate FIXED 64 KB at 0x707ffe0000 -> (os/kern) successful
+[winios   0.849s] vm probe: vm_allocate FIXED 64 KB at 0x7f7ffe0000 -> (os/kern) successful
+[winios   0.849s] vm probe: mmap(NULL, 64 GB, PROT_NONE) -> 0x7000000000
+[winios   0.849s] calling __wine_main(2, {"wine", "C:\hello.exe", ...}) on thread 0x16f443000
+[spike] wine: launched (jit attached, WINEDEBUG=err+all,warn+all,+loaddll,+module,+process); log /var/mobile/Containers/Data/Application/86B254BA-CE7A-4C55-95B0-CAEEBCC7BBA9/Documents/wine.log
+[winios   0.851s] ntdll[2]: host hooks v2: jit_alloc yes, jit_available yes, exec limit 0x1000000000
+[winios   0.851s] ntdll[2]: KUSER_SHARED_DATA at 0x707ffe0000
+0024:err:process:NtCreateUserProcess cannot create process L"C:\\windows\\system32\\wineboot.exe": not supported with the in-process wineserver
+0024:err:environ:run_wineboot failed to start wineboot c00000bb
+0024:trace:module:get_load_order got main exe default n,b for L"\\??\\C:\\hello.exe"
+0024:trace:module:get_load_order got main exe default n,b for L"\\??\\C:\\hello.exe"
+0024:trace:module:map_image_into_view_impl mapping PE file L"\\??\\C:\\hello.exe" at 0x140000000-0x140015000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section .text at 0x140001000 off 400 size 1000 virt eb6 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section .rdata at 0x140002000 off 1400 size c00 virt bc8 flags 40000040
+0024:trace:module:map_image_into_view_impl clearing 0x140002c00 - 0x140003000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section .buildid at 0x140003000 off 2000 size 200 virt 35 flags 40000040
+0024:trace:module:map_image_into_view_impl clearing 0x140003200 - 0x140004000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section .data at 0x140004000 off 2200 size 200 virt 98 flags c0000040
+0024:trace:module:map_image_into_view_impl clearing 0x140004200 - 0x140005000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section .pdata at 0x140005000 off 2400 size 200 virt d8 flags 40000040
+0024:trace:module:map_image_into_view_impl clearing 0x140005200 - 0x140006000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section .reloc at 0x140006000 off 2600 size 200 virt 48 flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x140006200 - 0x140007000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section /4 at 0x140007000 off 2800 size 1200 virt 11f8 flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x140008200 - 0x140009000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section /18 at 0x140009000 off 3a00 size 200 virt 30 flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x140009200 - 0x14000a000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section /58 at 0x14000a000 off 3c00 size 3200 virt 312e flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x14000d200 - 0x14000e000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section /70 at 0x14000e000 off 6e00 size 1c00 virt 1af5 flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x14000fc00 - 0x140010000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section /82 at 0x140010000 off 8a00 size 1000 virt fed flags 42000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section /33 at 0x140011000 off 9a00 size 200 virt f0 flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x140011200 - 0x140012000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section /47 at 0x140012000 off 9c00 size 2e00 virt 2d98 flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x140014e00 - 0x140015000
+0024:trace:module:winios_prime_image L"\\??\\C:\\windows\\system32\\ntdll.dll": 1 code run(s) primed
+0024:trace:module:map_image_into_view_impl mapping PE file L"\\??\\C:\\windows\\system32\\ntdll.dll" at 0x113c00000-0x113df0000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .text at 0x113c10000 off 10000 size 100000 virt f1da5 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .hexpthk at 0x113d10000 off 110000 size 10000 virt 3560 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .rdata at 0x113d20000 off 120000 size 60000 virt 52654 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .buildid at 0x113d80000 off 180000 size 10000 virt 35 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .data at 0x113d90000 off 190000 size 10000 virt 88c8 flags c0000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .pdata at 0x113da0000 off 1a0000 size 10000 virt fbac flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .a64xrm at 0x113db0000 off 1b0000 size 10000 virt 2308 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .eh_fram at 0x113dc0000 off 1c0000 size 10000 virt c18 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .rsrc at 0x113dd0000 off 1d0000 size 10000 virt 3cc flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .reloc at 0x113de0000 off 1e0000 size 10000 virt 9d8 flags 42000040
+0024:trace:module:map_image_into_view_impl relocating L"\\??\\C:\\windows\\system32\\ntdll.dll" dynamic base 180000000 -> 113c00000 mapped at 0x113c00000
+0024:trace:module:load_apiset_dll loaded L"\\??\\C:\\windows\\system32\\apisetschema.dll" apiset at 0x7000980000
+0024:trace:process:NtQueryInformationProcess (0xffffffffffffffff,0x00000025,0x700064f120,0x00000040,0x0)
+0024:trace:module:build_module loaded L"\\??\\C:\\hello.exe" 0000007000AB73B0 0000000140000000
+0024:trace:loaddll:build_module Loaded L"C:\\hello.exe" at 0000000140000000: native
+0024:trace:loaddll:build_ntdll_module Loaded L"C:\\windows\\system32\\ntdll.dll" at 0000000113C00000: builtin
+0024:trace:module:load_dll looking for L"C:\\windows\\system32\\box64ec.dll" in (null)
+0024:trace:module:get_load_order got hardcoded default for L"\\??\\C:\\windows\\system32\\box64ec.dll"
+0024:trace:module:find_builtin_dll looking for "box64ec.dll" for file L"\\??\\C:\\windows\\system32\\box64ec.dll"
+0024:warn:module:find_builtin_dll cannot find builtin library for L"\\??\\C:\\windows\\system32\\box64ec.dll"
+0024:trace:module:winios_prime_image L"\\??\\C:\\windows\\system32\\box64ec.dll": 1 code run(s) primed
+0024:trace:module:map_image_into_view_impl mapping PE file L"\\??\\C:\\windows\\system32\\box64ec.dll" at 0x113df0000-0x115f9c000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\box64ec.dll" section .text at 0x113df4000 off 400 size 4af600 virt 4af516 flags 60000020
+0024:trace:module:map_image_into_view_impl clearing 0x1142a3600 - 0x1142a4000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\box64ec.dll" section .hexpthk at 0x1142a4000 off 4afa00 size 200 virt f0 flags 60000020
+0024:trace:module:map_image_into_view_impl clearing 0x1142a4200 - 0x1142a8000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\box64ec.dll" section .rdata at 0x1142a8000 off 4afc00 size 2c400 virt 2c290 flags 40000040
+0024:trace:module:map_image_into_view_impl clearing 0x1142d4400 - 0x1142d8000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\box64ec.dll" section .buildid at 0x1142d8000 off 4dc000 size 200 virt 35 flags 40000040
+0024:trace:module:map_image_into_view_impl clearing 0x1142d8200 - 0x1142dc000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\box64ec.dll" section .data at 0x1142dc000 off 4dc200 size 600 virt 10a9f50 flags c0000040
+0024:trace:module:map_image_into_view_impl clearing 0x1142dc600 - 0x1142e0000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\box64ec.dll" section .pdata at 0x115388000 off 4dc800 size 9e00 virt 9cc0 flags 40000040
+0024:trace:module:map_image_into_view_impl clearing 0x115391e00 - 0x115394000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\box64ec.dll" section .a64xrm at 0x115394000 off 4e6600 size 200 virt 80 flags 40000040
+0024:trace:module:map_image_into_view_impl clearing 0x115394200 - 0x115398000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\box64ec.dll" section .reloc at 0x115398000 off 4e6800 size 800 virt 608 flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x115398800 - 0x11539c000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\box64ec.dll" section /4 at 0x11539c000 off 4e7000 size 2a200 virt 2a05e flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x1153c6200 - 0x1153c8000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\box64ec.dll" section /18 at 0x1153c8000 off 511200 size 200 virt 120 flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x1153c8200 - 0x1153cc000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\box64ec.dll" section /58 at 0x1153cc000 off 511400 size 40a000 virt 409fb2 flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x1157d6000 - 0x1157d8000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\box64ec.dll" section /70 at 0x1157d8000 off 91b400 size 1c4c00 virt 1c4be9 flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x11599cc00 - 0x1159a0000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\box64ec.dll" section /82 at 0x1159a0000 off ae0000 size 3df200 virt 3df0fe flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x115d7f200 - 0x115d80000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\box64ec.dll" section /33 at 0x115d80000 off ebf200 size 44200 virt 44040 flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x115dc4200 - 0x115dc8000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\box64ec.dll" section /47 at 0x115dc8000 off f03400 size 1d2e00 virt 1d2d14 flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x115f9ae00 - 0x115f9c000
+0024:trace:module:map_image_into_view_impl relocating L"\\??\\C:\\windows\\system32\\box64ec.dll" dynamic base 180000000 -> 113df0000 mapped at 0x113df0000
+0024:trace:module:load_dll looking for L"ntdll.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ntdll.dll" for L"ntdll.dll" at 0000000113C00000, count=2
+0024:trace:module:build_module loaded L"\\??\\C:\\windows\\system32\\box64ec.dll" 0000007000AB78D0 0000000113DF0000
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\box64ec.dll" at 0000000113DF0000: builtin
+0024:trace:module:load_dll Loaded module L"\\??\\C:\\windows\\system32\\box64ec.dll" at 0000000113DF0000
+0024:trace:module:LdrGetDllHandleEx flags 0x1, load_path 0000000000000000, dll_characteristics 0000000000000000, name 000000700064E668, base 000000700064E660.
+0024:trace:module:LdrGetDllHandleEx L"ntdll.dll" -> 0000000113C00000 (load path (null))
+0024:warn:file:NtQueryAttributesFile L"\\??\\C:\\users\\winios\\.box64rc" not found (c0000034)
+0024:trace:module:LdrGetDllFullName module 0000000000000000, name 000000700064E600.
+0024:trace:module:LdrGetDllHandleEx flags 0x1, load_path 0000000000000000, dll_characteristics 0000000000000000, name 000000700064C5D0, base 000000700064C5C8.
+0024:trace:module:LdrGetDllHandleEx L"ntdll.dll" -> 0000000113C00000 (load path (null))
+0024:trace:module:LdrGetDllHandleEx flags 0x1, load_path 0000000000000000, dll_characteristics 0000000000000000, name 000000700064E650, base 000000700064E648.
+0024:trace:module:LdrGetDllHandleEx L"ntdll.dll" -> 0000000113C00000 (load path (null))
+0024:trace:module:load_dll looking for L"kernel32.dll" in (null)
+0024:warn:file:NtCreateFile L"\\??\\C:\\kernel32.dll" not found (c0000034)
+0024:trace:module:get_load_order got hardcoded default for L"\\??\\C:\\windows\\system32\\kernel32.dll"
+0024:trace:module:load_builtin L"\\??\\C:\\windows\\system32\\kernel32.dll" is a fake Wine dll
+0024:trace:module:find_builtin_dll looking for "kernel32.dll" for file L"\\??\\C:\\windows\\system32\\kernel32.dll"
+0024:trace:module:winios_prime_image L"\\??\\C:\\windows\\system32\\kernel32.dll": 1 code run(s) primed
+0024:trace:module:map_image_into_view_impl mapping PE file L"\\??\\C:\\windows\\system32\\kernel32.dll" at 0x115fa0000-0x1160e0000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .text at 0x115fb0000 off 10000 size 70000 virt 637c6 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .hexpthk at 0x116020000 off 80000 size 10000 virt 1780 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .rdata at 0x116030000 off 90000 size 40000 virt 33d78 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .buildid at 0x116070000 off d0000 size 10000 virt 35 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .data at 0x116080000 off e0000 size 10000 virt 7c0 flags c0000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .pdata at 0x116090000 off f0000 size 10000 virt 941c flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .a64xrm at 0x1160a0000 off 100000 size 10000 virt bc8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .eh_fram at 0x1160b0000 off 110000 size 10000 virt ab8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .rsrc at 0x1160c0000 off 120000 size 10000 virt 5458 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .reloc at 0x1160d0000 off 130000 size 10000 virt 10b8 flags 42000040
+0024:trace:module:map_image_into_view_impl relocating L"\\??\\C:\\windows\\system32\\kernel32.dll" dynamic base 180000000 -> 115fa0000 mapped at 0x115fa0000
+0024:trace:module:load_dll looking for L"kernelbase.dll" in (null)
+0024:warn:file:NtCreateFile L"\\??\\C:\\kernelbase.dll" not found (c0000034)
+0024:trace:module:get_load_order got hardcoded default for L"\\??\\C:\\windows\\system32\\kernelbase.dll"
+0024:trace:module:load_builtin L"\\??\\C:\\windows\\system32\\kernelbase.dll" is a fake Wine dll
+0024:trace:module:find_builtin_dll looking for "kernelbase.dll" for file L"\\??\\C:\\windows\\system32\\kernelbase.dll"
+0024:trace:module:winios_prime_image L"\\??\\C:\\windows\\system32\\kernelbase.dll": 1 code run(s) primed
+0024:trace:module:map_image_into_view_impl mapping PE file L"\\??\\C:\\windows\\system32\\kernelbase.dll" at 0x1160e0000-0x1164c0000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .text at 0x1160f0000 off 10000 size 100000 virt fa3d6 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .hexpthk at 0x1161f0000 off 110000 size 10000 virt 4f80 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .rdata at 0x116200000 off 120000 size 70000 virt 62da0 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .buildid at 0x116270000 off 190000 size 10000 virt 35 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .data at 0x116280000 off 1a0000 size 10000 virt 9394 flags c0000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .pdata at 0x116290000 off 1b0000 size 10000 virt d198 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .a64xrm at 0x1162a0000 off 1c0000 size 10000 virt 27c8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .eh_fram at 0x1162b0000 off 1d0000 size 10000 virt 838 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .rsrc at 0x1162c0000 off 1e0000 size 1f0000 virt 1ee01c flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .reloc at 0x1164b0000 off 3d0000 size 10000 virt c7c flags 42000040
+0024:trace:module:map_image_into_view_impl relocating L"\\??\\C:\\windows\\system32\\kernelbase.dll" dynamic base 180000000 -> 1160e0000 mapped at 0x1160e0000
+0024:trace:module:load_dll looking for L"ntdll.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ntdll.dll" for L"ntdll.dll" at 0000000113C00000, count=3
+0024:trace:module:build_module loaded L"\\??\\C:\\windows\\system32\\kernelbase.dll" 0000007000AE3CE0 00000001160E0000
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\kernelbase.dll" at 00000001160E0000: builtin
+0024:trace:module:load_dll Loaded module L"\\??\\C:\\windows\\system32\\kernelbase.dll" at 00000001160E0000
+0024:trace:module:load_dll looking for L"ntdll.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ntdll.dll" for L"ntdll.dll" at 0000000113C00000, count=4
+0024:trace:module:build_module loaded L"\\??\\C:\\windows\\system32\\kernel32.dll" 0000007000AE37E0 0000000115FA0000
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 0000000115FA0000: builtin
+0024:trace:module:load_dll Loaded module L"\\??\\C:\\windows\\system32\\kernel32.dll" at 0000000115FA0000
+0024:warn:file:NtCreateFile L"\\??\\C:\\hello.exe.manifest" not found (c0000034)
+0024:trace:module:needs_elevation image requested run level 0
+0024:trace:module:build_import_name found L"ucrtbase.dll" for L"api-ms-win-crt-stdio-l1-1-0.dll"
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in (null)
+0024:warn:file:NtCreateFile L"\\??\\C:\\ucrtbase.dll" not found (c0000034)
+0024:trace:module:get_load_order got hardcoded default for L"\\??\\C:\\windows\\system32\\ucrtbase.dll"
+0024:trace:module:load_builtin L"\\??\\C:\\windows\\system32\\ucrtbase.dll" is a fake Wine dll
+0024:trace:module:find_builtin_dll looking for "ucrtbase.dll" for file L"\\??\\C:\\windows\\system32\\ucrtbase.dll"
+0024:trace:module:winios_prime_image L"\\??\\C:\\windows\\system32\\ucrtbase.dll": 1 code run(s) primed
+0024:trace:module:map_image_into_view_impl mapping PE file L"\\??\\C:\\windows\\system32\\ucrtbase.dll" at 0x1164c0000-0x116700000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .text at 0x1164d0000 off 10000 size 140000 virt 136b98 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .hexpthk at 0x116610000 off 150000 size 10000 virt 8a80 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .rdata at 0x116620000 off 160000 size 60000 virt 54050 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .buildid at 0x116680000 off 1c0000 size 10000 virt 35 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .data at 0x116690000 off 1d0000 size 10000 virt 7440 flags c0000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .pdata at 0x1166a0000 off 1e0000 size 20000 virt 14ea4 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .a64xrm at 0x1166c0000 off 200000 size 10000 virt 4548 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .eh_fram at 0x1166d0000 off 210000 size 10000 virt 20d8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .rsrc at 0x1166e0000 off 220000 size 10000 virt 3f0 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .reloc at 0x1166f0000 off 230000 size 10000 virt c48 flags 42000040
+0024:trace:module:map_image_into_view_impl relocating L"\\??\\C:\\windows\\system32\\ucrtbase.dll" dynamic base 180000000 -> 1164c0000 mapped at 0x1164c0000
+0024:trace:module:load_dll looking for L"ntdll.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ntdll.dll" for L"ntdll.dll" at 0000000113C00000, count=5
+0024:trace:module:load_dll looking for L"kernel32.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\kernel32.dll" for L"kernel32.dll" at 0000000115FA0000, count=2
+0024:trace:module:build_module loaded L"\\??\\C:\\windows\\system32\\ucrtbase.dll" 0000007000AE4C30 00000001164C0000
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ucrtbase.dll" at 00000001164C0000: builtin
+0024:trace:module:load_dll Loaded module L"\\??\\C:\\windows\\system32\\ucrtbase.dll" at 00000001164C0000
+0024:trace:module:build_import_name found L"ucrtbase.dll" for L"api-ms-win-crt-locale-l1-1-0.dll"
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ucrtbase.dll" for L"ucrtbase.dll" at 00000001164C0000, count=2
+0024:trace:module:build_import_name found L"ucrtbase.dll" for L"api-ms-win-crt-runtime-l1-1-0.dll"
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ucrtbase.dll" for L"ucrtbase.dll" at 00000001164C0000, count=3
+0024:trace:module:build_import_name found L"ucrtbase.dll" for L"api-ms-win-crt-heap-l1-1-0.dll"
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ucrtbase.dll" for L"ucrtbase.dll" at 00000001164C0000, count=3
+0024:trace:module:build_import_name found L"ucrtbase.dll" for L"api-ms-win-crt-private-l1-1-0.dll"
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ucrtbase.dll" for L"ucrtbase.dll" at 00000001164C0000, count=3
+0024:trace:module:build_import_name found L"ucrtbase.dll" for L"api-ms-win-crt-string-l1-1-0.dll"
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ucrtbase.dll" for L"ucrtbase.dll" at 00000001164C0000, count=3
+0024:trace:module:load_dll looking for L"USER32.dll" in (null)
+0024:warn:file:NtCreateFile L"\\??\\C:\\USER32.dll" not found (c0000034)
+0024:trace:module:get_load_order got hardcoded default for L"\\??\\C:\\windows\\system32\\USER32.dll"
+0024:trace:module:load_builtin L"\\??\\C:\\windows\\system32\\USER32.dll" is a fake Wine dll
+0024:trace:module:find_builtin_dll looking for "user32.dll" for file L"\\??\\C:\\windows\\system32\\USER32.dll"
+0024:trace:module:winios_prime_image L"\\??\\C:\\windows\\system32\\USER32.dll": 1 code run(s) primed
+0024:trace:module:map_image_into_view_impl mapping PE file L"\\??\\C:\\windows\\system32\\USER32.dll" at 0x116700000-0x116a10000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\USER32.dll" section .text at 0x116710000 off 10000 size 130000 virt 126d9c flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\USER32.dll" section .hexpthk at 0x116840000 off 140000 size 10000 virt 23e0 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\USER32.dll" section .rdata at 0x116850000 off 150000 size 70000 virt 640c0 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\USER32.dll" section .buildid at 0x1168c0000 off 1c0000 size 10000 virt 35 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\USER32.dll" section .data at 0x1168d0000 off 1d0000 size 10000 virt 210c flags c0000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\USER32.dll" section .pdata at 0x1168e0000 off 1e0000 size 10000 virt df78 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\USER32.dll" section .a64xrm at 0x1168f0000 off 1f0000 size 10000 virt 11f8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\USER32.dll" section .eh_fram at 0x116900000 off 200000 size 10000 virt 1918 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\USER32.dll" section .rsrc at 0x116910000 off 210000 size f0000 virt e729c flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\USER32.dll" section .reloc at 0x116a00000 off 300000 size 10000 virt 1030 flags 42000040
+0024:trace:module:map_image_into_view_impl relocating L"\\??\\C:\\windows\\system32\\USER32.dll" dynamic base 180000000 -> 116700000 mapped at 0x116700000
+0024:trace:module:load_dll looking for L"gdi32.dll" in (null)
+0024:warn:file:NtCreateFile L"\\??\\C:\\gdi32.dll" not found (c0000034)
+0024:trace:module:get_load_order got hardcoded default for L"\\??\\C:\\windows\\system32\\gdi32.dll"
+0024:trace:module:load_builtin L"\\??\\C:\\windows\\system32\\gdi32.dll" is a fake Wine dll
+0024:trace:module:find_builtin_dll looking for "gdi32.dll" for file L"\\??\\C:\\windows\\system32\\gdi32.dll"
+0024:trace:module:winios_prime_image L"\\??\\C:\\windows\\system32\\gdi32.dll": 1 code run(s) primed
+0024:trace:module:map_image_into_view_impl mapping PE file L"\\??\\C:\\windows\\system32\\gdi32.dll" at 0x116a10000-0x116b90000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\gdi32.dll" section .text at 0x116a20000 off 10000 size a0000 virt 9df5d flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\gdi32.dll" section .hexpthk at 0x116ac0000 off b0000 size 10000 virt 1640 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\gdi32.dll" section .rdata at 0x116ad0000 off c0000 size 50000 virt 460d0 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\gdi32.dll" section .buildid at 0x116b20000 off 110000 size 10000 virt 35 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\gdi32.dll" section .data at 0x116b30000 off 120000 size 10000 virt 148c flags c0000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\gdi32.dll" section .pdata at 0x116b40000 off 130000 size 10000 virt 6d38 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\gdi32.dll" section .a64xrm at 0x116b50000 off 140000 size 10000 virt b28 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\gdi32.dll" section .eh_fram at 0x116b60000 off 150000 size 10000 virt a58 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\gdi32.dll" section .rsrc at 0x116b70000 off 160000 size 10000 virt 4484 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\gdi32.dll" section .reloc at 0x116b80000 off 170000 size 10000 virt f3c flags 42000040
+0024:trace:module:map_image_into_view_impl relocating L"\\??\\C:\\windows\\system32\\gdi32.dll" dynamic base 180000000 -> 116a10000 mapped at 0x116a10000
+0024:trace:module:load_dll looking for L"user32.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\USER32.dll" for L"user32.dll" at 0000000116700000, count=2
+0024:trace:module:load_dll looking for L"advapi32.dll" in (null)
+0024:warn:file:NtCreateFile L"\\??\\C:\\advapi32.dll" not found (c0000034)
+0024:trace:module:get_load_order got hardcoded default for L"\\??\\C:\\windows\\system32\\advapi32.dll"
+0024:trace:module:load_builtin L"\\??\\C:\\windows\\system32\\advapi32.dll" is a fake Wine dll
+0024:trace:module:find_builtin_dll looking for "advapi32.dll" for file L"\\??\\C:\\windows\\system32\\advapi32.dll"
+0024:trace:module:winios_prime_image L"\\??\\C:\\windows\\system32\\advapi32.dll": 1 code run(s) primed
+0024:trace:module:map_image_into_view_impl mapping PE file L"\\??\\C:\\windows\\system32\\advapi32.dll" at 0x116b90000-0x116ca0000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\advapi32.dll" section .text at 0x116ba0000 off 10000 size 50000 virt 489f6 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\advapi32.dll" section .hexpthk at 0x116bf0000 off 60000 size 10000 virt 11e0 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\advapi32.dll" section .rdata at 0x116c00000 off 70000 size 30000 virt 24130 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\advapi32.dll" section .buildid at 0x116c30000 off a0000 size 10000 virt 35 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\advapi32.dll" section .data at 0x116c40000 off b0000 size 10000 virt 6a4 flags c0000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\advapi32.dll" section .pdata at 0x116c50000 off c0000 size 10000 virt 504c flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\advapi32.dll" section .a64xrm at 0x116c60000 off d0000 size 10000 virt 8f8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\advapi32.dll" section .eh_fram at 0x116c70000 off e0000 size 10000 virt 538 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\advapi32.dll" section .rsrc at 0x116c80000 off f0000 size 10000 virt 3e8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\advapi32.dll" section .reloc at 0x116c90000 off 100000 size 10000 virt 954 flags 42000040
+0024:trace:module:map_image_into_view_impl relocating L"\\??\\C:\\windows\\system32\\advapi32.dll" dynamic base 180000000 -> 116b90000 mapped at 0x116b90000
+0024:trace:module:load_dll looking for L"kernelbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\kernelbase.dll" for L"kernelbase.dll" at 00000001160E0000, count=4
+0024:trace:module:load_dll looking for L"sechost.dll" in (null)
+0024:warn:file:NtCreateFile L"\\??\\C:\\sechost.dll" not found (c0000034)
+0024:trace:module:get_load_order got hardcoded default for L"\\??\\C:\\windows\\system32\\sechost.dll"
+0024:trace:module:load_builtin L"\\??\\C:\\windows\\system32\\sechost.dll" is a fake Wine dll
+0024:trace:module:find_builtin_dll looking for "sechost.dll" for file L"\\??\\C:\\windows\\system32\\sechost.dll"
+0024:trace:module:winios_prime_image L"\\??\\C:\\windows\\system32\\sechost.dll": 1 code run(s) primed
+0024:trace:module:map_image_into_view_impl mapping PE file L"\\??\\C:\\windows\\system32\\sechost.dll" at 0x116ca0000-0x116d60000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\sechost.dll" section .text at 0x116cb0000 off 10000 size 20000 virt 1f539 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\sechost.dll" section .hexpthk at 0x116cd0000 off 30000 size 10000 virt 360 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\sechost.dll" section .rdata at 0x116ce0000 off 40000 size 20000 virt 140a0 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\sechost.dll" section .buildid at 0x116d00000 off 60000 size 10000 virt 35 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\sechost.dll" section .data at 0x116d10000 off 70000 size 10000 virt 634 flags c0000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\sechost.dll" section .pdata at 0x116d20000 off 80000 size 10000 virt 2558 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\sechost.dll" section .a64xrm at 0x116d30000 off 90000 size 10000 virt 1b8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\sechost.dll" section .eh_fram at 0x116d40000 off a0000 size 10000 virt ef8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\sechost.dll" section .reloc at 0x116d50000 off b0000 size 10000 virt 4a8 flags 42000040
+0024:trace:module:map_image_into_view_impl relocating L"\\??\\C:\\windows\\system32\\sechost.dll" dynamic base 180000000 -> 116ca0000 mapped at 0x116ca0000
+0024:trace:module:load_dll looking for L"kernelbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\kernelbase.dll" for L"kernelbase.dll" at 00000001160E0000, count=5
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ucrtbase.dll" for L"ucrtbase.dll" at 00000001164C0000, count=3
+0024:trace:module:load_dll looking for L"kernel32.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\kernel32.dll" for L"kernel32.dll" at 0000000115FA0000, count=3
+0024:trace:module:load_dll looking for L"ntdll.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ntdll.dll" for L"ntdll.dll" at 0000000113C00000, count=6
+0024:trace:module:build_module loaded L"\\??\\C:\\windows\\system32\\sechost.dll" 0000007000AE6BB0 0000000116CA0000
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\sechost.dll" at 0000000116CA0000: builtin
+0024:trace:module:load_dll Loaded module L"\\??\\C:\\windows\\system32\\sechost.dll" at 0000000116CA0000
+0024:trace:module:load_dll looking for L"msvcrt.dll" in (null)
+0024:warn:file:NtCreateFile L"\\??\\C:\\msvcrt.dll" not found (c0000034)
+0024:trace:module:get_load_order got hardcoded default for L"\\??\\C:\\windows\\system32\\msvcrt.dll"
+0024:trace:module:load_builtin L"\\??\\C:\\windows\\system32\\msvcrt.dll" is a fake Wine dll
+0024:trace:module:find_builtin_dll looking for "msvcrt.dll" for file L"\\??\\C:\\windows\\system32\\msvcrt.dll"
+0024:trace:module:winios_prime_image L"\\??\\C:\\windows\\system32\\msvcrt.dll": 1 code run(s) primed
+0024:trace:module:map_image_into_view_impl mapping PE file L"\\??\\C:\\windows\\system32\\msvcrt.dll" at 0x116d60000-0x116f30000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\msvcrt.dll" section .text at 0x116d70000 off 10000 size 100000 virt f0e18 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\msvcrt.dll" section .hexpthk at 0x116e70000 off 110000 size 10000 virt 4780 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\msvcrt.dll" section .rdata at 0x116e80000 off 120000 size 40000 virt 34050 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\msvcrt.dll" section .buildid at 0x116ec0000 off 160000 size 10000 virt 35 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\msvcrt.dll" section .data at 0x116ed0000 off 170000 size 10000 virt 5dc8 flags c0000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\msvcrt.dll" section .pdata at 0x116ee0000 off 180000 size 10000 virt b9d4 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\msvcrt.dll" section .a64xrm at 0x116ef0000 off 190000 size 10000 virt 23c8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\msvcrt.dll" section .eh_fram at 0x116f00000 off 1a0000 size 10000 virt 1f8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\msvcrt.dll" section .rsrc at 0x116f10000 off 1b0000 size 10000 virt 3d8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\msvcrt.dll" section .reloc at 0x116f20000 off 1c0000 size 10000 virt 958 flags 42000040
+0024:trace:module:map_image_into_view_impl relocating L"\\??\\C:\\windows\\system32\\msvcrt.dll" dynamic base 180000000 -> 116d60000 mapped at 0x116d60000
+0024:trace:module:load_dll looking for L"ntdll.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ntdll.dll" for L"ntdll.dll" at 0000000113C00000, count=7
+0024:trace:module:load_dll looking for L"kernel32.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\kernel32.dll" for L"kernel32.dll" at 0000000115FA0000, count=4
+0024:trace:module:build_module loaded L"\\??\\C:\\windows\\system32\\msvcrt.dll" 0000007000AE6F10 0000000116D60000
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\msvcrt.dll" at 0000000116D60000: builtin
+0024:trace:module:load_dll Loaded module L"\\??\\C:\\windows\\system32\\msvcrt.dll" at 0000000116D60000
+0024:trace:module:load_dll looking for L"kernel32.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\kernel32.dll" for L"kernel32.dll" at 0000000115FA0000, count=5
+0024:trace:module:load_dll looking for L"ntdll.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ntdll.dll" for L"ntdll.dll" at 0000000113C00000, count=8
+0024:trace:module:build_module loaded L"\\??\\C:\\windows\\system32\\advapi32.dll" 0000007000AE68C0 0000000116B90000
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\advapi32.dll" at 0000000116B90000: builtin
+0024:trace:module:load_dll Loaded module L"\\??\\C:\\windows\\system32\\advapi32.dll" at 0000000116B90000
+0024:trace:module:load_dll looking for L"win32u.dll" in (null)
+0024:warn:file:NtCreateFile L"\\??\\C:\\win32u.dll" not found (c0000034)
+0024:trace:module:get_load_order got hardcoded default for L"\\??\\C:\\windows\\system32\\win32u.dll"
+0024:trace:module:load_builtin L"\\??\\C:\\windows\\system32\\win32u.dll" is a fake Wine dll
+0024:trace:module:find_builtin_dll looking for "win32u.dll" for file L"\\??\\C:\\windows\\system32\\win32u.dll"
+0024:trace:module:winios_prime_image L"\\??\\C:\\windows\\system32\\win32u.dll": 1 code run(s) primed
+0024:trace:module:map_image_into_view_impl mapping PE file L"\\??\\C:\\windows\\system32\\win32u.dll" at 0x116f30000-0x117040000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\win32u.dll" section .text at 0x116f40000 off 10000 size 50000 virt 4b986 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\win32u.dll" section .hexpthk at 0x116f90000 off 60000 size 10000 virt 6050 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\win32u.dll" section .rdata at 0x116fa0000 off 70000 size 40000 virt 31028 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\win32u.dll" section .buildid at 0x116fe0000 off b0000 size 10000 virt 35 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\win32u.dll" section .data at 0x116ff0000 off c0000 size 10000 virt 128 flags c0000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\win32u.dll" section .pdata at 0x117000000 off d0000 size 20000 virt 10a78 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\win32u.dll" section .a64xrm at 0x117020000 off f0000 size 10000 virt 3030 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\win32u.dll" section .reloc at 0x117030000 off 100000 size 10000 virt d6c flags 42000040
+0024:trace:module:map_image_into_view_impl relocating L"\\??\\C:\\windows\\system32\\win32u.dll" dynamic base 180000000 -> 116f30000 mapped at 0x116f30000
+0024:trace:module:load_dll looking for L"ntdll.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ntdll.dll" for L"ntdll.dll" at 0000000113C00000, count=9
+0024:trace:module:build_module loaded L"\\??\\C:\\windows\\system32\\win32u.dll" 0000007000AE7270 0000000116F30000
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\win32u.dll" at 0000000116F30000: builtin
+0024:trace:module:load_dll Loaded module L"\\??\\C:\\windows\\system32\\win32u.dll" at 0000000116F30000
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ucrtbase.dll" for L"ucrtbase.dll" at 00000001164C0000, count=4
+0024:trace:module:load_dll looking for L"kernel32.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\kernel32.dll" for L"kernel32.dll" at 0000000115FA0000, count=6
+0024:trace:module:load_dll looking for L"ntdll.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ntdll.dll" for L"ntdll.dll" at 0000000113C00000, count=10
+0024:trace:module:build_module loaded L"\\??\\C:\\windows\\system32\\gdi32.dll" 0000007000AE5500 0000000116A10000
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\gdi32.dll" at 0000000116A10000: builtin
+0024:trace:module:load_dll Loaded module L"\\??\\C:\\windows\\system32\\gdi32.dll" at 0000000116A10000
+0024:trace:module:load_dll looking for L"sechost.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\sechost.dll" for L"sechost.dll" at 0000000116CA0000, count=2
+0024:trace:module:load_dll looking for L"advapi32.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\advapi32.dll" for L"advapi32.dll" at 0000000116B90000, count=2
+0024:trace:module:load_dll looking for L"kernelbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\kernelbase.dll" for L"kernelbase.dll" at 00000001160E0000, count=6
+0024:trace:module:load_dll looking for L"win32u.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\win32u.dll" for L"win32u.dll" at 0000000116F30000, count=2
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ucrtbase.dll" for L"ucrtbase.dll" at 00000001164C0000, count=5
+0024:trace:module:load_dll looking for L"kernel32.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\kernel32.dll" for L"kernel32.dll" at 0000000115FA0000, count=7
+0024:trace:module:load_dll looking for L"ntdll.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ntdll.dll" for L"ntdll.dll" at 0000000113C00000, count=11
+0024:trace:module:build_module loaded L"\\??\\C:\\windows\\system32\\USER32.dll" 0000007000AE50A0 0000000116700000
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\USER32.dll" at 0000000116700000: builtin
+0024:trace:module:load_dll Loaded module L"\\??\\C:\\windows\\system32\\USER32.dll" at 0000000116700000
+0024:trace:module:load_dll looking for L"KERNEL32.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\kernel32.dll" for L"KERNEL32.dll" at 0000000115FA0000, count=8
+0024:trace:module:build_import_name found L"ucrtbase.dll" for L"api-ms-win-crt-math-l1-1-0.dll"
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ucrtbase.dll" for L"ucrtbase.dll" at 00000001164C0000, count=6
+0024:trace:module:build_import_name found L"ucrtbase.dll" for L"api-ms-win-crt-environment-l1-1-0.dll"
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ucrtbase.dll" for L"ucrtbase.dll" at 00000001164C0000, count=6
+0024:trace:module:process_attach (L"ntdll.dll",000000700064F240) - START
+0024:trace:module:MODULE_InitDLL (0000000113C00000 L"ntdll.dll",PROCESS_ATTACH,000000700064F240) - CALL
+0024:trace:module:MODULE_InitDLL (0000000113C00000,PROCESS_ATTACH,000000700064F240) - RETURN 1
+0024:trace:module:process_attach (L"ntdll.dll",000000700064F240) - END
+0024:trace:module:process_attach (L"kernel32.dll",000000700064F240) - START
+0024:trace:module:process_attach (L"kernelbase.dll",000000700064F240) - START
+0024:trace:module:MODULE_InitDLL (00000001160E0000 L"kernelbase.dll",PROCESS_ATTACH,000000700064F240) - CALL
+0024:trace:process:NtQueryInformationProcess (0xffffffffffffffff,0x0000001a,0x700064ed58,0x00000008,0x0)
+0024:trace:process:GetEnvironmentVariableW (L"WINEUNIXCP" 000000700064EA90 85)
+0024:trace:process:ExpandEnvironmentStringsW (L"@tzres.dll,-30368" 0000000000000000 0)
+0024:trace:process:ExpandEnvironmentStringsW (L"@tzres.dll,-30368" 0000007000AD5840 18)
+0024:trace:module:LdrGetDllHandleEx flags 0, load_path 0000007000AEAE00, dll_characteristics 0000000000000000, name 000000700064E6D0, base 000000700064E490.
+0024:trace:module:LdrGetDllHandleEx L"C:\\windows\\system32\\tzres.dll" -> 0000000000000000 (load path L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0")
+0024:trace:module:get_load_order got hardcoded default for L"\\??\\C:\\windows\\system32\\tzres.dll"
+0024:trace:module:load_builtin L"\\??\\C:\\windows\\system32\\tzres.dll" is a fake Wine dll
+0024:trace:module:find_builtin_dll looking for "tzres.dll" for file L"\\??\\C:\\windows\\system32\\tzres.dll"
+0024:warn:module:find_builtin_dll cannot find builtin library for L"\\??\\C:\\windows\\system32\\tzres.dll"
+0024:trace:process:ExpandEnvironmentStringsW (L"@tzres.dll,-30369" 0000000000000000 0)
+0024:trace:process:ExpandEnvironmentStringsW (L"@tzres.dll,-30369" 0000007000AD5900 18)
+0024:trace:module:LdrGetDllHandleEx flags 0, load_path 0000007000AEAFB0, dll_characteristics 0000000000000000, name 000000700064E6D0, base 000000700064E490.
+0024:trace:module:LdrGetDllHandleEx L"C:\\windows\\system32\\tzres.dll" -> 0000000000000000 (load path L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0")
+0024:trace:module:get_load_order got hardcoded default for L"\\??\\C:\\windows\\system32\\tzres.dll"
+0024:trace:module:load_builtin L"\\??\\C:\\windows\\system32\\tzres.dll" is a fake Wine dll
+0024:trace:module:find_builtin_dll looking for "tzres.dll" for file L"\\??\\C:\\windows\\system32\\tzres.dll"
+0024:warn:module:find_builtin_dll cannot find builtin library for L"\\??\\C:\\windows\\system32\\tzres.dll"
+0024:trace:module:MODULE_InitDLL (00000001160E0000,PROCESS_ATTACH,000000700064F240) - RETURN 1
+0024:trace:module:process_attach (L"kernelbase.dll",000000700064F240) - END
+0024:trace:module:MODULE_InitDLL (0000000115FA0000 L"kernel32.dll",PROCESS_ATTACH,000000700064F240) - CALL
+0024:warn:globalmem:KernelBaseGetGlobalData semi-stub!
+0024:trace:module:MODULE_InitDLL (0000000115FA0000,PROCESS_ATTACH,000000700064F240) - RETURN 1
+0024:trace:module:process_attach (L"kernel32.dll",000000700064F240) - END
+0024:trace:module:process_attach (L"ucrtbase.dll",000000700064F240) - START
+0024:trace:module:MODULE_InitDLL (00000001164C0000 L"ucrtbase.dll",PROCESS_ATTACH,000000700064F240) - CALL
+0024:trace:module:LdrGetDllFullName module 0000000000000000, name 000000700064EB50.
+0024:trace:module:GetModuleFileNameW L"C:\\hello.exe"
+0024:trace:module:LdrGetDllFullName module 0000000000000000, name 000000700064EB80.
+0024:trace:module:GetModuleFileNameW L"C:\\hello.exe"
+0024:trace:module:MODULE_InitDLL (00000001164C0000,PROCESS_ATTACH,000000700064F240) - RETURN 1
+0024:trace:module:process_attach (L"ucrtbase.dll",000000700064F240) - END
+0024:trace:module:process_attach (L"USER32.dll",000000700064F240) - START
+0024:trace:module:process_attach (L"gdi32.dll",000000700064F240) - START
+0024:trace:module:process_attach (L"advapi32.dll",000000700064F240) - START
+0024:trace:module:process_attach (L"sechost.dll",000000700064F240) - START
+0024:trace:module:MODULE_InitDLL (0000000116CA0000 L"sechost.dll",PROCESS_ATTACH,000000700064F240) - CALL
+0024:trace:module:MODULE_InitDLL (0000000116CA0000,PROCESS_ATTACH,000000700064F240) - RETURN 1
+0024:trace:module:process_attach (L"sechost.dll",000000700064F240) - END
+0024:trace:module:process_attach (L"msvcrt.dll",000000700064F240) - START
+0024:trace:module:MODULE_InitDLL (0000000116D60000 L"msvcrt.dll",PROCESS_ATTACH,000000700064F240) - CALL
+0024:trace:module:LdrGetDllFullName module 0000000000000000, name 000000700064EA60.
+0024:trace:module:GetModuleFileNameW L"C:\\hello.exe"
+0024:trace:module:LdrGetDllFullName module 0000000000000000, name 000000700064EA90.
+0024:trace:module:GetModuleFileNameW L"C:\\hello.exe"
+0024:trace:module:LdrAddRefDll (L"msvcrt.dll") ldr.LoadCount: -1
+0024:trace:module:MODULE_InitDLL (0000000116D60000,PROCESS_ATTACH,000000700064F240) - RETURN 1
+0024:trace:module:process_attach (L"msvcrt.dll",000000700064F240) - END
+0024:trace:module:MODULE_InitDLL (0000000116B90000 L"advapi32.dll",PROCESS_ATTACH,000000700064F240) - CALL
+0024:trace:module:MODULE_InitDLL (0000000116B90000,PROCESS_ATTACH,000000700064F240) - RETURN 1
+0024:trace:module:process_attach (L"advapi32.dll",000000700064F240) - END
+0024:trace:module:process_attach (L"win32u.dll",000000700064F240) - START
+0024:trace:module:MODULE_InitDLL (0000000116F30000 L"win32u.dll",PROCESS_ATTACH,000000700064F240) - CALL
+0024:trace:module:LdrGetDllHandleEx flags 0x1, load_path 0000000000000000, dll_characteristics 0000000000000000, name 000000700064ECF0, base 000000700064ED08.
+0024:trace:module:LdrGetDllHandleEx L"ntdll.dll" -> 0000000113C00000 (load path (null))
+0024:trace:module:MODULE_InitDLL (0000000116F30000,PROCESS_ATTACH,000000700064F240) - RETURN 1
+0024:trace:module:process_attach (L"win32u.dll",000000700064F240) - END
+0024:trace:module:MODULE_InitDLL (0000000116A10000 L"gdi32.dll",PROCESS_ATTACH,000000700064F240) - CALL
+0024:trace:module:MODULE_InitDLL (0000000116A10000,PROCESS_ATTACH,000000700064F240) - RETURN 1
+0024:trace:module:process_attach (L"gdi32.dll",000000700064F240) - END
+0024:trace:module:MODULE_InitDLL (0000000116700000 L"USER32.dll",PROCESS_ATTACH,000000700064F240) - CALL
+0024:trace:module:load_dll looking for L"imm32.dll" in L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0"
+0024:warn:file:NtCreateFile L"\\??\\C:\\imm32.dll" not found (c0000034)
+0024:trace:module:get_load_order got hardcoded default for L"\\??\\C:\\windows\\system32\\imm32.dll"
+0024:trace:module:load_builtin L"\\??\\C:\\windows\\system32\\imm32.dll" is a fake Wine dll
+0024:trace:module:find_builtin_dll looking for "imm32.dll" for file L"\\??\\C:\\windows\\system32\\imm32.dll"
+0024:trace:module:winios_prime_image L"\\??\\C:\\windows\\system32\\imm32.dll": 1 code run(s) primed
+0024:trace:module:map_image_into_view_impl mapping PE file L"\\??\\C:\\windows\\system32\\imm32.dll" at 0x117040000-0x117110000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\imm32.dll" section .text at 0x117050000 off 10000 size 30000 virt 21dc5 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\imm32.dll" section .hexpthk at 0x117080000 off 40000 size 10000 virt 5c0 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\imm32.dll" section .rdata at 0x117090000 off 50000 size 10000 virt e030 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\imm32.dll" section .buildid at 0x1170a0000 off 60000 size 10000 virt 35 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\imm32.dll" section .data at 0x1170b0000 off 70000 size 10000 virt 614 flags c0000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\imm32.dll" section .pdata at 0x1170c0000 off 80000 size 10000 virt 1900 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\imm32.dll" section .a64xrm at 0x1170d0000 off 90000 size 10000 virt 2e8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\imm32.dll" section .eh_fram at 0x1170e0000 off a0000 size 10000 virt 578 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\imm32.dll" section .rsrc at 0x1170f0000 off b0000 size 10000 virt 3c4 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\imm32.dll" section .reloc at 0x117100000 off c0000 size 10000 virt 420 flags 42000040
+0024:trace:module:map_image_into_view_impl relocating L"\\??\\C:\\windows\\system32\\imm32.dll" dynamic base 180000000 -> 117040000 mapped at 0x117040000
+0024:trace:module:load_dll looking for L"user32.dll" in L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0"
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\USER32.dll" for L"user32.dll" at 0000000116700000, count=-1
+0024:trace:module:load_dll looking for L"gdi32.dll" in L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0"
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\gdi32.dll" for L"gdi32.dll" at 0000000116A10000, count=-1
+0024:trace:module:load_dll looking for L"advapi32.dll" in L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0"
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\advapi32.dll" for L"advapi32.dll" at 0000000116B90000, count=-1
+0024:trace:module:load_dll looking for L"kernel32.dll" in L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0"
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\kernel32.dll" for L"kernel32.dll" at 0000000115FA0000, count=-1
+0024:trace:module:load_dll looking for L"kernelbase.dll" in L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0"
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\kernelbase.dll" for L"kernelbase.dll" at 00000001160E0000, count=-1
+0024:trace:module:load_dll looking for L"win32u.dll" in L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0"
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\win32u.dll" for L"win32u.dll" at 0000000116F30000, count=-1
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0"
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ucrtbase.dll" for L"ucrtbase.dll" at 00000001164C0000, count=-1
+0024:trace:module:load_dll looking for L"ntdll.dll" in L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0"
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ntdll.dll" for L"ntdll.dll" at 0000000113C00000, count=-1
+0024:trace:module:build_module loaded L"\\??\\C:\\windows\\system32\\imm32.dll" 0000007000AF1300 0000000117040000
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\imm32.dll" at 0000000117040000: builtin
+0024:trace:module:load_dll Loaded module L"\\??\\C:\\windows\\system32\\imm32.dll" at 0000000117040000
+0024:trace:module:process_attach (L"imm32.dll",0000000000000000) - START
+0024:trace:module:MODULE_InitDLL (0000000117040000 L"imm32.dll",PROCESS_ATTACH,0000000000000000) - CALL
+0024:trace:module:LdrGetDllHandleEx flags 0x1, load_path 0000000000000000, dll_characteristics 0000000000000000, name 000000700064E2D0, base 000000700064E2F8.
+0024:trace:module:LdrGetDllHandleEx L"ntdll.dll" -> 0000000113C00000 (load path (null))
+0024:trace:module:LdrGetDllHandleEx flags 0x1, load_path 0000000000000000, dll_characteristics 0000000000000000, name 000000700064E710, base 000000700064E738.
+0024:trace:module:LdrGetDllHandleEx L"imm32.dll" -> 0000000117040000 (load path (null))
+0024:trace:module:LdrGetDllHandleEx flags 0x1, load_path 0000000000000000, dll_characteristics 0000000000000000, name 000000700064E2A0, base 000000700064E2C8.
+0024:trace:module:LdrGetDllHandleEx L"ntdll.dll" -> 0000000113C00000 (load path (null))
+0024:trace:module:MODULE_InitDLL (0000000117040000,PROCESS_ATTACH,0000000000000000) - RETURN 1
+0024:trace:module:process_attach (L"imm32.dll",0000000000000000) - END
+0024:trace:module:MODULE_InitDLL (0000000116700000,PROCESS_ATTACH,000000700064F240) - RETURN 1
+0024:trace:module:process_attach (L"USER32.dll",000000700064F240) - END
+0024:trace:process:NtQueryInformationProcess (0xffffffffffffffff,0x00000007,0x700064f0b8,0x00000008,0x0)
+0024:trace:module:LdrGetDllHandleEx flags 0x1, load_path 0000000000000000, dll_characteristics 0000000000000000, name 000000700054FC60, base 000000700054FC58.
+0024:trace:module:LdrGetDllHandleEx L"kernelbase.dll" -> 00000001160E0000 (load path (null))
+0024:trace:module:LdrGetDllHandleEx flags 0x1, load_path 0000000000000000, dll_characteristics 0000000000000000, name 000000700054FC60, base 000000700054FCA8.
+0024:trace:module:LdrGetDllHandleEx L"ntdll.dll" -> 0000000113C00000 (load path (null))
+0024:trace:module:FindResourceExW 0000000116700000 #0005 L"MSGBOX" 0000
+0024:trace:module:LoadResource 0000000116700000 0000000116914208
+0024:err:process:NtCreateUserProcess cannot create process L"C:\\windows\\system32\\explorer.exe": not supported with the in-process wineserver
+0024:err:win:get_desktop_window failed to start explorer c00000bb
+0024:err:vulkan:vulkan_init_once Wine was built without Vulkan support.
+0024:warn:d3dkmt:d3dkmt_init_vulkan Failed to create the vulkan instance
+0024:warn:system:lock_display_devices Failed to find any Vulkan GPU
+0024:trace:module:LdrGetDllHandleEx flags 0x1, load_path 0000000000000000, dll_characteristics 0000000000000000, name 000000700064F410, base 000000700064F438.
+0024:trace:module:LdrGetDllHandleEx L"ntdll.dll" -> 0000000113C00000 (load path (null))
+0024:trace:module:FindResourceExW 0000000116700000 #000c #7f00 0000
+0024:trace:module:LoadResource 0000000116700000 0000000116914978
+0024:trace:module:FindResourceExW 0000000116700000 #0001 #0003 0000
+0024:trace:module:LdrGetDllFullName module 0000000116700000, name 000000700064F318.
+0024:trace:module:LoadResource 0000000116700000 0000000116912A28
+0024:trace:module:LdrGetDllHandleEx flags 0x1, load_path 0000000000000000, dll_characteristics 0000000000000000, name 000000700064EC60, base 000000700064EC88.
+0024:trace:module:LdrGetDllHandleEx L"ntdll.dll" -> 0000000113C00000 (load path (null))
+0024:trace:module:LdrGetDllFullName module 0000000116700000, name 000000700064EFB8.
+0024:trace:module:FindResourceExW 0000000116700000 #000c #7f00 0000
+0024:trace:module:LoadResource 0000000116700000 0000000116914978
+0024:trace:module:FindResourceExW 0000000116700000 #0001 #0003 0000
+0024:trace:module:LdrGetDllFullName module 0000000116700000, name 000000700064F318.
+0024:trace:module:FindResourceExW 0000000116700000 #000c #7f00 0000
+0024:trace:module:LoadResource 0000000116700000 0000000116914978
+0024:trace:module:FindResourceExW 0000000116700000 #0001 #0003 0000
+0024:trace:module:LdrGetDllFullName module 0000000116700000, name 000000700064F318.
+0024:trace:module:FindResourceExW 0000000116700000 #000c #7f00 0000
+0024:trace:module:LoadResource 0000000116700000 0000000116914978
+0024:trace:module:FindResourceExW 0000000116700000 #0001 #0003 0000
+0024:trace:module:LdrGetDllFullName module 0000000116700000, name 000000700064F318.
+0024:trace:module:FindResourceExW 0000000116700000 #000c #7f00 0000
+0024:trace:module:LoadResource 0000000116700000 0000000116914978
+0024:trace:module:FindResourceExW 0000000116700000 #0001 #0003 0000
+0024:trace:module:LdrGetDllFullName module 0000000116700000, name 000000700064F318.
+0024:trace:module:FindResourceExW 0000000116700000 #000c #7f00 0000
+0024:trace:module:LoadResource 0000000116700000 0000000116914978
+0024:trace:module:FindResourceExW 0000000116700000 #0001 #0003 0000
+0024:trace:module:LdrGetDllFullName module 0000000116700000, name 000000700064F318.
+0024:trace:module:FindResourceExW 0000000116700000 #000c #7f00 0000
+0024:trace:module:LoadResource 0000000116700000 0000000116914978
+0024:trace:module:FindResourceExW 0000000116700000 #0001 #0003 0000
+0024:trace:module:LdrGetDllFullName module 0000000116700000, name 000000700064F318.
+0024:trace:module:FindResourceExW 0000000116700000 #000c #7f01 0000
+0024:trace:module:LoadResource 0000000116700000 0000000116914988
+0024:trace:module:FindResourceExW 0000000116700000 #0001 #0009 0000
+0024:trace:module:LdrGetDllFullName module 0000000116700000, name 000000700064F318.
+0024:trace:module:LoadResource 0000000116700000 0000000116912A88
+0024:trace:module:LdrGetDllFullName module 0000000116700000, name 000000700064EFB8.
+0024:trace:module:FindResourceExW 0000000116700000 #000c #7f00 0000
+0024:trace:module:LoadResource 0000000116700000 0000000116914978
+0024:trace:module:FindResourceExW 0000000116700000 #0001 #0003 0000
+0024:trace:module:LdrGetDllFullName module 0000000116700000, name 000000700064F318.
+0024:trace:module:FindResourceExW 0000000116700000 #000c #7f00 0000
+0024:trace:module:LoadResource 0000000116700000 0000000116914978
+0024:trace:module:FindResourceExW 0000000116700000 #0001 #0003 0000
+0024:trace:module:LdrGetDllFullName module 0000000116700000, name 000000700064F318.
+0024:trace:module:FindResourceExW 0000000116700000 #000c #7f00 0000
+0024:trace:module:LoadResource 0000000116700000 0000000116914978
+0024:trace:module:FindResourceExW 0000000116700000 #0001 #0003 0000
+0024:trace:module:LdrGetDllFullName module 0000000116700000, name 000000700064F318.
+0024:trace:module:FindResourceExW 0000000116700000 #000c #7f00 0000
+0024:trace:module:LoadResource 0000000116700000 0000000116914978
+0024:trace:module:FindResourceExW 0000000116700000 #0001 #0003 0000
+0024:trace:module:LdrGetDllFullName module 0000000116700000, name 000000700064F318.
+0024:trace:module:LdrGetDllFullName module 0000000000000000, name 000000700064F5B0.
+0024:trace:module:GetModuleFileNameW L"C:\\hello.exe"
+0024:trace:module:LdrGetDllHandleEx flags 0, load_path 0000007000AF3F20, dll_characteristics 0000000000000000, name 000000700064F450, base 000000700064F210.
+0024:trace:module:LdrAddRefDll (L"hello.exe") ldr.LoadCount: -1
+0024:trace:module:LdrGetDllHandleEx L"C:\\hello.exe" -> 0000000140000000 (load path L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0")
+0024:trace:module:FindResourceExW 0000000140000000 #0010 #0001 0000
+0024:trace:module:LdrUnloadDll (0000000140000000)
+0024:trace:module:LdrUnloadDll (L"hello.exe") - START
+0024:trace:module:LdrUnloadDll END
+0024:trace:module:load_dll looking for L"uxtheme.dll" in L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0"
+0024:warn:file:NtCreateFile L"\\??\\C:\\uxtheme.dll" not found (c0000034)
+0024:trace:module:get_load_order got hardcoded default for L"\\??\\C:\\windows\\system32\\uxtheme.dll"
+0024:trace:module:load_builtin L"\\??\\C:\\windows\\system32\\uxtheme.dll" is a fake Wine dll
+0024:trace:module:find_builtin_dll looking for "uxtheme.dll" for file L"\\??\\C:\\windows\\system32\\uxtheme.dll"
+0024:trace:module:winios_prime_image L"\\??\\C:\\windows\\system32\\uxtheme.dll": 1 code run(s) primed
+0024:trace:module:map_image_into_view_impl mapping PE file L"\\??\\C:\\windows\\system32\\uxtheme.dll" at 0x117110000-0x117210000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\uxtheme.dll" section .text at 0x117120000 off 10000 size 30000 virt 26cf1 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\uxtheme.dll" section .hexpthk at 0x117150000 off 40000 size 10000 virt 5e0 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\uxtheme.dll" section .rdata at 0x117160000 off 50000 size 40000 virt 33040 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\uxtheme.dll" section .buildid at 0x1171a0000 off 90000 size 10000 virt 35 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\uxtheme.dll" section .data at 0x1171b0000 off a0000 size 10000 virt b8c flags c0000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\uxtheme.dll" section .pdata at 0x1171c0000 off b0000 size 10000 virt 1dd8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\uxtheme.dll" section .a64xrm at 0x1171d0000 off c0000 size 10000 virt 2f8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\uxtheme.dll" section .eh_fram at 0x1171e0000 off d0000 size 10000 virt 3d8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\uxtheme.dll" section .rsrc at 0x1171f0000 off e0000 size 10000 virt 63a flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\uxtheme.dll" section .reloc at 0x117200000 off f0000 size 10000 virt 4c8 flags 42000040
+0024:trace:module:map_image_into_view_impl relocating L"\\??\\C:\\windows\\system32\\uxtheme.dll" dynamic base 180000000 -> 117110000 mapped at 0x117110000
+0024:trace:module:load_dll looking for L"user32.dll" in L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0"
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\USER32.dll" for L"user32.dll" at 0000000116700000, count=-1
+0024:trace:module:load_dll looking for L"gdi32.dll" in L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0"
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\gdi32.dll" for L"gdi32.dll" at 0000000116A10000, count=-1
+0024:trace:module:load_dll looking for L"advapi32.dll" in L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0"
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\advapi32.dll" for L"advapi32.dll" at 0000000116B90000, count=-1
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0"
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ucrtbase.dll" for L"ucrtbase.dll" at 00000001164C0000, count=-1
+0024:trace:module:load_dll looking for L"kernel32.dll" in L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0"
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\kernel32.dll" for L"kernel32.dll" at 0000000115FA0000, count=-1
+0024:trace:module:load_dll looking for L"ntdll.dll" in L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0"
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ntdll.dll" for L"ntdll.dll" at 0000000113C00000, count=-1
+0024:trace:module:build_module loaded L"\\??\\C:\\windows\\system32\\uxtheme.dll" 0000007000AF4200 0000000117110000
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\uxtheme.dll" at 0000000117110000: builtin
+0024:trace:module:load_dll Loaded module L"\\??\\C:\\windows\\system32\\uxtheme.dll" at 0000000117110000
+0024:trace:module:process_attach (L"uxtheme.dll",0000000000000000) - START
+0024:trace:module:MODULE_InitDLL (0000000117110000 L"uxtheme.dll",PROCESS_ATTACH,0000000000000000) - CALL
+0024:trace:module:LdrGetDllHandleEx flags 0x1, load_path 0000000000000000, dll_characteristics 0000000000000000, name 000000700064ED90, base 000000700064EDB8.
+0024:trace:module:LdrGetDllHandleEx L"ntdll.dll" -> 0000000113C00000 (load path (null))
+0024:trace:module:LdrGetDllHandleEx flags 0x1, load_path 0000000000000000, dll_characteristics 0000000000000000, name 000000700064EF70, base 000000700064EF98.
+0024:trace:module:LdrGetDllHandleEx L"ntdll.dll" -> 0000000113C00000 (load path (null))
+0024:trace:module:LdrGetDllHandleEx flags 0, load_path 0000007000AF4370, dll_characteristics 0000000000000000, name 000000700064F100, base 000000700064EEC0.
+0024:trace:module:LdrGetDllHandleEx L"C:\\windows\\resources\\themes\\aero\\aero.msstyles" -> 0000000000000000 (load path L"C:\\;C:\\windows\\system32;C:\\windows\\system;C:\\windows;.;C:\\windows\\system32;C:\\windows;C:\\windows\\system32\\wbem;C:\\windows\\system32\\WindowsPowershell\\v1.0")
+0024:trace:module:FindResourceExW 0000007003310001 L"PACKTHEM_VERSION" #0001 0000
+0024:trace:module:LoadResource 0000007003310001 0000007003314540
+0024:trace:module:FindResourceExW 0000007003310001 L"COLORNAMES" #0001 0000
+0024:trace:module:LoadResource 0000007003310001 0000007003314520
+0024:trace:module:FindResourceExW 0000007003310001 L"SIZENAMES" #0001 0000
+0024:trace:module:LoadResource 0000007003310001 0000007003314550
+0024:trace:module:FindResourceExW 0000007003310001 L"FILERESNAMES" #0001 0000
+0024:trace:module:LoadResource 0000007003310001 0000007003314530
+0024:trace:module:FindResourceExW 0000007003310001 L"TEXTFILE" L"BLUE_INI" 0000
+0024:trace:module:LoadResource 0000007003310001 0000007003314560
+0024:trace:module:MODULE_InitDLL (0000000117110000,PROCESS_ATTACH,0000000000000000) - RETURN 1
+0024:trace:module:process_attach (L"uxtheme.dll",0000000000000000) - END
+0024:trace:module:LdrGetDllHandleEx flags 0x1, load_path 0000000000000000, dll_characteristics 0000000000000000, name 000000700064F460, base 000000700064F488.
+0024:trace:module:LdrGetDllHandleEx L"ntdll.dll" -> 0000000113C00000 (load path (null))
+0024:trace:module:FindResourceExW 0000000116700000 #0004 L"SYSMENU" 0000
+0024:trace:module:LoadResource 0000000116700000 0000000116913A58
+0024:trace:module:LdrGetDllHandleEx flags 0x1, load_path 0000000000000000, dll_characteristics 0000000000000000, name 000000700064F1B0, base 000000700064F1D8.
+0024:trace:module:LdrGetDllHandleEx L"ntdll.dll" -> 0000000113C00000 (load path (null))
+0024:err:winediag:nodrv_CreateWindow Application tried to create a window, but no driver could be loaded.
+0024:err:winediag:nodrv_CreateWindow L"The explorer process failed to start."
+0024:trace:module:LdrGetDllHandleEx flags 0x1, load_path 0000000000000000, dll_characteristics 0000000000000000, name 000000700064FDE0, base 000000700064FE08.
+0024:trace:module:find_dll_file Skipping file search for L"mscoree.dll".
+0024:trace:module:LdrGetDllHandleEx L"mscoree" -> 0000000000000000 (load path (null))
+0024:trace:module:LdrShutdownProcess ()
+0024:trace:module:MODULE_InitDLL (0000000117110000 L"uxtheme.dll",PROCESS_DETACH,0000000000000001) - CALL
+0024:trace:module:MODULE_InitDLL (0000000117110000,PROCESS_DETACH,0000000000000001) - RETURN 1
+0024:trace:module:MODULE_InitDLL (0000000117040000 L"imm32.dll",PROCESS_DETACH,0000000000000001) - CALL
+0024:trace:module:MODULE_InitDLL (0000000117040000,PROCESS_DETACH,0000000000000001) - RETURN 1
+0024:trace:module:MODULE_InitDLL (0000000116700000 L"USER32.dll",PROCESS_DETACH,0000000000000001) - CALL
+0024:trace:module:MODULE_InitDLL (0000000116700000,PROCESS_DETACH,0000000000000001) - RETURN 1
+0024:trace:module:MODULE_InitDLL (0000000116A10000 L"gdi32.dll",PROCESS_DETACH,0000000000000001) - CALL
+0024:trace:module:MODULE_InitDLL (0000000116A10000,PROCESS_DETACH,0000000000000001) - RETURN 1
+0024:trace:module:MODULE_InitDLL (0000000116F30000 L"win32u.dll",PROCESS_DETACH,0000000000000001) - CALL
+0024:trace:module:MODULE_InitDLL (0000000116F30000,PROCESS_DETACH,0000000000000001) - RETURN 1
+0024:trace:module:MODULE_InitDLL (0000000116B90000 L"advapi32.dll",PROCESS_DETACH,0000000000000001) - CALL
+0024:trace:module:MODULE_InitDLL (0000000116B90000,PROCESS_DETACH,0000000000000001) - RETURN 1
+0024:trace:module:MODULE_InitDLL (0000000116D60000 L"msvcrt.dll",PROCESS_DETACH,0000000000000001) - CALL
+0024:trace:module:MODULE_InitDLL (0000000116D60000,PROCESS_DETACH,0000000000000001) - RETURN 1
+0024:trace:module:MODULE_InitDLL (0000000116CA0000 L"sechost.dll",PROCESS_DETACH,0000000000000001) - CALL
+0024:trace:module:MODULE_InitDLL (0000000116CA0000,PROCESS_DETACH,0000000000000001) - RETURN 1
+0024:trace:module:MODULE_InitDLL (00000001164C0000 L"ucrtbase.dll",PROCESS_DETACH,0000000000000001) - CALL
+0024:trace:module:MODULE_InitDLL (00000001164C0000,PROCESS_DETACH,0000000000000001) - RETURN 1
+0024:trace:module:MODULE_InitDLL (0000000115FA0000 L"kernel32.dll",PROCESS_DETACH,0000000000000001) - CALL
+0024:trace:module:MODULE_InitDLL (0000000115FA0000,PROCESS_DETACH,0000000000000001) - RETURN 1
+0024:trace:module:MODULE_InitDLL (00000001160E0000 L"kernelbase.dll",PROCESS_DETACH,0000000000000001) - CALL
+0024:trace:module:MODULE_InitDLL (00000001160E0000,PROCESS_DETACH,0000000000000001) - RETURN 1
+0024:trace:module:MODULE_InitDLL (0000000113C00000 L"ntdll.dll",PROCESS_DETACH,0000000000000001) - CALL
+0024:trace:module:MODULE_InitDLL (0000000113C00000,PROCESS_DETACH,0000000000000001) - RETURN 1
+[winios   2.354s] exit() called: the Windows process ended (or Wine hit a fatal error); app terminates

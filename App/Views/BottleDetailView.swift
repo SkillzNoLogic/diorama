@@ -4,6 +4,7 @@ import UniformTypeIdentifiers
 struct BottleDetailView: View {
     @Environment(BottleStore.self) private var store
     @Environment(JITMonitor.self) private var jit
+    @Environment(WineSession.self) private var session
     let bottle: Bottle
     @State private var importing = false
     @State private var launchMessage: String?
@@ -68,8 +69,16 @@ struct BottleDetailView: View {
             launchMessage = "JIT isn't enabled. Open StikDebug (or your JIT enabler), enable JIT for WiniOS, then try again."
             return
         }
-        let exe = store.driveC(for: bottle).appendingPathComponent(program.relativePath)
-        do { try Runtime.launch(exe: exe, prefix: store.prefix(for: bottle)) }
-        catch { launchMessage = error.localizedDescription }
+        guard Runtime.isInstalled else {
+            launchMessage = "This build has no Wine runtime bundled (scripts/stage-wine-runtime.sh)."
+            return
+        }
+        guard session.canStart else {
+            launchMessage = "A Windows program already ran in this session. Close and reopen WiniOS to run another one."
+            return
+        }
+        // The desktop screen takes over; Wine boots once that view knows its size.
+        let windowsPath = "C:\\" + program.relativePath.replacingOccurrences(of: "/", with: "\\")
+        session.begin(WineLaunchRequest(prefix: store.prefix(for: bottle).path, program: windowsPath))
     }
 }

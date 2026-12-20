@@ -3,7 +3,12 @@
 # project.yml bundles (every entry optional: the app builds without it).
 #
 #   scripts/stage-wine-runtime.sh [--no-strip] [--min-nls] [--dlls "a.dll b.dll"] [--x64]
-#                                 [--no-prefix-template]
+#                                 [--no-prefix-template] [--gui]
+#
+#   --gui: also stage what a windowed program needs (docs/m3/display-driver.md): win32u.so and
+#          the UIKit display driver wineuikit.so (unix side, signed dylibs next to ntdll.so),
+#          the PE side of user32/gdi32/win32u/wineuikit.drv and their imports ($GUI_DLLS), and
+#          the GUI test programs (tests/pe-hello hello-gui-*.exe, tests/pe-gui).
 #
 #   --x64: also stage x86-64 emulation: Box64's box64ec.dll ($BOX64EC, default
 #          vendor/box64-build-ios/arm64ec/box64ec.dll) as aarch64-windows/xtajit64.dll (the
@@ -36,7 +41,12 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WB="${WINE_BUILD:-$ROOT/build/wine-ios}"
 OUT="$ROOT/build/wine-runtime"
 NTDLL_BRANCH="${NTDLL_BRANCH:-winios/m2-integrate}"
-STRIP=1; ALL_NLS=1; X64=0; PREFIX_TEMPLATE=1
+STRIP=1; ALL_NLS=1; X64=0; PREFIX_TEMPLATE=1; GUI=0
+# PE modules for a windowed program: user32's import closure, plus what user32/win32u load
+# on demand for a plain window or MessageBox (see +loaddll in a device run).
+GUI_DLLS="${GUI_DLLS:-user32.dll gdi32.dll win32u.dll advapi32.dll sechost.dll msvcrt.dll imm32.dll version.dll uxtheme.dll wineuikit.drv}"
+# Unix modules that go with them (signed by the "Bundle Wine runtime" build phase).
+GUI_UNIXLIBS="${GUI_UNIXLIBS:-win32u.so wineuikit.so}"
 BOX64EC="${BOX64EC:-$ROOT/vendor/box64-build-ios/arm64ec/box64ec.dll}"
 # Minimal set for an ARM64 console hello.exe (transitive imports + what ntdll loads
 # itself): ntdll + apisetschema (loaded by ntdll.so), kernel32 + kernelbase (process
@@ -49,6 +59,7 @@ while [ $# -gt 0 ]; do
     --all-nls) ALL_NLS=1 ;;
     --dlls) DLLS="$DLLS $2"; shift ;;
     --x64) X64=1 ;;
+    --gui) GUI=1 ;;
     --no-prefix-template) PREFIX_TEMPLATE=0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
@@ -133,10 +144,22 @@ else
   echo "ntdll.so: no __wine_winios_set_host_hooks (launch runs without JIT hooks)" | tee -a "$MAN"
 fi
 
+# ---- GUI unix modules (win32u.so, wineuikit.so) ---------------------------------------------
+if [ $GUI = 1 ]; then
+  DLLS="$DLLS $GUI_DLLS"
+  for so in $GUI_UNIXLIBS; do
+    p=$(ls "$WB"/dlls/*/"$so" 2>/dev/null | head -1)
+    [ -n "$p" ] || { echo "--gui: missing unix module $so in $WB (scripts/build-wine-ios.sh)" >&2; exit 1; }
+    cp "$p" "$OUT/wine/lib/wine/aarch64-unix/$so"
+    echo "gui: $so from ${p#$ROOT/}" | tee -a "$MAN"
+  done
+fi
+
 # ---- PE DLLs -------------------------------------------------------------------------
 find_pe() {
   local n="$1" b="${1%.*}"
-  for d in "$WB/dlls/$b/aarch64-windows/$n" "$WB/programs/$b/aarch64-windows/$n"; do
+  for d in "$WB/dlls/$b/aarch64-windows/$n" "$WB/programs/$b/aarch64-windows/$n" \
+           "$WB/dlls/$n/aarch64-windows/$n"; do
     [ -f "$d" ] && { echo "$d"; return; }
   done
 }
@@ -171,6 +194,13 @@ if git -C "$ROOT/vendor/wine" cat-file -e "$NTDLL_BRANCH:include/wine/winios_hos
     || echo "WARNING: App/Runtime/winios_host.h differs from $NTDLL_BRANCH's include/wine/winios_host.h" | tee -a "$MAN"
 fi
 
+if [ $GUI = 1 ]; then
+  # Display driver <-> app interface (docs/m3/display-driver.md); the app has its own copy.
+  cp "$ROOT/vendor/wine/include/wine/winios_display.h" "$OUT/include/winios_display.h"
+  tail -n +3 "$ROOT/App/Runtime/winios_display.h" | cmp -s - "$OUT/include/winios_display.h" \
+    || echo "WARNING: App/Runtime/winios_display.h differs from vendor/wine include/wine/winios_display.h" | tee -a "$MAN"
+fi
+
 # ---- test program + prefix template ------------------------------------------------------
 HELLO="$ROOT/tests/pe-hello/build/hello-aarch64.exe"
 [ -f "$HELLO" ] && cp "$HELLO" "$OUT/tests/"
@@ -185,6 +215,11 @@ if [ $X64 = 1 ]; then
   echo "x64: $BOX64EC ($(git -C "$ROOT/vendor/box64" rev-parse --short HEAD 2>/dev/null)) -> xtajit64.dll" >> "$MAN"
   for t in hello-x86_64.exe hello-arm64ec.exe; do
     [ -f "$ROOT/tests/pe-hello/build/$t" ] && cp "$ROOT/tests/pe-hello/build/$t" "$OUT/tests/"
+  done
+fi
+if [ $GUI = 1 ]; then
+  for t in "$ROOT"/tests/pe-hello/build/hello-gui-*.exe "$ROOT"/tests/pe-gui/build/*.exe; do
+    [ -f "$t" ] && cp "$t" "$OUT/tests/"
   done
 fi
 if [ $PREFIX_TEMPLATE = 1 ] && [ -d "$ROOT/build/prefix-template/drive_c" ]; then

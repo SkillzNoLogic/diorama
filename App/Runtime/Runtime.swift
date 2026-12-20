@@ -60,19 +60,5 @@ final class JITMonitor {
 }
 
 enum Runtime {
-    static var isInstalled: Bool { wi_runtime_available(Bundle.main.bundlePath) }
-
-    struct LaunchError: LocalizedError {
-        let message: String
-        var errorDescription: String? { message }
-    }
-
-    static func launch(exe: URL, prefix: URL) throws {
-        var buf = [CChar](repeating: 0, count: 512)
-        let rc = wi_runtime_launch(prefix.path, exe.path, &buf, Int32(buf.count))
-        if rc != 0 {
-            let message = buf.withUnsafeBufferPointer { String(cString: $0.baseAddress!) }
-            throw LaunchError(message: message)
-        }
-    }
+    static var isInstalled: Bool { wi_wine_runtime_present() }
 }

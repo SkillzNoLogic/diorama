@@ -1,0 +1,108 @@
+From f9238e24100b4926b3cd7e1a7af827075691f518 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 16:32:48 +1100
+Subject: [PATCH 3/3] win32u: Start the desktop in-process on iOS instead of
+ explorer.exe.
+
+get_desktop_window() starts explorer.exe /desktop when the desktop
+window doesn't exist yet. Process creation isn't possible on iOS, so
+load wineuikit.drv into the current process instead (it creates the
+desktop window on a thread of its own) and wait for the desktop and
+message windows to appear. If the driver can't be loaded, or its thread
+can't start within 5 s (the first window call came from a DllMain, with
+the loader lock held), fall back to a desktop window without a thread,
+as service processes get.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ dlls/win32u/winstation.c | 54 ++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 54 insertions(+)
+
+diff --git a/dlls/win32u/winstation.c b/dlls/win32u/winstation.c
+index ada0ffd..8dbd2ff 100644
+--- a/dlls/win32u/winstation.c
++++ b/dlls/win32u/winstation.c
+@@ -796,12 +796,62 @@ BOOL WINAPI NtUserSetObjectInformation( HANDLE handle, INT index, void *info, DW
+     return ret;
+ }
+ 
++#ifdef __WINIOS__
++
++/* iOS has a single Unix process: explorer.exe can't be started to create the desktop.
++ * Load the UIKit driver into this process instead; it runs the desktop (the desktop
++ * window, the message window parent and their message loop) as one of our own threads. */
++static void start_inproc_desktop( struct user_thread_info *thread_info )
++{
++    static const WCHAR driverW[] = {'w','i','n','e','u','i','k','i','t','.','d','r','v',0};
++    static LONG started;
++    LARGE_INTEGER timeout = { .QuadPart = -5 * 10000 };  /* 5 ms */
++    unsigned int i, force;
++
++    if (!InterlockedExchange( &started, 1 ))
++    {
++        void *ret_ptr;
++        ULONG ret_len;
++
++        TRACE_(win)( "starting the in-process desktop\n" );
++        if (KeUserModeCallback( NtUserLoadDriver, driverW, sizeof(driverW), &ret_ptr, &ret_len ))
++        {
++            ERR_(win)( "failed to load %s\n", debugstr_w(driverW) );
++            InterlockedExchange( &started, -1 );
++        }
++    }
++
++    /* The desktop thread can't start while a DllMain runs (loader lock): when the first
++     * window call comes from one, this times out and the desktop window has no thread. */
++    for (i = 0; i <= 1000; i++)
++    {
++        force = (started < 0 || i == 1000);
++        SERVER_START_REQ( get_desktop_window )
++        {
++            req->force = force;
++            if (!wine_server_call( req ))
++            {
++                thread_info->top_window = wine_server_ptr_handle( reply->top_window );
++                thread_info->msg_window = wine_server_ptr_handle( reply->msg_window );
++            }
++        }
++        SERVER_END_REQ;
++        if ((thread_info->top_window && thread_info->msg_window) || force) break;
++        NtDelayExecution( FALSE, &timeout );
++    }
++    if (force) ERR_(win)( "the in-process desktop didn't start\n" );
++}
++
++#else  /* __WINIOS__ */
++
+ #ifdef _WIN64
+ static inline TEB64 *NtCurrentTeb64(void) { return NULL; }
+ #else
+ static inline TEB64 *NtCurrentTeb64(void) { return (TEB64 *)NtCurrentTeb()->GdiBatchCount; }
+ #endif
+ 
++#endif  /* __WINIOS__ */
++
+ HWND get_desktop_window(void)
+ {
+     struct user_thread_info *thread_info = get_user_thread_info();
+@@ -823,6 +873,9 @@ HWND get_desktop_window(void)
+     }
+     SERVER_END_REQ;
+ 
++#ifdef __WINIOS__
++    if (!thread_info->top_window) start_inproc_desktop( thread_info );
++#else
+     if (!thread_info->top_window)
+     {
+         static const WCHAR appnameW[] = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','w','s',
+@@ -911,6 +964,7 @@ HWND get_desktop_window(void)
+         }
+         SERVER_END_REQ;
+     }
++#endif
+     if (!thread_info->top_window) ERR_(win)( "failed to create desktop window\n" );
+     else user_driver->pSetDesktopWindow( thread_info->top_window );
+ 
+-- 
+2.54.0 (Apple Git-157)
+

@@ -2,6 +2,7 @@
 // See wi_wine.h and docs/m2/first-device-run.md.
 #include "wi_wine.h"
 #include "wi_jit.h"
+#include "wi_display.h"
 #include "winios_host.h"
 
 #include <copyfile.h>
@@ -90,7 +91,8 @@ static bool exists(const char *path) {
     return stat(path, &st) == 0;
 }
 
-#define NTDLL_REL  "wine/lib/wine/aarch64-unix/ntdll.so"
+#define UNIXDIR_REL "wine/lib/wine/aarch64-unix"
+#define NTDLL_REL  UNIXDIR_REL "/ntdll.so"
 #define PEDIR_REL  "wine/lib/wine/aarch64-windows"
 #define NLS_REL    "wine/share/wine/nls"
 #define SERVER_REL "Frameworks/libwineserver_inproc.dylib"
@@ -128,9 +130,40 @@ static int mkdirs(const char *path) {
     return (mkdir(tmp, 0755) && errno != EEXIST) ? -1 : 0;
 }
 
+// Copies every file of the template that the prefix doesn't have yet (a bottle created by
+// the app already has a drive_c skeleton and imported programs, but no registry).
+static int merge_tree(const char *src, const char *dst) {
+    DIR *d = opendir(src);
+    if (!d) return -1;
+    if (mkdir(dst, 0755) && errno != EEXIST) { closedir(d); return -1; }
+    struct dirent *e;
+    int rc = 0;
+    while (!rc && (e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        char s[1400], t[1400];
+        struct stat st;
+        snprintf(s, sizeof s, "%s/%s", src, e->d_name);
+        snprintf(t, sizeof t, "%s/%s", dst, e->d_name);
+        if (lstat(s, &st)) continue;
+        if (S_ISDIR(st.st_mode)) rc = merge_tree(s, t);
+        else if (lstat(t, &st) && copyfile(s, t, NULL, COPYFILE_ALL | COPYFILE_NOFOLLOW)) rc = -1;
+    }
+    closedir(d);
+    return rc;
+}
+
 int wi_wine_prepare_prefix(const char *prefix_dir, const char *exe_src, const char *exe_name) {
     char p[1200], q[1200];
     snprintf(p, sizeof p, "%s/drive_c", prefix_dir);
+    snprintf(q, sizeof q, "%s/system.reg", prefix_dir);
+    if (exists(p) && !exists(q)) {
+        char tmpl[1200];
+        bundle_path(tmpl, sizeof tmpl, TEMPLATE_REL);
+        if (exists(tmpl)) {
+            wi_wine_log("prefix: merging template %s into %s", tmpl, prefix_dir);
+            if (merge_tree(tmpl, prefix_dir)) { set_error("merging prefix template: %s", strerror(errno)); return -1; }
+        }
+    }
     if (!exists(p)) {
         char tmpl[1200];
         bundle_path(tmpl, sizeof tmpl, TEMPLATE_REL);
@@ -171,7 +204,9 @@ int wi_wine_prepare_prefix(const char *prefix_dir, const char *exe_src, const ch
         int copied = 0;
         while ((e = readdir(d))) {
             size_t l = strlen(e->d_name);
-            if (l < 5 || strcasecmp(e->d_name + l - 4, ".dll")) continue;
+            // .drv: wineuikit.drv is not in the prefix template (the Mac host build that
+            // creates the template has no UIKit driver), so it needs its file here.
+            if (l < 5 || (strcasecmp(e->d_name + l - 4, ".dll") && strcasecmp(e->d_name + l - 4, ".drv"))) continue;
             snprintf(q, sizeof q, "%s/drive_c/windows/system32/%s", prefix_dir, e->d_name);
             if (exists(q)) continue;
             char src[1300];
@@ -441,6 +476,14 @@ int wi_wine_launch_ex(const wi_wine_options *o, const char *prefix_dir,
     if (!g_wine_main) { set_error("ntdll.so has no __wine_main"); return -1; }
     wi_wine_log("ntdll.so loaded from %s", ntdll_path);
     if (setup_host_hooks(ntdll)) return -1;
+
+    // 2b. Display driver host (wineuikit.so links win32u.so and ntdll.so; both resolve next
+    // to it). Only when a UI configured a desktop; otherwise Wine uses its null driver.
+    {
+        char unix_dir[1200];
+        bundle_path(unix_dir, sizeof unix_dir, UNIXDIR_REL);
+        if (wi_display_install(unix_dir) < 0) { set_error("display driver: %s", wi_display_error()); return -1; }
+    }
 
     // 3. Environment (before the server: it reads WINEPREFIX only through prefix_dir).
     setenv("WINEPREFIX", prefix_dir, 1);

@@ -1,0 +1,1267 @@
+From a2ee8a4f87be500eab8c1bc437317f2d075e8ae1 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 16:32:48 +1100
+Subject: [PATCH 2/3] wineuikit.drv: Add a display driver for iOS.
+
+A user driver for the WiniOS app, in virtual-desktop mode: there is no
+host window manager and a single host view. Every top-level window and
+the desktop window get a win32u window surface; flushes are converted
+into a per-window front buffer (premultiplied BGRA with layered-window
+alpha, colour key and shape applied) and a small compositor paints the
+front buffers into one desktop image in Z order, then hands the changed
+rectangle to the host.
+
+Input comes from the host's own threads through a pipe that is the
+message queue fd of the desktop thread, which injects it with
+NtUserSendHardwareInput (absolute pointer positions, keys as scan
+codes; win32u's default US layout translates them).
+
+iOS has a single Unix process, so explorer.exe can't own the desktop.
+The PE side of the driver runs that part of explorer as a thread of the
+program's process: it publishes the driver name in the registry like
+explorer's load_graphics_driver(), creates the desktop window and the
+HWND_MESSAGE parent, and runs their message loop.
+
+Built only with --enable-winios.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ configure                      |   4 +
+ configure.ac                   |   3 +
+ dlls/wineuikit.drv/Makefile.in |  11 +
+ dlls/wineuikit.drv/dllmain.c   | 165 +++++++++
+ dlls/wineuikit.drv/init.c      | 177 +++++++++
+ dlls/wineuikit.drv/uikitdrv.h  |  63 ++++
+ dlls/wineuikit.drv/unixlib.h   |  48 +++
+ dlls/wineuikit.drv/window.c    | 656 +++++++++++++++++++++++++++++++++
+ 8 files changed, 1127 insertions(+)
+ create mode 100644 dlls/wineuikit.drv/Makefile.in
+ create mode 100644 dlls/wineuikit.drv/dllmain.c
+ create mode 100644 dlls/wineuikit.drv/init.c
+ create mode 100644 dlls/wineuikit.drv/uikitdrv.h
+ create mode 100644 dlls/wineuikit.drv/unixlib.h
+ create mode 100644 dlls/wineuikit.drv/window.c
+
+diff --git a/configure b/configure
+index b8b2d0f..f4a3d86 100755
+--- a/configure
++++ b/configure
+@@ -1634,6 +1634,7 @@ enable_wineoss_drv
+ enable_wineps_drv
+ enable_wineps16_drv16
+ enable_winepulse_drv
++enable_wineuikit_drv
+ enable_wineusb_sys
+ enable_winevulkan
+ enable_winewayland_drv
+@@ -12438,6 +12439,7 @@ case $host_os in
+                                 test $HOST_ARCH = aarch64 || as_fn_error $? "--enable-winios requires an aarch64 host" "$LINENO" 5
+         as_fn_append EXTRACFLAGS " -D__WINIOS__"
+         enable_winemac_drv=${enable_winemac_drv:-no}
++        enable_wineuikit_drv=${enable_wineuikit_drv:-yes}
+         enable_server=${enable_server:-no}
+         with_coreaudio=${with_coreaudio:-no}
+         wine_use_preloader=no
+@@ -13150,6 +13152,7 @@ esac
+ enable_winecoreaudio_drv=${enable_winecoreaudio_drv:-no}
+ enable_wineandroid_drv=${enable_wineandroid_drv:-no}
+ enable_winemac_drv=${enable_winemac_drv:-no}
++enable_wineuikit_drv=${enable_wineuikit_drv:-no}
+ 
+ 
+ if test "x$with_system_dllpath" != "x" -a -n "$PE_ARCHS"
+@@ -23129,6 +23132,7 @@ wine_fn_config_makefile dlls/wineoss.drv enable_wineoss_drv
+ wine_fn_config_makefile dlls/wineps.drv enable_wineps_drv
+ wine_fn_config_makefile dlls/wineps16.drv16 enable_wineps16_drv16
+ wine_fn_config_makefile dlls/winepulse.drv enable_winepulse_drv
++wine_fn_config_makefile dlls/wineuikit.drv enable_wineuikit_drv
+ wine_fn_config_makefile dlls/wineusb.sys enable_wineusb_sys
+ wine_fn_config_makefile dlls/winevulkan enable_winevulkan
+ wine_fn_config_makefile dlls/winewayland.drv enable_winewayland_drv
+diff --git a/configure.ac b/configure.ac
+index 796a2a7..c3425d8 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -1003,6 +1003,7 @@ case $host_os in
+         test $HOST_ARCH = aarch64 || AC_MSG_ERROR([--enable-winios requires an aarch64 host])
+         AS_VAR_APPEND([EXTRACFLAGS],[" -D__WINIOS__"])
+         enable_winemac_drv=${enable_winemac_drv:-no}
++        enable_wineuikit_drv=${enable_wineuikit_drv:-yes}
+         enable_server=${enable_server:-no}
+         with_coreaudio=${with_coreaudio:-no}
+         wine_use_preloader=no
+@@ -1156,6 +1157,7 @@ esac
+ enable_winecoreaudio_drv=${enable_winecoreaudio_drv:-no}
+ enable_wineandroid_drv=${enable_wineandroid_drv:-no}
+ enable_winemac_drv=${enable_winemac_drv:-no}
++enable_wineuikit_drv=${enable_wineuikit_drv:-no}
+ 
+ dnl **** External libraries ****
+ 
+@@ -3396,6 +3398,7 @@ WINE_CONFIG_MAKEFILE(dlls/wineoss.drv)
+ WINE_CONFIG_MAKEFILE(dlls/wineps.drv)
+ WINE_CONFIG_MAKEFILE(dlls/wineps16.drv16)
+ WINE_CONFIG_MAKEFILE(dlls/winepulse.drv)
++WINE_CONFIG_MAKEFILE(dlls/wineuikit.drv)
+ WINE_CONFIG_MAKEFILE(dlls/wineusb.sys)
+ WINE_CONFIG_MAKEFILE(dlls/winevulkan)
+ WINE_CONFIG_MAKEFILE(dlls/winewayland.drv)
+diff --git a/dlls/wineuikit.drv/Makefile.in b/dlls/wineuikit.drv/Makefile.in
+new file mode 100644
+index 0000000..843c7f1
+--- /dev/null
++++ b/dlls/wineuikit.drv/Makefile.in
+@@ -0,0 +1,11 @@
++MODULE    = wineuikit.drv
++UNIXLIB   = wineuikit.so
++IMPORTS   = user32 advapi32
++UNIX_LIBS = -lwin32u $(PTHREAD_LIBS)
++
++VER_FILEDESCRIPTION_STR = "Wine UIKit (iOS) driver"
++
++SOURCES = \
++	dllmain.c \
++	init.c \
++	window.c
+diff --git a/dlls/wineuikit.drv/dllmain.c b/dlls/wineuikit.drv/dllmain.c
+new file mode 100644
+index 0000000..3b24872
+--- /dev/null
++++ b/dlls/wineuikit.drv/dllmain.c
+@@ -0,0 +1,165 @@
++/*
++ * wineuikit.drv: PE side, hosts the desktop thread
++ *
++ * Copyright 2026 WiniOS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * On iOS there is one Unix process, so explorer.exe /desktop can't be started to own
++ * the desktop window. win32u loads this driver directly instead (get_desktop_window),
++ * and the driver runs the part of explorer that windowed programs depend on as a thread
++ * of the program's own process: it creates the desktop window and the message-only
++ * window parent, publishes the driver name the way explorer does, and runs a message
++ * loop. The Unix side attaches the host's input events to that thread's message queue.
++ */
++
++#include <stdarg.h>
++
++#include "windef.h"
++#include "winbase.h"
++#include "wingdi.h"
++#include "winuser.h"
++#include "winreg.h"
++#include "unixlib.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(uikit);
++
++#define DESKTOP_CLASS_ATOM ((LPCWSTR)MAKEINTATOM(32769))
++
++static const WCHAR driver_nameW[] = L"wineuikit.drv";
++
++/* identifies the one display device of this session; the key it names is volatile */
++static const GUID display_guid =
++    { 0x57696e69, 0x4f53, 0x4755, { 0x49, 0x4b, 0x69, 0x74, 0x44, 0x72, 0x76, 0x00 } };
++
++static WNDPROC desktop_orig_wndproc;
++
++static LRESULT WINAPI desktop_wnd_proc( HWND hwnd, UINT message, WPARAM wp, LPARAM lp )
++{
++    switch (message)
++    {
++    case WM_SYSCOMMAND:
++        if ((wp & 0xfff0) == SC_CLOSE) return 0;
++        break;
++
++    case WM_CLOSE:
++        return 0;  /* the desktop lives as long as the process */
++
++    case WM_SETCURSOR:
++        return (LRESULT)SetCursor( LoadCursorA( 0, (LPSTR)IDC_ARROW ) );
++
++    case WM_NCHITTEST:
++        return HTCLIENT;
++
++    case WM_ERASEBKGND:
++        PaintDesktop( (HDC)wp );
++        return TRUE;
++
++    case WM_PAINT:
++        {
++            PAINTSTRUCT ps;
++            BeginPaint( hwnd, &ps );
++            PaintDesktop( ps.hdc );
++            EndPaint( hwnd, &ps );
++        }
++        return 0;
++    }
++
++    return desktop_orig_wndproc( hwnd, message, wp, lp );
++}
++
++/* what explorer's load_graphics_driver() leaves behind for load_desktop_driver() in win32u */
++static void publish_graphics_driver(void)
++{
++    WCHAR key[128];
++    HKEY hkey;
++
++    swprintf( key, ARRAY_SIZE(key),
++              L"System\\CurrentControlSet\\Control\\Video\\{%08lx-%04x-%04x-%02x%02x-%02x%02x%02x%02x%02x%02x}\\0000",
++              display_guid.Data1, display_guid.Data2, display_guid.Data3,
++              display_guid.Data4[0], display_guid.Data4[1], display_guid.Data4[2], display_guid.Data4[3],
++              display_guid.Data4[4], display_guid.Data4[5], display_guid.Data4[6], display_guid.Data4[7] );
++
++    if (RegCreateKeyExW( HKEY_LOCAL_MACHINE, key, 0, NULL, REG_OPTION_VOLATILE, KEY_SET_VALUE, NULL, &hkey, NULL ))
++    {
++        ERR( "failed to create %s\n", debugstr_w(key) );
++        return;
++    }
++    RegSetValueExW( hkey, L"GraphicsDriver", 0, REG_SZ, (const BYTE *)driver_nameW, sizeof(driver_nameW) );
++    RegCloseKey( hkey );
++}
++
++static DWORD WINAPI desktop_thread( void *arg )
++{
++    struct desktop_init_params params = {0};
++    HWND hwnd;
++    MSG msg;
++
++    publish_graphics_driver();
++
++    hwnd = CreateWindowExW( 0, DESKTOP_CLASS_ATOM, NULL, WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
++                            0, 0, 0, 0, 0, 0, 0, (void *)&display_guid );
++    if (!hwnd)
++    {
++        ERR( "failed to create the desktop window, error %lu\n", GetLastError() );
++        return 1;
++    }
++
++    /* the HWND_MESSAGE parent */
++    CreateWindowExW( 0, L"Message", NULL, WS_POPUP | WS_CLIPSIBLINGS | WS_CLIPCHILDREN,
++                     0, 0, 100, 100, 0, 0, 0, NULL );
++
++    desktop_orig_wndproc = (WNDPROC)SetWindowLongPtrW( hwnd, GWLP_WNDPROC, (LONG_PTR)desktop_wnd_proc );
++
++    params.hwnd = (UINT_PTR)hwnd;
++    if (UIKITDRV_UNIX_CALL( desktop_init, &params )) ERR( "failed to attach the host's input events\n" );
++
++    SetWindowPos( hwnd, 0, GetSystemMetrics( SM_XVIRTUALSCREEN ), GetSystemMetrics( SM_YVIRTUALSCREEN ),
++                  GetSystemMetrics( SM_CXVIRTUALSCREEN ), GetSystemMetrics( SM_CYVIRTUALSCREEN ),
++                  SWP_SHOWWINDOW );
++    ClipCursor( NULL );
++    /* nothing exposes the desktop here (no host window system): paint it once */
++    RedrawWindow( hwnd, NULL, 0, RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW | RDW_NOCHILDREN );
++
++    TRACE( "desktop %p, %ux%u, message loop starting\n", hwnd, params.width, params.height );
++    while (GetMessageW( &msg, 0, 0, 0 )) DispatchMessageW( &msg );
++    TRACE( "desktop message loop exiting\n" );
++    return 0;
++}
++
++BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
++{
++    HANDLE thread;
++
++    if (reason != DLL_PROCESS_ATTACH) return TRUE;
++
++    DisableThreadLibraryCalls( instance );
++    if (__wine_init_unix_call()) return FALSE;
++    /* fails when the app gave the driver no display: win32u then uses the null driver */
++    if (UIKITDRV_UNIX_CALL( init, NULL )) return FALSE;
++
++    /* The thread can't run before the loader lock is released; win32u waits for the
++     * desktop window after loading the driver. */
++    if (!(thread = CreateThread( NULL, 0, desktop_thread, NULL, 0, NULL )))
++    {
++        ERR( "failed to create the desktop thread, error %lu\n", GetLastError() );
++        return FALSE;
++    }
++    CloseHandle( thread );
++    return TRUE;
++}
+diff --git a/dlls/wineuikit.drv/init.c b/dlls/wineuikit.drv/init.c
+new file mode 100644
+index 0000000..370ca78
+--- /dev/null
++++ b/dlls/wineuikit.drv/init.c
+@@ -0,0 +1,177 @@
++/*
++ * wineuikit.drv: driver initialisation, display devices, host interface
++ *
++ * Copyright 2026 WiniOS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++
++#include "uikitdrv.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(uikit);
++
++struct winios_display_host uikit_host;
++int screen_width;
++int screen_height;
++
++static int host_set;
++static int driver_started;
++static UINT screen_dpi = USER_DEFAULT_SCREEN_DPI;
++
++/***********************************************************************
++ *           __wine_uikit_set_host
++ *
++ * Called by the app before Wine starts.
++ */
++int __wine_uikit_set_host( const struct winios_display_host *host )
++{
++    if (driver_started) return -2;
++    if (!host || host->version != WINIOS_DISPLAY_HOST_VERSION || host->size < sizeof(*host) ||
++        !host->get_display_info || !host->present)
++        return -1;
++    uikit_host = *host;
++    host_set = 1;
++    return 0;
++}
++
++/***********************************************************************
++ *           UIKIT_UpdateDisplayDevices
++ */
++static UINT UIKIT_UpdateDisplayDevices( const struct gdi_device_manager *device_manager, void *param )
++{
++    static const DWORD source_flags = DISPLAY_DEVICE_ATTACHED_TO_DESKTOP | DISPLAY_DEVICE_PRIMARY_DEVICE |
++                                      DISPLAY_DEVICE_VGA_COMPATIBLE;
++    struct pci_id pci_id = {0};
++    struct gdi_monitor gdi_monitor = {0};
++    DEVMODEW mode =
++    {
++        .dmSize = sizeof(mode),
++        .dmFields = DM_DISPLAYORIENTATION | DM_PELSWIDTH | DM_PELSHEIGHT | DM_BITSPERPEL |
++                    DM_DISPLAYFLAGS | DM_DISPLAYFREQUENCY,
++        .dmBitsPerPel = 32, .dmDisplayFrequency = 60,
++    };
++    DEVMODEW current;
++
++    mode.dmPelsWidth = screen_width;
++    mode.dmPelsHeight = screen_height;
++    SetRect( &gdi_monitor.rc_monitor, 0, 0, screen_width, screen_height );
++    gdi_monitor.rc_work = gdi_monitor.rc_monitor;
++
++    device_manager->add_gpu( "UIKit", &pci_id, NULL, param );
++    device_manager->add_source( "Default", source_flags, screen_dpi, param );
++    device_manager->add_monitor( &gdi_monitor, param );
++
++    current = mode;
++    current.dmFields |= DM_POSITION;
++    device_manager->add_modes( &current, 1, &mode, param );
++    return STATUS_SUCCESS;
++}
++
++/***********************************************************************
++ *           UIKIT_ChangeDisplaySettings
++ */
++static LONG UIKIT_ChangeDisplaySettings( LPDEVMODEW displays, LPCWSTR primary_name, HWND hwnd, DWORD flags, LPVOID lpvoid )
++{
++    FIXME( "(%p,%s,%p,0x%08x,%p): the desktop has a single mode\n", displays, debugstr_w(primary_name),
++           hwnd, (int)flags, lpvoid );
++    return DISP_CHANGE_SUCCESSFUL;
++}
++
++/***********************************************************************
++ *           UIKIT_DesktopWindowProc
++ */
++static LRESULT UIKIT_DesktopWindowProc( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp )
++{
++    return NtUserMessageCall( hwnd, msg, wp, lp, 0, NtUserDefWindowProc, FALSE );
++}
++
++static const struct user_driver_funcs uikit_drv_funcs =
++{
++    .pChangeDisplaySettings = UIKIT_ChangeDisplaySettings,
++    .pUpdateDisplayDevices = UIKIT_UpdateDisplayDevices,
++    .pCreateWindow = UIKIT_CreateWindow,
++    .pDesktopWindowProc = UIKIT_DesktopWindowProc,
++    .pDestroyWindow = UIKIT_DestroyWindow,
++    .pProcessEvents = UIKIT_ProcessEvents,
++    .pSetLayeredWindowAttributes = UIKIT_SetLayeredWindowAttributes,
++    .pSetWindowRgn = UIKIT_SetWindowRgn,
++    .pUpdateLayeredWindow = UIKIT_UpdateLayeredWindow,
++    .pWindowPosChanging = UIKIT_WindowPosChanging,
++    .pCreateWindowSurface = UIKIT_CreateWindowSurface,
++    .pWindowPosChanged = UIKIT_WindowPosChanged,
++};
++
++/***********************************************************************
++ *           uikit_init
++ *
++ * Unix call from DllMain. (ntdll only calls __wine_unix_lib_init for libraries that have
++ * no call table.)
++ */
++static NTSTATUS uikit_init( void *arg )
++{
++    struct winios_display_info info = {0};
++
++    if (!host_set)
++    {
++        ERR( "the app didn't call __wine_uikit_set_host(), there is nothing to draw on\n" );
++        return STATUS_DEVICE_NOT_READY;
++    }
++    if (uikit_host.get_display_info( &info ) || info.width <= 0 || info.height <= 0)
++    {
++        ERR( "the host has no display\n" );
++        return STATUS_DEVICE_NOT_READY;
++    }
++    screen_width = info.width;
++    screen_height = info.height;
++    if (info.dpi > 0) screen_dpi = info.dpi;
++    TRACE( "desktop %dx%d, %u dpi\n", screen_width, screen_height, screen_dpi );
++
++    if (!uikit_init_display()) return STATUS_NO_MEMORY;
++
++    driver_started = 1;
++    __wine_set_user_driver( &uikit_drv_funcs, WINE_GDI_DRIVER_VERSION );
++    return STATUS_SUCCESS;
++}
++
++const unixlib_entry_t __wine_unix_call_funcs[] =
++{
++    uikit_init,
++    uikit_desktop_init,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_funcs) == uikitdrv_unix_func_count );
++
++#ifdef _WIN64
++
++const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
++{
++    uikit_init,
++    uikit_desktop_init,
++};
++
++C_ASSERT( ARRAYSIZE(__wine_unix_call_wow64_funcs) == uikitdrv_unix_func_count );
++
++#endif /* _WIN64 */
+diff --git a/dlls/wineuikit.drv/uikitdrv.h b/dlls/wineuikit.drv/uikitdrv.h
+new file mode 100644
+index 0000000..f3452e5
+--- /dev/null
++++ b/dlls/wineuikit.drv/uikitdrv.h
+@@ -0,0 +1,63 @@
++/*
++ * wineuikit.drv: Unix side definitions
++ *
++ * Copyright 2026 WiniOS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_UIKITDRV_H
++#define __WINE_UIKITDRV_H
++
++#ifndef WINE_UNIX_LIB
++#error "This header is for the Unix side of the driver"
++#endif
++
++#include <pthread.h>
++#include <stdarg.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "ntgdi.h"
++#include "wine/gdi_driver.h"
++#include "ntuser.h"
++#include "wine/unixlib.h"
++#include "wine/winios_display.h"
++#include "unixlib.h"
++
++/* init.c */
++extern struct winios_display_host uikit_host;
++extern int screen_width;
++extern int screen_height;
++
++/* window.c */
++extern BOOL UIKIT_CreateWindow( HWND hwnd );
++extern void UIKIT_DestroyWindow( HWND hwnd );
++extern BOOL UIKIT_ProcessEvents( DWORD mask );
++extern BOOL UIKIT_WindowPosChanging( HWND hwnd, UINT swp_flags, BOOL shaped, const struct window_rects *rects );
++extern BOOL UIKIT_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rect,
++                                       struct window_surface **surface );
++extern void UIKIT_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
++                                    const struct window_rects *new_rects, struct window_surface *surface );
++extern void UIKIT_SetLayeredWindowAttributes( HWND hwnd, COLORREF key, BYTE alpha, DWORD flags );
++extern void UIKIT_UpdateLayeredWindow( HWND hwnd, BYTE alpha, UINT flags );
++extern void UIKIT_SetWindowRgn( HWND hwnd, HRGN hrgn, BOOL redraw );
++
++extern BOOL uikit_init_display( void );
++extern NTSTATUS uikit_desktop_init( void *arg );
++
++#endif /* __WINE_UIKITDRV_H */
+diff --git a/dlls/wineuikit.drv/unixlib.h b/dlls/wineuikit.drv/unixlib.h
+new file mode 100644
+index 0000000..b609b96
+--- /dev/null
++++ b/dlls/wineuikit.drv/unixlib.h
+@@ -0,0 +1,48 @@
++/*
++ * wineuikit.drv: interface between the PE and Unix sides
++ *
++ * Copyright 2026 WiniOS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_UIKITDRV_UNIXLIB_H
++#define __WINE_UIKITDRV_UNIXLIB_H
++
++#include <stdarg.h>
++#include "windef.h"
++#include "winbase.h"
++#include "winternl.h"
++#include "wine/unixlib.h"
++
++enum uikitdrv_unix_func
++{
++    uikitdrv_unix_func_init,
++    uikitdrv_unix_func_desktop_init,
++    uikitdrv_unix_func_count,
++};
++
++/* uikitdrv_unix_func_desktop_init: called by the desktop thread once the desktop
++ * window exists; makes that thread the one that delivers the host's input events */
++struct desktop_init_params
++{
++    UINT64 hwnd;    /* desktop window */
++    UINT   width;   /* out: desktop size */
++    UINT   height;
++};
++
++#define UIKITDRV_UNIX_CALL(func, params) WINE_UNIX_CALL( uikitdrv_unix_func_ ## func, params )
++
++#endif /* __WINE_UIKITDRV_UNIXLIB_H */
+diff --git a/dlls/wineuikit.drv/window.c b/dlls/wineuikit.drv/window.c
+new file mode 100644
+index 0000000..b1c9cff
+--- /dev/null
++++ b/dlls/wineuikit.drv/window.c
+@@ -0,0 +1,656 @@
++/*
++ * wineuikit.drv: window surfaces, the desktop compositor and input events
++ *
++ * Copyright 2026 WiniOS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * Virtual desktop: there is no host window manager and one host view. Every top-level
++ * window (and the desktop window, as the bottom layer) gets a window surface from
++ * win32u; when a surface is flushed, the changed part is converted into a "front
++ * buffer" kept per window (premultiplied BGRA, with layered-window alpha, colour key and
++ * window shape applied). The compositor paints the front buffers of the visible
++ * top-level windows into one desktop image in Z order and hands the changed rectangle
++ * to the host (struct winios_display_host).
++ *
++ * Input goes the other way: the host calls __wine_uikit_pointer_event/key_event from its
++ * own (non-Wine) threads; the events go through a pipe whose read end is the message
++ * queue fd of the desktop thread, which injects them with NtUserSendHardwareInput.
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <stdarg.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++
++#include "uikitdrv.h"
++#include "wine/server.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(uikit);
++
++/* desktop background until the desktop window has painted (Windows' default blue) */
++#define DESKTOP_FILL_COLOR 0xff3a6ea5
++
++/* per top-level window data */
++struct uikit_win_data
++{
++    struct list entry;
++    HWND        hwnd;
++    RECT        rect;       /* visible rect on the desktop */
++    POINT       origin;     /* position of the front buffer in the visible rect (not 0,0 for cropped surfaces) */
++    BOOL        visible;
++    BOOL        opaque;     /* no transparent pixels in the front buffer */
++    UINT32     *bits;       /* front buffer: premultiplied BGRA, width * height */
++    int         width;
++    int         height;
++};
++
++static pthread_mutex_t win_data_mutex = PTHREAD_MUTEX_INITIALIZER;  /* everything below */
++static struct list win_data_list = LIST_INIT( win_data_list );
++static HWND *zorder;            /* top-level windows, topmost first */
++static UINT zorder_count;
++static HWND desktop_hwnd;
++
++static UINT32 *screen_bits;     /* the desktop image handed to the host */
++
++static int event_pipe[2] = { -1, -1 };
++static DWORD desktop_tid;
++static LONG events_running;
++
++static inline BOOL intersect_rect( RECT *dst, const RECT *src1, const RECT *src2 )
++{
++    dst->left   = max( src1->left, src2->left );
++    dst->top    = max( src1->top, src2->top );
++    dst->right  = min( src1->right, src2->right );
++    dst->bottom = min( src1->bottom, src2->bottom );
++    return !IsRectEmpty( dst );
++}
++
++static inline void union_rect( RECT *dst, const RECT *src )
++{
++    if (IsRectEmpty( src )) return;
++    if (IsRectEmpty( dst )) *dst = *src;
++    else
++    {
++        dst->left   = min( dst->left, src->left );
++        dst->top    = min( dst->top, src->top );
++        dst->right  = max( dst->right, src->right );
++        dst->bottom = max( dst->bottom, src->bottom );
++    }
++}
++
++
++/**********************************************************************
++ * window data
++ */
++
++/* requires win_data_mutex */
++static struct uikit_win_data *find_win_data( HWND hwnd )
++{
++    struct uikit_win_data *data;
++
++    LIST_FOR_EACH_ENTRY( data, &win_data_list, struct uikit_win_data, entry )
++        if (data->hwnd == hwnd) return data;
++    return NULL;
++}
++
++/* requires win_data_mutex */
++static struct uikit_win_data *get_win_data( HWND hwnd )
++{
++    struct uikit_win_data *data;
++
++    if ((data = find_win_data( hwnd ))) return data;
++    if (!(data = calloc( 1, sizeof(*data) ))) return NULL;
++    data->hwnd = hwnd;
++    list_add_tail( &win_data_list, &data->entry );
++    return data;
++}
++
++static BOOL is_top_level( HWND hwnd )
++{
++    HWND parent = NtUserGetAncestor( hwnd, GA_PARENT );
++    return !parent || parent == NtUserGetDesktopWindow();
++}
++
++static BOOL is_message_window( HWND hwnd )
++{
++    return !NtUserGetAncestor( hwnd, GA_PARENT ) && hwnd != NtUserGetDesktopWindow();
++}
++
++
++/**********************************************************************
++ * compositor
++ */
++
++/* requires win_data_mutex; the part of the desktop that a window's front buffer covers */
++static BOOL get_buffer_rect( const struct uikit_win_data *data, RECT *rect )
++{
++    /* the surface is rounded up in size, and cropped if the window is larger than the
++     * desktop: only what is inside the visible rect is on screen */
++    SetRect( rect, data->rect.left + data->origin.x, data->rect.top + data->origin.y,
++             data->rect.left + data->origin.x + data->width, data->rect.top + data->origin.y + data->height );
++    return intersect_rect( rect, rect, &data->rect );
++}
++
++/* requires win_data_mutex; paints one window's front buffer into the desktop image */
++static void blend_window( const struct uikit_win_data *data, const RECT *rect )
++{
++    int x, y, width, left = data->rect.left + data->origin.x, top = data->rect.top + data->origin.y;
++    RECT rc;
++
++    if (!get_buffer_rect( data, &rc ) || !intersect_rect( &rc, &rc, rect )) return;
++    width = rc.right - rc.left;
++
++    for (y = rc.top; y < rc.bottom; y++)
++    {
++        const UINT32 *src = data->bits + (y - top) * data->width + (rc.left - left);
++        UINT32 *dst = screen_bits + y * screen_width + rc.left;
++
++        if (data->opaque)
++        {
++            memcpy( dst, src, width * sizeof(*dst) );
++            continue;
++        }
++        for (x = 0; x < width; x++)
++        {
++            UINT32 s = src[x], a = s >> 24;
++
++            if (a == 255) dst[x] = s;
++            else if (a)
++            {
++                UINT32 d = dst[x], inv = 255 - a;
++                UINT32 rb = (((d & 0x00ff00ff) * inv + 0x00800080) >> 8) & 0x00ff00ff;
++                UINT32 g  = (((d & 0x0000ff00) * inv + 0x00008000) >> 8) & 0x0000ff00;
++                dst[x] = 0xff000000 | ((s & 0x00ffffff) + (rb | g));
++            }
++        }
++    }
++}
++
++/* requires win_data_mutex; repaints a rectangle of the desktop image and presents it */
++static void composite( const RECT *damage )
++{
++    RECT rect, covered, screen = { 0, 0, screen_width, screen_height };
++    struct uikit_win_data *data;
++    int i, x, y, first, count = zorder_count;
++
++    if (!screen_bits || !intersect_rect( &rect, damage, &screen )) return;
++
++    /* start with the highest opaque window that covers the whole rectangle */
++    first = count;
++    for (i = 0; i < count; i++)
++    {
++        if (!(data = find_win_data( zorder[i] )) || !data->visible || !data->bits || !data->opaque) continue;
++        if (get_buffer_rect( data, &covered ) && covered.left <= rect.left && covered.top <= rect.top &&
++            covered.right >= rect.right && covered.bottom >= rect.bottom)
++        {
++            first = i;
++            break;
++        }
++    }
++
++    if (first == count)
++    {
++        for (y = rect.top; y < rect.bottom; y++)
++        {
++            UINT32 *dst = screen_bits + y * screen_width;
++            for (x = rect.left; x < rect.right; x++) dst[x] = DESKTOP_FILL_COLOR;
++        }
++        if ((data = find_win_data( desktop_hwnd )) && data->bits) blend_window( data, &rect );
++        first = count - 1;
++    }
++
++    for (i = first; i >= 0; i--)
++        if ((data = find_win_data( zorder[i] )) && data->visible && data->bits) blend_window( data, &rect );
++
++    uikit_host.present( screen_bits, screen_width, screen_height, screen_width * sizeof(*screen_bits),
++                        rect.left, rect.top, rect.right, rect.bottom );
++}
++
++/* fetch the Z order of the top-level windows from the server; takes win_data_mutex */
++static void update_zorder(void)
++{
++    HWND *list, *old, desktop = NtUserGetDesktopWindow();
++    ULONG count, size = 128;
++
++    for (;;)
++    {
++        NTSTATUS status;
++
++        if (!(list = malloc( size * sizeof(*list) ))) return;
++        count = size;
++        /* no window: the top-level windows of the thread's desktop, as EnumWindows does
++         * (with a window it would be that window and its next siblings) */
++        status = NtUserBuildHwndList( 0, 0, FALSE, TRUE, 0, count, list, &size );
++        if (!status) break;
++        free( list );
++        if (status != STATUS_BUFFER_TOO_SMALL) return;
++    }
++    if (size) size--;  /* terminating entry */
++
++    pthread_mutex_lock( &win_data_mutex );
++    old = zorder;
++    zorder = list;
++    zorder_count = size;
++    desktop_hwnd = desktop;
++    pthread_mutex_unlock( &win_data_mutex );
++    free( old );
++}
++
++BOOL uikit_init_display(void)
++{
++    RECT rect = { 0, 0, screen_width, screen_height };
++
++    if (!(screen_bits = calloc( screen_width * screen_height, sizeof(*screen_bits) ))) return FALSE;
++    pthread_mutex_lock( &win_data_mutex );
++    composite( &rect );
++    pthread_mutex_unlock( &win_data_mutex );
++    return TRUE;
++}
++
++
++/**********************************************************************
++ * window surfaces
++ */
++
++/* requires win_data_mutex; (re)allocates a front buffer, keeping what it showed */
++static BOOL resize_front_buffer( struct uikit_win_data *data, int width, int height )
++{
++    UINT32 *bits;
++    int y;
++
++    if (data->bits && data->width == width && data->height == height) return TRUE;
++    if (!(bits = calloc( width * height, sizeof(*bits) ))) return FALSE;
++    /* the desktop window is only ever erased in parts (where a window went away) */
++    if (data->hwnd == desktop_hwnd) for (y = 0; y < width * height; y++) bits[y] = DESKTOP_FILL_COLOR;
++    if (data->bits)
++    {
++        for (y = 0; y < min( height, data->height ); y++)
++            memcpy( bits + y * width, data->bits + y * data->width, min( width, data->width ) * sizeof(*bits) );
++        free( data->bits );
++    }
++    else data->opaque = TRUE;   /* until a flush says otherwise */
++    data->bits = bits;
++    data->width = width;
++    data->height = height;
++    return TRUE;
++}
++
++static void uikit_surface_set_clip( struct window_surface *window_surface, const RECT *rects, UINT count )
++{
++}
++
++static BOOL uikit_surface_flush( struct window_surface *window_surface, const RECT *rect, const RECT *dirty,
++                                 const BITMAPINFO *color_info, const void *color_bits, BOOL shape_changed,
++                                 const BITMAPINFO *shape_info, const void *shape_bits )
++{
++    UINT alpha_mask = window_surface->alpha_mask, alpha_bits = window_surface->alpha_bits;
++    int x, y, width = rect->right - rect->left, height = rect->bottom - rect->top;
++    int src_stride = color_info->bmiHeader.biWidth;
++    COLORREF color_key = window_surface->color_key;
++    BYTE alpha = alpha_bits >> 24;
++    struct uikit_win_data *data;
++    BOOL transparent;
++    RECT rc = *dirty, damage;
++
++    TRACE( "hwnd %p, rect %s, dirty %s, %ubpp, key %08x, alpha %08x/%08x, shape %p/%u\n", window_surface->hwnd,
++           wine_dbgstr_rect( rect ), wine_dbgstr_rect( dirty ), color_info->bmiHeader.biBitCount,
++           (int)color_key, alpha_bits, alpha_mask, shape_bits, shape_changed );
++
++    if (color_info->bmiHeader.biBitCount != 32) return TRUE;
++    /* dirty is relative to the surface bitmap, rect is the surface in window (visible rect) coordinates */
++    if (shape_changed) SetRect( &rc, 0, 0, width, height );
++    rc.left = max( rc.left, 0 );
++    rc.top = max( rc.top, 0 );
++    rc.right = min( rc.right, min( width, src_stride ) );
++    rc.bottom = min( rc.bottom, height );
++    transparent = alpha_mask || alpha != 255 || color_key != CLR_INVALID || shape_bits;
++
++    pthread_mutex_lock( &win_data_mutex );
++
++    if (!(data = get_win_data( window_surface->hwnd )) || !resize_front_buffer( data, width, height ))
++    {
++        pthread_mutex_unlock( &win_data_mutex );
++        return TRUE;
++    }
++    data->origin.x = rect->left;
++    data->origin.y = rect->top;
++
++    for (y = rc.top; y < rc.bottom; y++)
++    {
++        const UINT32 *src = (const UINT32 *)color_bits + y * src_stride;
++        UINT32 *dst = data->bits + y * width;
++
++        if (alpha_mask)  /* per-pixel alpha, premultiplied */
++            memcpy( dst + rc.left, src + rc.left, (rc.right - rc.left) * sizeof(*dst) );
++        else if (alpha == 255)
++            for (x = rc.left; x < rc.right; x++) dst[x] = src[x] | 0xff000000;
++        else
++            for (x = rc.left; x < rc.right; x++)
++                dst[x] = ((UINT32)alpha << 24) |
++                         (((BYTE)(src[x] >> 16) * alpha / 255) << 16) |
++                         (((BYTE)(src[x] >> 8) * alpha / 255) << 8) |
++                         ((BYTE)src[x] * alpha / 255);
++
++        if (color_key != CLR_INVALID)
++            for (x = rc.left; x < rc.right; x++) if ((src[x] & 0x00ffffff) == color_key) dst[x] = 0;
++
++        if (shape_bits)  /* 1bpp, MSB first, set = inside the shape */
++        {
++            int shape_stride = ((shape_info->bmiHeader.biWidth + 31) >> 3) & ~3;
++            const BYTE *shape = (const BYTE *)shape_bits + y * shape_stride;
++            for (x = rc.left; x < rc.right; x++) if (!(shape[x / 8] & (0x80 >> (x & 7)))) dst[x] = 0;
++        }
++    }
++
++    data->opaque = !transparent;
++
++    damage = rc;
++    OffsetRect( &damage, data->rect.left + data->origin.x, data->rect.top + data->origin.y );
++    if (data->visible) composite( &damage );
++
++    pthread_mutex_unlock( &win_data_mutex );
++    return TRUE;
++}
++
++static void uikit_surface_destroy( struct window_surface *window_surface )
++{
++    TRACE( "freeing %p\n", window_surface );
++}
++
++static const struct window_surface_funcs uikit_surface_funcs =
++{
++    .size = sizeof(struct window_surface),
++    .set_clip = uikit_surface_set_clip,
++    .flush = uikit_surface_flush,
++    .destroy = uikit_surface_destroy
++};
++
++static struct window_surface *create_surface( HWND hwnd, const RECT *rect )
++{
++    char buffer[FIELD_OFFSET( BITMAPINFO, bmiColors[256] )];
++    BITMAPINFO *info = (BITMAPINFO *)buffer;
++    int width = rect->right - rect->left, height = rect->bottom - rect->top;
++
++    memset( info, 0, sizeof(*info) );
++    info->bmiHeader.biSize        = sizeof(info->bmiHeader);
++    info->bmiHeader.biWidth       = width;
++    info->bmiHeader.biHeight      = -height; /* top-down */
++    info->bmiHeader.biPlanes      = 1;
++    info->bmiHeader.biBitCount    = 32;
++    info->bmiHeader.biSizeImage   = width * height * 4;
++    info->bmiHeader.biCompression = BI_RGB;
++
++    return window_surface_create( &uikit_surface_funcs, hwnd, rect, info, 0 );
++}
++
++
++/**********************************************************************
++ * driver entry points
++ */
++
++BOOL UIKIT_CreateWindow( HWND hwnd )
++{
++    return TRUE;
++}
++
++void UIKIT_DestroyWindow( HWND hwnd )
++{
++    struct uikit_win_data *data;
++    RECT damage = {0};
++
++    pthread_mutex_lock( &win_data_mutex );
++    if ((data = find_win_data( hwnd )))
++    {
++        if (data->visible) damage = data->rect;
++        list_remove( &data->entry );
++        free( data->bits );
++        free( data );
++        composite( &damage );
++    }
++    pthread_mutex_unlock( &win_data_mutex );
++}
++
++BOOL UIKIT_WindowPosChanging( HWND hwnd, UINT swp_flags, BOOL shaped, const struct window_rects *rects )
++{
++    TRACE( "hwnd %p, swp_flags %#x, shaped %u, rects %s\n", hwnd, swp_flags, shaped, debugstr_window_rects( rects ) );
++    return !is_message_window( hwnd );
++}
++
++BOOL UIKIT_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rect, struct window_surface **surface )
++{
++    struct window_surface *previous;
++
++    TRACE( "hwnd %p, layered %u, surface_rect %s, surface %p\n", hwnd, layered, wine_dbgstr_rect( surface_rect ), surface );
++
++    if ((previous = *surface) && previous->funcs == &uikit_surface_funcs) return TRUE;
++    if (previous) window_surface_release( previous );
++    *surface = create_surface( hwnd, surface_rect );
++    return TRUE;
++}
++
++void UIKIT_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
++                             const struct window_rects *new_rects, struct window_surface *surface )
++{
++    UINT style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
++    struct uikit_win_data *data;
++    RECT damage = {0};
++    BOOL visible;
++
++    if (!is_top_level( hwnd ) || is_message_window( hwnd )) return;
++
++    TRACE( "hwnd %p new_rects %s style %08x after %p flags %08x surface %p\n", hwnd,
++           debugstr_window_rects( new_rects ), style, insert_after, swp_flags, surface );
++
++    update_zorder();
++    visible = !!(style & WS_VISIBLE);
++
++    pthread_mutex_lock( &win_data_mutex );
++    if ((data = get_win_data( hwnd )))
++    {
++        if (data->visible) damage = data->rect;
++        data->rect = new_rects->visible;
++        data->visible = visible;
++        if (data->visible) union_rect( &damage, &data->rect );
++        else if (data->bits && hwnd != desktop_hwnd)
++        {
++            /* a hidden window loses its surface and repaints when shown again: don't
++             * show what it looked like before in the meantime */
++            free( data->bits );
++            data->bits = NULL;
++            data->width = data->height = 0;
++        }
++        composite( &damage );
++    }
++    pthread_mutex_unlock( &win_data_mutex );
++}
++
++/* the surface is flushed with the new attributes by win32u; nothing to do here */
++void UIKIT_SetLayeredWindowAttributes( HWND hwnd, COLORREF key, BYTE alpha, DWORD flags )
++{
++}
++
++void UIKIT_UpdateLayeredWindow( HWND hwnd, BYTE alpha, UINT flags )
++{
++}
++
++void UIKIT_SetWindowRgn( HWND hwnd, HRGN hrgn, BOOL redraw )
++{
++}
++
++
++/**********************************************************************
++ * input events
++ */
++
++enum event_type
++{
++    EVENT_POINTER = 1,
++    EVENT_KEY,
++};
++
++struct host_event
++{
++    int          type;
++    int          x, y;
++    unsigned int flags;
++    int          data;    /* wheel delta or scan code */
++};
++
++static int queue_event( const struct host_event *event )
++{
++    int ret;
++
++    if (!events_running) return -1;
++    do ret = write( event_pipe[1], event, sizeof(*event) );
++    while (ret == -1 && errno == EINTR);
++    return ret == sizeof(*event) ? 0 : -1;
++}
++
++int __wine_uikit_pointer_event( int x, int y, unsigned int flags, int wheel )
++{
++    struct host_event event = { .type = EVENT_POINTER, .x = x, .y = y, .flags = flags, .data = wheel };
++    return queue_event( &event );
++}
++
++int __wine_uikit_key_event( unsigned int scancode, unsigned int flags )
++{
++    struct host_event event = { .type = EVENT_KEY, .flags = flags, .data = scancode };
++    return queue_event( &event );
++}
++
++int __wine_uikit_is_running(void)
++{
++    return events_running;
++}
++
++static void process_event( const struct host_event *event )
++{
++    INPUT input = {0};
++
++    switch (event->type)
++    {
++    case EVENT_POINTER:
++        input.type           = INPUT_MOUSE;
++        input.mi.dx          = max( 0, min( event->x, screen_width - 1 ) );
++        input.mi.dy          = max( 0, min( event->y, screen_height - 1 ) );
++        input.mi.mouseData   = (event->flags & WINIOS_POINTER_WHEEL) ? event->data : 0;
++        input.mi.dwFlags     = MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_MOVE |
++                               (event->flags & (MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP | MOUSEEVENTF_RIGHTDOWN |
++                                                MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEDOWN | MOUSEEVENTF_MIDDLEUP |
++                                                MOUSEEVENTF_WHEEL));
++        TRACE( "pointer %d,%d flags %#x data %d\n", (int)input.mi.dx, (int)input.mi.dy,
++               (int)input.mi.dwFlags, (int)input.mi.mouseData );
++        NtUserSendHardwareInput( 0, 0, &input, 0 );
++        break;
++
++    case EVENT_KEY:
++        input.type       = INPUT_KEYBOARD;
++        input.ki.wScan   = event->data & 0xff;
++        input.ki.dwFlags = KEYEVENTF_SCANCODE;
++        if (event->flags & WINIOS_KEY_UP) input.ki.dwFlags |= KEYEVENTF_KEYUP;
++        if (event->flags & WINIOS_KEY_EXTENDED) input.ki.dwFlags |= KEYEVENTF_EXTENDEDKEY;
++        TRACE( "key scan %#x flags %#x\n", input.ki.wScan, (int)input.ki.dwFlags );
++        NtUserSendHardwareInput( 0, 0, &input, 0 );
++        break;
++
++    default:
++        FIXME( "unknown event %d\n", event->type );
++        break;
++    }
++}
++
++BOOL UIKIT_ProcessEvents( DWORD mask )
++{
++    static const INPUT flush = { .type = INPUT_MOUSE, .mi.dwFlags = MOUSEEVENTF_MOVE_NOCOALESCE };
++    static BOOL in_events;
++    struct host_event event;
++    int ret, count = 0;
++
++    if (GetCurrentThreadId() != desktop_tid) return FALSE;
++    if (in_events) return FALSE;  /* no nested processing */
++    in_events = TRUE;
++
++    for (;;)
++    {
++        ret = read( event_pipe[0], &event, sizeof(event) );
++        if (ret == -1 && errno == EINTR) continue;
++        if (ret != sizeof(event)) break;
++        process_event( &event );
++        count++;
++    }
++    /* win32u keeps plain pointer motion back until told that the batch is complete */
++    if (count) NtUserSendHardwareInput( 0, 0, &flush, 0 );
++
++    in_events = FALSE;
++    return TRUE;  /* the pipe is drained */
++}
++
++/***********************************************************************
++ *           uikit_desktop_init
++ *
++ * Unix call from the desktop thread (dllmain.c).
++ */
++NTSTATUS uikit_desktop_init( void *arg )
++{
++    struct desktop_init_params *params = arg;
++    HANDLE handle;
++    NTSTATUS status;
++
++    params->width = screen_width;
++    params->height = screen_height;
++
++    if (desktop_tid) return STATUS_ALREADY_INITIALIZED;
++    if (pipe( event_pipe ) == -1) return STATUS_TOO_MANY_OPENED_FILES;
++    fcntl( event_pipe[0], F_SETFD, FD_CLOEXEC );
++    fcntl( event_pipe[1], F_SETFD, FD_CLOEXEC );
++    fcntl( event_pipe[0], F_SETFL, O_NONBLOCK );
++    fcntl( event_pipe[1], F_SETFL, O_NONBLOCK );
++
++    if ((status = wine_server_fd_to_handle( event_pipe[0], GENERIC_READ | SYNCHRONIZE, 0, &handle )))
++    {
++        ERR( "can't allocate a handle for the event pipe: %#x\n", (int)status );
++        return status;
++    }
++    SERVER_START_REQ( set_queue_fd )
++    {
++        req->handle = wine_server_obj_handle( handle );
++        status = wine_server_call( req );
++    }
++    SERVER_END_REQ;
++    NtClose( handle );
++    if (status)
++    {
++        ERR( "can't set the queue fd: %#x\n", (int)status );
++        return status;
++    }
++
++    desktop_tid = GetCurrentThreadId();
++    update_zorder();
++    InterlockedExchange( &events_running, 1 );
++    TRACE( "desktop thread %04x, hwnd %p\n", (int)desktop_tid, (HWND)(UINT_PTR)params->hwnd );
++    return STATUS_SUCCESS;
++}
+-- 
+2.54.0 (Apple Git-157)
+

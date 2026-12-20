@@ -11,14 +11,16 @@
 #   winios/m2-merge      = ios-build     + patches/wine/inproc-server   (in-process wineserver)
 #   winios/m2-integrate  = m2-merge      + patches/wine/m2-integrate    (host hooks, exec memory,
 #                                                                        JIT exports, KUSER move)
-#   winios/m3-display    = m2-integrate  + patches/wine/m3-display      (wineuikit.drv display
+#   winios/m3-fonts      = m2-integrate  + patches/wine/m3-fonts        (static FreeType, CoreText
+#                                                                        system fonts; docs/m3/fonts.md)
+#   winios/m3-display    = m3-fonts      + patches/wine/m3-display      (wineuikit.drv display
 #                                                                        driver, in-process desktop;
 #                                                                        docs/m3/display-driver.md)
 # The script builds whatever vendor/wine has checked out (normally winios/m2-integrate).
 # --apply-patches on a fresh checkout (at wine-12.0-rc3) creates the missing branches from
 # the patch series up to --series (default m2-integrate) and checks out the last one.
 #
-# Usage: scripts/build-wine-ios.sh [--clean] [--apply-patches] [--series=ios-build|m2-merge|m2-integrate|m3-display]
+# Usage: scripts/build-wine-ios.sh [--clean] [--apply-patches] [--series=ios-build|m2-merge|m2-integrate|m3-fonts|m3-display]
 #                                  [--configure-only] [-jN] [make targets...]
 #   default targets: everything (make all). Output: build/wine-ios. Keep -j at 6 or below.
 #
@@ -49,7 +51,7 @@ for a in "$@"; do
     --series=*) SERIES="${a#--series=}" ;;
     --configure-only) CONFIGURE_ONLY=1 ;;
     -j*) JOBS="$a" ;;
-    -h|--help) sed -n 2,31p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,33p "$0"; exit 0 ;;
     *) TARGETS+=("$a") ;;
   esac
 done
@@ -61,7 +63,8 @@ export PATH="/opt/homebrew/opt/bison/bin:${MINGW}/bin:/opt/homebrew/bin:${PATH}"
 
 if [[ ${APPLY} -eq 1 ]]; then
   # branch:patch-dir pairs, in order; each branch starts from the previous one
-  chain=("ios-build:ios-build" "m2-merge:inproc-server" "m2-integrate:m2-integrate" "m3-display:m3-display")
+  chain=("ios-build:ios-build" "m2-merge:inproc-server" "m2-integrate:m2-integrate" "m3-fonts:m3-fonts"
+         "m3-display:m3-display")
   base="wine-12.0-rc3"
   for entry in "${chain[@]}"; do
     branch="winios/${entry%%:*}"; dir="${ROOT}/patches/wine/${entry#*:}"
