@@ -67,8 +67,15 @@ Reading it:
 | `-O3` + patch 0009 (`build/box64-ios-perf`) | 110 % | 100 % | 0 |
 | `-O3` + ThinLTO + 0009/0010 (`build/box64-ios-perf-lto`) | 119 % | 99 % | 0 |
 
-The ThinLTO build is now what `stage-wine-runtime.sh` stages when it exists
-(`BOX64_OUT=build/box64-ios-perf-lto BOX64_OPT="-O3 -g -DNDEBUG" BOX64_LTO=1 scripts/build-box64-ios.sh arm64ec`).
+| the same + `-mcpu=apple-a12` (`build/box64-ios-perf-lto-a12`), 2026-12-21 | 126 % (106 % of the row above) | 99 % | 0 |
+
+The `-mcpu=apple-a12` row, against the ThinLTO build in the same session (two runs, within 1 point
+of each other): crc32 119 %, vcall 117 %, int_divmod 116 %, vm_switch 115 %, fib_recursive 114 %,
+sha256 113 %; tests that spend their time in Wine do not move. `-mcpu=apple-a13` gave less (101 %
+overall, 103 to 109 % on the same tests). A12 is the oldest chip iOS 26 runs on, so nothing is lost.
+
+The A12 build is what `stage-wine-runtime.sh` stages when it exists, then the plain ThinLTO one
+(`BOX64_OUT=build/box64-ios-perf-lto-a12 BOX64_OPT="-O3 -g -DNDEBUG -mcpu=apple-a12" BOX64_LTO=1 scripts/build-box64-ios.sh arm64ec`).
 
 ### Box64 dynarec settings (2026-12-21, ThinLTO build, one run each, debugger attached)
 

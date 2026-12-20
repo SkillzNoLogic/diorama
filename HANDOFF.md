@@ -38,6 +38,8 @@ team for dev). Repo: https://github.com/SkillzNoLogic/winios (private, branch `m
   ARM64 Notepad++ now loads its plugins under JIT (allocator fix for pages iOS won't map again,
   `patches/wine/apps/0009`); Save As selects the suggested name (`0008`).
   Box64 dynarec settings were swept: the defaults are the best (`docs/perf/results.md`).
+  Box64 is now built `-O3` + ThinLTO + `-mcpu=apple-a12` (`build/box64-ios-perf-lto-a12`, staged
+  by default when present): interpreter +6 % overall, +13 to 19 % on CPU-bound code.
   Fault port (`0010`): with a debugger attached, TEB/x18, KUSER and code-page-store faults of
   native ARM64 code are emulated in-process on a thread exception port instead of going through
   the debugger: ARM64 Notepad++ reaches its first window in 2.4 s instead of 17.9 s.

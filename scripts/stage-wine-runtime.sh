@@ -53,8 +53,12 @@ GUI_DLLS="${GUI_DLLS:-user32.dll gdi32.dll win32u.dll advapi32.dll sechost.dll m
 GUI_UNIXLIBS="${GUI_UNIXLIBS:-win32u.so wineuikit.so}"
 # Box64: the -O3 + ThinLTO build when it exists (docs/perf/results.md: +19 % interpreted on the
 # device, dynarec unchanged), else the plain build of scripts/build-box64-ios.sh.
-BOX64EC_LTO="$ROOT/build/box64-ios-perf-lto/arm64ec/box64ec.dll"
-if [ -z "${BOX64EC:-}" ] && [ -f "$BOX64EC_LTO" ]; then BOX64EC="$BOX64EC_LTO"; fi
+# fastest build that exists: -O3 + ThinLTO tuned for A12 and newer (the oldest chip iOS 26 runs on), then
+# the untuned -O3 + ThinLTO one (docs/perf/results.md)
+for BOX64EC_LTO in "$ROOT/build/box64-ios-perf-lto-a12/arm64ec/box64ec.dll" \
+                   "$ROOT/build/box64-ios-perf-lto/arm64ec/box64ec.dll"; do
+  if [ -z "${BOX64EC:-}" ] && [ -f "$BOX64EC_LTO" ]; then BOX64EC="$BOX64EC_LTO"; fi
+done
 BOX64EC="${BOX64EC:-$ROOT/vendor/box64-build-ios/arm64ec/box64ec.dll}"
 # Minimal set for an ARM64 console hello.exe (transitive imports + what ntdll loads
 # itself): ntdll + apisetschema (loaded by ntdll.so), kernel32 + kernelbase (process
