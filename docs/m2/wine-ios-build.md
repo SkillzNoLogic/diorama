@@ -196,9 +196,12 @@ starts with the TSD load.
    removes them. Then decide on a packer that puts each `.text` page-aligned into an app
    section, with `map_image_into_view()` remapping from there.
 4. **KUSER_SHARED_DATA** away from 0x7ffe0000 (§7).
+   Items 3 (JIT-primed path) and 4 are done in `winios/m2-integrate`: `ntdll-integration.md`.
 5. **Prebuilt prefix** (skip `wineboot`), then debug to first output.
 
-## 7. KUSER_SHARED_DATA relocation (design, not implemented)
+## 7. KUSER_SHARED_DATA relocation (design)
+
+**Implemented** as proposed (0x7_FFFE_0000) in `winios/m2-integrate`; see `ntdll-integration.md` §4.
 
 iOS can't map anything below 4 GB, so Wine's fixed USD address 0x7ffe0000 fails, and
 `virtual_map_user_shared_data()` / `virtual_alloc_first_teb()` `exit(1)`.

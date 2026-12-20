@@ -32,7 +32,7 @@ struct WiniOSApp: App {
 ///                        (bundled tests/pe-hello aarch64 build). Wine output: Documents/wine.log.
 ///                        Options: -winedebug=<channels>  -wine-server-debug=<n>
 ///                        -wine-jit=none|detach|attached  -wine-jit-mb=<n>  -wine-fresh (new prefix)
-///                        -wine-timeout=<s> (how long to wait for the program, default 90)
+///                        -wine-exe=<file in wine/tests/>  -wine-timeout=<s> (how long to wait for the program, default 90)
 ///   -selftest-stop       raise SIGSTOP when finished, handing control back to lldb
 ///                        (skipped if the debugger already detached, e.g. after wi_jit_detach)
 enum DiagnosticReport {
@@ -105,7 +105,8 @@ enum DiagnosticReport {
         let wineLog = docs.appendingPathComponent("wine.log").path
         if args.contains("-wine-fresh") { try? FileManager.default.removeItem(atPath: prefix) }
         log("wine: runtime bundled: \(wi_wine_runtime_present())")
-        let hello = Bundle.main.bundlePath + "/wine/tests/hello-aarch64.exe"
+        // -wine-exe=<name in wine/tests/> picks another bundled test program.
+        let hello = Bundle.main.bundlePath + "/wine/tests/" + (arg("wine-exe") ?? "hello-aarch64.exe")
         guard wi_wine_prepare_prefix(prefix, hello, "hello.exe") == 0 else {
             log("RESULT wine: prefix setup failed: \(String(cString: wi_wine_error()))"); return
         }
