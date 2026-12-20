@@ -44,6 +44,8 @@ team for dev). Repo: https://github.com/SkillzNoLogic/winios (private, branch `m
   critical sections 2.8x, heap +35 to 43 %, UTF-8 conversion +75 % in native code.
   The bottle's Windows version is applied (written to `user.reg` before each run; checked with
   RtlGetVersion for win7, win10, win11, XP x64) and can be changed on the bottle page.
+  The JIT code cache grows in 4 MB steps when less than 3 MB is free (was 8 and 6): x64 Notepad++
+  first window 0.15 s sooner, a third less time with the app stopped (`docs/perf/results.md`).
   Fault port (`0010`): with a debugger attached, TEB/x18, KUSER and code-page-store faults of
   native ARM64 code are emulated in-process on a thread exception port instead of going through
   the debugger: ARM64 Notepad++ reaches its first window in 2.4 s instead of 17.9 s.

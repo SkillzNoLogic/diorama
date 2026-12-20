@@ -197,6 +197,13 @@ Opening the 2 MB C file at start: first window 1.47 and 1.60 s before, 1.36 and 
 stopped 0.83 s before, 0.50 s now. After the change, as the default: x64 Notepad++ 1.20 s,
 ARM64 Notepad++ and SumatraPDF start and exit normally, no allocation had to wait.
 
+The size prepared before Wine starts stays at 8 MB. Smaller only moves the same work into
+start-up (x64 Notepad++, launch to first window: 8 MB 2.48 s, 4 MB 2.59 s, 1 MB 2.69 s; prepared in
+total 16 to 17 MB either way). A native ARM64 program never uses this cache (0.0 MB used), so
+its 0.34 s are wasted; `-wine-jit-mb=1` does not save them because the cache then grows ahead at
+once (0.07 + 0.23 s). Saving them needs the pool to wait for the first allocation before it grows
+ahead (`docs/IDEAS.md`).
+
 Also tried: `PRIME=pair-raw` (one packet for two pages, sent without lldb's memory layer) is no
 faster than the default `pair` on this phone: 0.51 to 0.72 against 0.53 to 0.72 ms per page. The
 time is in the phone's debug server, not in the number of USB round trips.

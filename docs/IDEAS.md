@@ -294,3 +294,11 @@ not in the translated code itself (46 % of native overall, 70 to 100 % on plain 
 Look at the ARM64EC entry/exit thunk path in `box64ec.dll` (`BTCpu64` dispatch, context save and
 restore) before any further tuning of the translator's settings.
 
+## JIT cache for native ARM64 programs: prepare nothing until Box64 asks
+
+Measured 2026-12-21: ARM64 Notepad++ uses 0.0 MB of the Box64 code cache, but the launcher prepares
+8 MB before Wine starts (0.34 s with the whole app stopped). Starting with 1 MB does not help: the
+primer thread sees less than 3 MB free and prepares 4 MB at once. Change `wi_jit` so that it does
+not grow ahead before the first allocation, and let `RunCoordinator` pass a 1 MB start for ARM64
+(not ARM64EC, not x64) programs. Expected: about 0.3 s off a 3 s launch. x64 programs keep 8 MB.
+
