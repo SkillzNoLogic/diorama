@@ -31,7 +31,8 @@ and primes more while the program runs.
 | Idle memory | Optional (`reclaim_idle`, `-wine-jit-reclaim`, off by default): whole pages of freed blocks get `MADV_FREE_REUSABLE` through the RW alias and `MADV_FREE_REUSE` before they are handed out again. Measured earlier: a primed pool stays executable after that (`M2-signed-code-results.md`). Not measured: a page the kernel really reclaimed. Box64 practically never frees chunks, so this matters little today. |
 
 Defaults of the launcher: initial = `-wine-jit-mb` (still 32 MB by default, see section 8), maximum
-256 MB, chunk 4 MB, low-water 3 MB. Box64 asks for 128 KB first and then 2 MB at a time, so with
+256 MB, chunk 4 MB, low-water 3 MB. (For a while the launcher used 8 MB and 6 MB; measured worse on
+2026-12-21 and set back, see `results.md`, "smaller grow steps".) Box64 asks for 128 KB first and then 2 MB at a time, so with
 these values every second Box64 chunk makes the primer prepare 4 MB.
 
 ### Threads and the debugger

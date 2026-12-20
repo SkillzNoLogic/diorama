@@ -177,6 +177,30 @@ Bottle runs from the app use `+loaddll` only and are not affected. Tonight's Box
 (settings sweep, `-mcpu` builds) were all run with the verbose default, so they compare like with
 like, but their heap rows are low.
 
+## JIT code cache: smaller grow steps (2026-12-21)
+
+Every time the code cache grows, the debugger stops the whole app while it prepares the pages
+(0.5 to 0.7 ms per page over USB). The launcher's defaults were 8 MB steps, started when less than
+6 MB was free: with the 8 MB start that fired during start-up and prepared 24 MB for a program
+that uses 10. Now 4 MB steps when less than 3 MB is free (`-wine-jit-chunk-mb`, `-wine-jit-low-mb`).
+
+x64 Notepad++ with JIT, two runs each, same build:
+
+| | 8 MB steps below 6 MB (before) | 8 MB steps below 3 MB | 4 MB steps below 3 MB (now) |
+|---|---|---|---|
+| First window after the display starts | 1.35, 1.44 s | 1.47, 1.55 s | 1.17, 1.29 s |
+| App stopped for growing | 0.71, 0.84 s (2 stops) | 0.43, 0.45 s (1 stop) | 0.46, 0.50 s (2 stops) |
+| Longest stop | 0.43, 0.47 s | 0.43, 0.45 s | 0.24, 0.25 s |
+| Prepared for 10.1 MB of code | 24 MB | 16 MB | 16 MB |
+
+Opening the 2 MB C file at start: first window 1.47 and 1.60 s before, 1.36 and 1.39 s now;
+stopped 0.83 s before, 0.50 s now. After the change, as the default: x64 Notepad++ 1.20 s,
+ARM64 Notepad++ and SumatraPDF start and exit normally, no allocation had to wait.
+
+Also tried: `PRIME=pair-raw` (one packet for two pages, sent without lldb's memory layer) is no
+faster than the default `pair` on this phone: 0.51 to 0.72 against 0.53 to 0.72 ms per page. The
+time is in the phone's debug server, not in the number of USB round trips.
+
 ## JIT code cache (docs/perf/jit-pool.md)
 
 | | Before | Now |

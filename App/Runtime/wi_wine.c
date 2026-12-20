@@ -435,9 +435,9 @@ static int setup_jit(const wi_wine_options *o) {
     if (!o->jit_fixed && !launch_arg("wine-jit-fixed") && o->jit_mode != WI_WINE_JIT_DETACH && max > reserve) {
         jo.reserve = max;
         jo.initial = reserve;
-        jo.prime_chunk = launch_arg_mb("wine-jit-chunk-mb", o->jit_chunk ? o->jit_chunk : (8u << 20));
+        jo.prime_chunk = launch_arg_mb("wine-jit-chunk-mb", o->jit_chunk ? o->jit_chunk : (4u << 20));
         if (!jo.prime_chunk) jo.prime_chunk = 4u << 20;
-        jo.low_water = launch_arg_mb("wine-jit-low-mb", o->jit_low_water ? o->jit_low_water : (6u << 20));
+        jo.low_water = launch_arg_mb("wine-jit-low-mb", o->jit_low_water ? o->jit_low_water : (3u << 20));
         jo.rw_hint = launch_arg("wine-jit-rw-low") ? NULL : WI_JIT_RW_HIGH;
         jo.reclaim_idle = launch_arg("wine-jit-reclaim") != NULL;
     }

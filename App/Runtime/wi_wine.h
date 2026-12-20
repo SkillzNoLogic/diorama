@@ -43,8 +43,8 @@ typedef struct {
     size_t jit_reserve;        // code-cache bytes primed before Wine starts (0: 8 MB). With the debugger
                                // kept attached the cache grows from there on demand (docs/perf/jit-pool.md)
     size_t jit_max;            // the most the code cache may grow to (0: 256 MB; <= jit_reserve: fixed size)
-    size_t jit_chunk;          // bytes primed per growth step (0: 8 MB)
-    size_t jit_low_water;      // the next chunk is primed ahead when less room than this is left (0: 6 MB)
+    size_t jit_chunk;          // bytes primed per growth step (0: 4 MB)
+    size_t jit_low_water;      // the next chunk is primed ahead when less room than this is left (0: 3 MB)
     bool jit_fixed;            // prime jit_reserve up front and never grow (always so for WI_WINE_JIT_DETACH)
     bool capture_stdio;        // dup stdout/stderr into the log (default true via wi_wine_default_options)
 } wi_wine_options;
