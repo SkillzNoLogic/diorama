@@ -1,0 +1,47 @@
+From 645a193cbb49781cd59957256f62bf76fba8289c Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 16:46:22 +1100
+Subject: [PATCH 1/3] include: Don't use a literal pool in the ARM64 syscall
+ thunks on iOS.
+
+Each native ARM64 syscall thunk of ntdll.dll and win32u.dll ended in
+".quad __wine_syscall_dispatcher", an absolute address inside .text that
+needs a base relocation (265 in ntdll.dll, 1540 in win32u.dll). They are
+the only relocations in executable sections of all of Wine's PE modules.
+
+On iOS the code of these modules is mapped from signed pages of the app,
+which can never be written, so it has to be identical for every load
+address. Load the dispatcher address with adrp/ldr from the variable
+instead. The thunk keeps its size (32 bytes).
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ include/wine/asm.h | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/include/wine/asm.h b/include/wine/asm.h
+index 172a729..54a817b 100644
+--- a/include/wine/asm.h
++++ b/include/wine/asm.h
+@@ -261,6 +261,18 @@
+ #  define DEFINE_SYSCALL_HELPER32() \
+     __ASM_GLOBAL_FUNC( __wine_syscall, "jmp *(" __ASM_NAME("__wine_syscall_dispatcher") ")" )
+ # endif
++#elif defined __aarch64__ && defined __WINIOS__
++/* On iOS the code of Wine's own modules is mapped from signed pages of the app,
++ * which can't be relocated: no literal pool with an absolute address in .text. */
++# define __ASM_SYSCALL_FUNC(id,name) \
++    __ASM_GLOBAL_FUNC( name, \
++                       ".seh_endprologue\n\t" \
++                       "mov x8, #(" #id ")\n\t" \
++                       "mov x9, x30\n\t" \
++                       "adrp x16, " __ASM_NAME("__wine_syscall_dispatcher") "\n\t" \
++                       "ldr x16, [x16, :lo12:" __ASM_NAME("__wine_syscall_dispatcher") "]\n\t" \
++                       "blr x16\n\t" \
++                       "ret" )
+ #elif defined __aarch64__
+ # define __ASM_SYSCALL_FUNC(id,name) \
+     __ASM_GLOBAL_FUNC( name, \
+-- 
+2.54.0 (Apple Git-157)
+

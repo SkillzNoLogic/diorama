@@ -1,0 +1,491 @@
+From e86575282296b973276df913278ae7ee8c8f56d7 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 16:46:33 +1100
+Subject: [PATCH 3/3] ntdll: Map the code of native PE images from the app's
+ signed pages on iOS.
+
+When a native (ARM64, ARM64X, ARM64EC) image is mapped, ask the host whether
+it has signed code for the file. If it has, the host maps that code over the
+executable sections of the fresh view, and these pages are then neither read
+from the file, nor relocated, nor primed: the image loads without a debugger.
+
+Placement: signed code that is valid at any address makes the image
+independent of the debugger's executable address limit, so it is put above
+it like data; code that was built for one base is tried there first. If the
+signed code can't be used after all (address taken, ranges not pure code,
+host failure), the image is mapped again the usual way and primed.
+
+Signed code can't be written. A protection change that makes one of its
+pages writable swaps the page for a primed copy if a debugger is there, and
+fails with STATUS_DYNAMIC_CODE_BLOCKED otherwise.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/virtual.c | 285 +++++++++++++++++++++++++++++++++++---
+ 1 file changed, 264 insertions(+), 21 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 43d7c4c..068b5b1 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -227,6 +227,13 @@ static struct list teb_list = LIST_INIT( teb_list );
+ #define WINIOS_FORGET_EXEC(start,size) \
+     winios_exec_forget( ROUND_ADDR( (start), host_page_mask ), \
+                         (char *)ROUND_SIZE( 0, (char *)(start) + (size), host_page_mask ))
++
++/* the app's signed code for the image that virtual_map_image() is mapping, if it has any
++ * (wine/winios_host.h); consulted for the placement and by winios_prime_image() */
++static const struct winios_signed_image *image_signed;
++/* set while map_image_view() places an image whose code is all signed: it needs no
++ * priming, so it can go above the exec limit like data */
++static BOOL image_signed_anywhere;
+ #else
+ #define WINIOS_FORGET_EXEC(start,size) do { } while (0)
+ #endif
+@@ -1817,13 +1824,26 @@ static int winios_host_prot( const char *page, BYTE set, BYTE clear, BOOL native
+  *    writable or replace them in place. Stores to their writable 4 KB pages
+  *    fault and are emulated through the kept RW alias (virtual_winios_write).
+  *    No-access/guard protections aren't enforced on them.
++ *  - signed code of the app (counts as primed): nothing either, unless one of
++ *    its 4 KB pages becomes writable. It has no alias, so it is first replaced
++ *    with a primed copy (winios_unsign), which needs the debugger.
+  *  - otherwise: mprotect.
+  */
+ static BOOL winios_prime_failed;
+ 
+ static int winios_apply_prot( char *addr, size_t size, int prot, BOOL primed )
+ {
+-    if (primed) return 0;
++    if (primed)
++    {
++        /* signed code has no alias to emulate stores through: swap it for a primed copy */
++        if ((prot & PROT_WRITE) && winios_exec_any_signed( addr, addr + size ) &&
++            !winios_unsign( addr, addr + size ))
++        {
++            winios_prime_failed = TRUE;
++            return -1;
++        }
++        return 0;
++    }
+     if (prot & PROT_EXEC)
+     {
+         if (!winios_prime( addr, size, "protection change" ))
+@@ -2023,6 +2043,16 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
+         if (!winios_exec_all_primed( host_start, host_end ) && !winios_jit_available())
+             return STATUS_DYNAMIC_CODE_BLOCKED;
+     }
++    if ((vprot & (VPROT_WRITE | VPROT_WRITECOPY)) && !winios_jit_available() &&
++        winios_exec_any_signed( ROUND_ADDR( base, host_page_mask ),
++                                (char *)ROUND_SIZE( 0, (char *)base + size, host_page_mask )))
++    {
++        /* signed code can't be written; without the debugger it can't be swapped for a
++         * primed copy either. Fail before the page protections are changed. */
++        winios_log( WINIOS_LOG_WARN, "refused to make signed code at %p-%p writable (no JIT)",
++                    base, (char *)base + size );
++        return STATUS_DYNAMIC_CODE_BLOCKED;
++    }
+     if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
+     winios_prime_failed = FALSE;
+     if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED ))
+@@ -2406,7 +2436,7 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+         if (top_down && limit_high == user_space_wow_limit) end = (char *)end - top_down_wow_offset;
+ 
+ #ifdef __WINIOS__
+-        if (!top_down && !((vprot & VPROT_NATIVE_CODE) && (vprot & VPROT_EXEC)) &&
++        if (!top_down && (image_signed_anywhere || !((vprot & VPROT_NATIVE_CODE) && (vprot & VPROT_EXEC))) &&
+             (ptr = winios_map_data_area( start, end, host_size, unix_prot, align_mask )))
+         {
+             TRACE( "got mem above the exec limit %p-%p\n", ptr, (char *)ptr + size );
+@@ -2819,12 +2849,17 @@ static NTSTATUS allocate_dos_memory( struct file_view **view, unsigned int vprot
+  * and their contents are written through the RW alias the host hook returns.
+  * image_wptr() and friends redirect writes that fall into such a range.
+  * Only set while map_image_into_view() runs, with virtual_mutex held.
++ *
++ * Runs that the app covered with its signed code (winios_signed_map) are
++ * complete and can't be written at all: they have no alias, image_wptr()
++ * returns NULL for them and every write to them is skipped.
+  */
+ struct image_exec_run
+ {
+     char  *start;   /* r-x address, host page aligned */
+     size_t size;    /* host page multiple */
+     char  *alias;   /* RW alias of start */
++    BOOL   is_signed; /* signed code of the app: complete, no alias, never written */
+ };
+ 
+ struct image_writer
+@@ -2847,11 +2882,12 @@ static struct image_exec_run *image_find_run( const char *addr )
+     return NULL;
+ }
+ 
+-/* address to use for writing to addr */
++/* address to use for writing to addr; NULL if addr is signed code, which is already final */
+ static void *image_wptr( void *addr )
+ {
+     struct image_exec_run *run = image_find_run( addr );
+-    return run ? run->alias + ((char *)addr - run->start) : addr;
++    if (!run) return addr;
++    return run->is_signed ? NULL : run->alias + ((char *)addr - run->start);
+ }
+ 
+ /* size of the part of [addr, addr+size) that is entirely inside or entirely outside a run */
+@@ -2888,7 +2924,8 @@ static void image_pread( int fd, char *addr, size_t size, off_t offset )
+     while (size)
+     {
+         size_t chunk = image_chunk( addr, size );
+-        pread( fd, image_wptr( addr ), chunk, offset );
++        void *ptr = image_wptr( addr );
++        if (ptr) pread( fd, ptr, chunk, offset );
+         addr += chunk;
+         offset += chunk;
+         size -= chunk;
+@@ -2901,7 +2938,8 @@ static void image_memset( char *addr, int c, size_t size )
+     while (size)
+     {
+         size_t chunk = image_chunk( addr, size );
+-        memset( image_wptr( addr ), c, chunk );
++        void *ptr = image_wptr( addr );
++        if (ptr) memset( ptr, c, chunk );
+         addr += chunk;
+         size -= chunk;
+     }
+@@ -3084,7 +3122,7 @@ static void apply_arm64x_relocations( char *base, const IMAGE_BASE_RELOCATION *r
+         const USHORT *rel_end = (const USHORT *)reloc + reloc->SizeOfBlock / sizeof(USHORT);
+         char *page = image_wptr( base + reloc->VirtualAddress );
+ 
+-        while (rel < rel_end && *rel)
++        while (page && rel < rel_end && *rel)
+         {
+             USHORT offset = *rel & 0xfff;
+             USHORT type = (*rel >> 12) & 3;
+@@ -3491,7 +3529,12 @@ static NTSTATUS map_image_into_view_impl( struct file_view *view, const UNICODE_
+             IMAGE_BASE_RELOCATION *end = (IMAGE_BASE_RELOCATION *)((char *)rel + dir->Size);
+ 
+             while (rel && rel < end - 1 && rel->SizeOfBlock && rel->VirtualAddress < total_size)
+-                rel = process_relocation_block( image_wptr( ptr + rel->VirtualAddress ), rel, delta );
++            {
++                char *page = image_wptr( ptr + rel->VirtualAddress );
++
++                if (page) rel = process_relocation_block( page, rel, delta );
++                else rel = (IMAGE_BASE_RELOCATION *)((char *)rel + rel->SizeOfBlock);  /* signed code */
++            }
+         }
+     }
+ 
+@@ -3534,13 +3577,105 @@ done:
+ 
+ #ifdef __WINIOS__
+ 
++/***********************************************************************
++ *           winios_map_signed_image
++ *
++ * Put the app's signed code (image_signed) over the executable runs of a
++ * freshly mapped native image, and turn the covered parts into runs without an
++ * alias: they are complete and are neither written nor primed. Returns FALSE
++ * if the signed code wasn't used; the runs are then unchanged.
++ */
++static BOOL winios_map_signed_image( struct file_view *view, const struct pe_image_info *image_info,
++                                     const IMAGE_SECTION_HEADER *sec, unsigned int count,
++                                     size_t header_size, struct image_writer *writer )
++{
++    const struct winios_signed_image *image = image_signed;
++    SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
++    size_t view_size = ROUND_SIZE( 0, view->size, host_page_mask );
++    struct image_exec_run *runs;
++    unsigned int i, j, n = 0;
++
++    if (image->base && image->base != view->base) return FALSE;  /* only valid at its own base */
++
++    for (i = 0; i < image->count; i++)
++    {
++        size_t start = image->ranges[i].rva, end = start + image->ranges[i].size;
++
++        /* it must lie in one executable run... */
++        for (j = 0; j < writer->count; j++)
++            if ((char *)view->base + start >= writer->runs[j].start &&
++                (char *)view->base + end <= writer->runs[j].start + writer->runs[j].size) break;
++        if (j == writer->count || end > view_size) goto invalid;
++
++        /* ...and must not share a host page with the header, with data, or with writable code,
++         * which all get written while the image is mapped or later */
++        if (start < ROUND_SIZE( 0, max( ROUND_SIZE( 0, header_size, align_mask ), image_info->header_map_size ),
++                                host_page_mask )) goto invalid;
++        for (j = 0; j < count; j++)
++        {
++            size_t sec_start = sec[j].VirtualAddress & ~host_page_mask, sec_end, map_size;
++
++            if ((sec[j].Characteristics & (IMAGE_SCN_MEM_EXECUTE | IMAGE_SCN_MEM_WRITE)) == IMAGE_SCN_MEM_EXECUTE)
++                continue;
++            if (sec[j].Misc.VirtualSize) map_size = ROUND_SIZE( 0, sec[j].Misc.VirtualSize, align_mask );
++            else map_size = ROUND_SIZE( 0, sec[j].SizeOfRawData, align_mask );
++            sec_end = ROUND_SIZE( 0, sec[j].VirtualAddress + map_size, host_page_mask );
++            if (map_size && start < sec_end && end > sec_start) goto invalid;
++        }
++    }
++
++    /* each range can split a run in two */
++    if (!(runs = calloc( writer->count + 2 * image->count + 1, sizeof(*runs) ))) return FALSE;
++    if (!winios_signed_map( image, view->base ))
++    {
++        free( runs );
++        return FALSE;
++    }
++    for (i = 0; i < writer->count; i++)
++    {
++        char *pos = writer->runs[i].start, *run_end = pos + writer->runs[i].size;
++
++        for (j = 0; j < image->count && pos < run_end; j++)
++        {
++            char *start = (char *)view->base + image->ranges[j].rva, *end = start + image->ranges[j].size;
++
++            if (end <= pos || start >= run_end) continue;
++            if (start > pos)  /* a part that still needs priming */
++            {
++                runs[n].start = pos;
++                runs[n++].size = start - pos;
++            }
++            runs[n].start = start;
++            runs[n].size = end - start;
++            runs[n++].is_signed = TRUE;
++            pos = end;
++        }
++        if (pos < run_end)
++        {
++            runs[n].start = pos;
++            runs[n++].size = run_end - pos;
++        }
++    }
++    free( writer->runs );
++    writer->runs = runs;
++    writer->count = n;
++    return TRUE;
++
++invalid:
++    winios_log( WINIOS_LOG_ERROR, "signed code for %s ignored: range %#zx-%#zx isn't pure code of the image",
++                image->name, image->ranges[i].rva, image->ranges[i].rva + image->ranges[i].size );
++    return FALSE;
++}
++
++
+ /***********************************************************************
+  *           winios_prime_image
+  *
+- * Prime the host pages of the executable sections of a native image before
+- * anything is written to them, and set up the image writer for their aliases.
+- * The view is freshly mapped, so the pages are untouched and the hook only has
+- * to make them r-x and have the debugger prepare them.
++ * Make the host pages of the executable sections of a native image executable
++ * before anything is written to them, and set up the image writer for them.
++ * The view is freshly mapped, so the pages are untouched. Pages the app has
++ * signed code for are replaced with it; they need no debugger. The others are
++ * primed: the hook makes them r-x and has the debugger prepare them.
+  */
+ static NTSTATUS winios_prime_image( struct file_view *view, const UNICODE_STRING *nt_name, int fd,
+                                     const struct pe_image_info *image_info, struct image_writer *writer )
+@@ -3550,7 +3685,7 @@ static NTSTATUS winios_prime_image( struct file_view *view, const UNICODE_STRING
+     const IMAGE_DOS_HEADER *dos;
+     const IMAGE_NT_HEADERS *nt;
+     const IMAGE_SECTION_HEADER *sec;
+-    unsigned int i, j, count;
++    unsigned int i, j, count, to_prime = 0;
+     size_t header_size = image_info->header_size;
+     char *header;
+     NTSTATUS status = STATUS_SUCCESS;
+@@ -3611,10 +3746,25 @@ static NTSTATUS winios_prime_image( struct file_view *view, const UNICODE_STRING
+     }
+     writer->count = j;
+ 
+-    if (writer->count && !winios_jit_available())
++    /* signed code first: it leaves less (usually nothing) to prime */
++    if (image_signed && writer->count &&
++        !winios_map_signed_image( view, image_info, sec, count, header_size, writer ))
++        image_signed = NULL;
++
++    for (i = 0; i < writer->count; i++) if (!writer->runs[i].is_signed) to_prime++;
++    if (to_prime && (UINT_PTR)view->base + view->size > winios_exec_limit())
+     {
+-        winios_log( WINIOS_LOG_ERROR, "can't load %s: native code needs JIT (debugger attached, not detached)",
+-                    debugstr_us(nt_name) );
++        /* placed for signed code (above the exec limit, or at the fixed base of that code),
++         * where the rest can't be primed: virtual_map_image() maps it again without */
++        winios_log( WINIOS_LOG_WARN, "%s at %p: %u code run(s) without signed code above the exec limit, mapping it again",
++                    debugstr_us(nt_name), view->base, to_prime );
++        status = STATUS_DYNAMIC_CODE_BLOCKED;
++        goto done;
++    }
++    if (to_prime && !winios_jit_available())
++    {
++        winios_log( WINIOS_LOG_ERROR, "can't load %s: native code needs JIT (debugger attached, not detached)%s",
++                    debugstr_us(nt_name), image_signed ? "" : " or signed code in the app" );
+         status = STATUS_DYNAMIC_CODE_BLOCKED;
+         goto done;
+     }
+@@ -3623,17 +3773,20 @@ static NTSTATUS winios_prime_image( struct file_view *view, const UNICODE_STRING
+     {
+         struct image_exec_run *run = &writer->runs[i];
+ 
++        if (run->is_signed) continue;
+         if (!(run->alias = winios_prime( run->start, run->size, "image" )))
+         {
+             winios_log( WINIOS_LOG_ERROR, "can't load %s: code at %p-%p can't be made executable",
+                         debugstr_us(nt_name), run->start, run->start + run->size );
+-            while (i--) winios_prime_done( writer->runs[i].start, writer->runs[i].size );
++            while (i--)
++                if (!writer->runs[i].is_signed) winios_prime_done( writer->runs[i].start, writer->runs[i].size );
+             writer->count = 0;
+             status = STATUS_DYNAMIC_CODE_BLOCKED;
+             goto done;
+         }
+     }
+-    TRACE_(module)( "%s: %u code run(s) primed\n", debugstr_us(nt_name), writer->count );
++    TRACE_(module)( "%s: %u code run(s) primed, %u signed\n", debugstr_us(nt_name),
++                    to_prime, writer->count - to_prime );
+ 
+ done:
+     free( header );
+@@ -3654,7 +3807,8 @@ static void winios_finish_image( struct image_writer *writer )
+ {
+     unsigned int i;
+ 
+-    for (i = 0; i < writer->count; i++) winios_prime_done( writer->runs[i].start, writer->runs[i].size );
++    for (i = 0; i < writer->count; i++)
++        if (!writer->runs[i].is_signed) winios_prime_done( writer->runs[i].start, writer->runs[i].size );
+     free( writer->runs );
+ }
+ 
+@@ -3769,8 +3923,29 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
+     if (image_info->machine == IMAGE_FILE_MACHINE_ARM64 || image_info->is_hybrid)
+     {
+         vprot |= VPROT_NATIVE_CODE;
+-        limit_high = min( limit_high, winios_exec_limit() - 1 );
+-        if (limit_low >= limit_high) return STATUS_CONFLICTING_ADDRESSES;
++        if (!image_signed || !(image_signed->flags & WINIOS_SIGNED_ALL_CODE))
++        {
++            limit_high = min( limit_high, winios_exec_limit() - 1 );
++            if (limit_low >= limit_high) return STATUS_CONFLICTING_ADDRESSES;
++        }
++        if (image_signed && image_signed->base)
++        {
++            /* the app's signed code for this image is only valid at one address */
++            if (!map_view( view_ret, image_signed->base, size, alloc_type, vprot, limit_low, limit_high, 0 ))
++                return STATUS_SUCCESS;
++            winios_log( WINIOS_LOG_WARN, "%s: the base of its signed code %p isn't free, priming instead",
++                        image_signed->name, image_signed->base );
++            image_signed = NULL;
++            limit_high = min( limit_high, winios_exec_limit() - 1 );
++            if (limit_low >= limit_high) return STATUS_CONFLICTING_ADDRESSES;
++        }
++        else if (image_signed && (image_signed->flags & WINIOS_SIGNED_ALL_CODE))
++        {
++            /* all of its code is signed, nothing to prime: it can live above the exec limit,
++             * which keeps the scarce space below it free (see map_view; virtual_map_image()
++             * clears the flag) */
++            image_signed_anywhere = TRUE;
++        }
+     }
+ #endif
+ 
+@@ -3827,6 +4002,43 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
+ }
+ 
+ 
++#ifdef __WINIOS__
++
++/***********************************************************************
++ *             winios_find_signed_image
++ *
++ * Ask the app if it has signed code for a native PE image that is about to be mapped.
++ */
++static BOOL winios_find_signed_image( const struct pe_mapping_info *pe_mapping, int fd, USHORT machine,
++                                      char *name, size_t name_size, struct winios_signed_image *image )
++{
++    const struct pe_image_info *info = &pe_mapping->image;
++    const WCHAR *str = pe_mapping->nt_name.Buffer;
++    unsigned int i, start = 0, len = pe_mapping->nt_name.Length / sizeof(WCHAR);
++    BOOL ec_view;
++
++    if (info->machine != IMAGE_FILE_MACHINE_ARM64 && !info->is_hybrid) return FALSE;  /* emulated */
++    if (info->image_flags & IMAGE_FLAGS_ImageMappedFlat) return FALSE;
++
++    /* file name, in lower case, for the app's log */
++    for (i = 0; i < len; i++) if (str[i] == '\\' || str[i] == '/') start = i + 1;
++    for (i = 0; start + i < len && i < name_size - 1; i++)
++    {
++        WCHAR c = str[start + i];
++        name[i] = (c >= 'A' && c <= 'Z') ? c + 'a' - 'A' : (c < 0x80 ? c : '?');
++    }
++    name[i] = 0;
++
++    /* same condition as for applying the ARM64X fixups in map_image_into_view_impl() */
++    ec_view = (info->machine == IMAGE_FILE_MACHINE_ARM64 &&
++               (machine == IMAGE_FILE_MACHINE_AMD64 ||
++                (!machine && main_image_info.Machine == IMAGE_FILE_MACHINE_AMD64)));
++    return winios_signed_find( name, fd, ec_view, image );
++}
++
++#endif  /* __WINIOS__ */
++
++
+ /***********************************************************************
+  *             virtual_map_image
+  *
+@@ -3843,6 +4055,12 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
+     struct file_view *view;
+     unsigned int status;
+     sigset_t sigset;
++#ifdef __WINIOS__
++    struct winios_signed_image signed_image;
++    struct pe_image_info saved_info;
++    char signed_name[64];
++    BOOL used_signed;
++#endif
+ 
+     if (offset >= size)
+         return STATUS_INVALID_PARAMETER;
+@@ -3876,11 +4094,33 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+ 
++#ifdef __WINIOS__
++    /* does the app have signed code for this file? Then the image needs no priming */
++    saved_info = pe_mapping->image;
++    if (winios_find_signed_image( pe_mapping, unix_fd, machine, signed_name, sizeof(signed_name), &signed_image ))
++        image_signed = &signed_image;
++retry:
++    used_signed = image_signed != NULL;
++#endif
+     status = map_image_view( &view, &pe_mapping->image, size, limit_low, limit_high, alloc_type );
++#ifdef __WINIOS__
++    image_signed_anywhere = FALSE;
++#endif
+     if (status) goto done;
+ 
+     status = map_image_into_view( view, &pe_mapping->nt_name, unix_fd, &pe_mapping->image,
+                                   machine, shared_fd, needs_close );
++#ifdef __WINIOS__
++    image_signed = NULL;
++    if (status == STATUS_DYNAMIC_CODE_BLOCKED && used_signed)
++    {
++        /* the image was placed for its signed code, but that couldn't be used for all of
++         * the code: place it again like any other native image, below the exec limit */
++        delete_view( view );
++        pe_mapping->image = saved_info;
++        goto retry;
++    }
++#endif
+     if (status == STATUS_SUCCESS)
+     {
+         if (offset)
+@@ -3912,6 +4152,9 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
+     else delete_view( view );
+ 
+ done:
++#ifdef __WINIOS__
++    image_signed = NULL;
++#endif
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+     if (needs_close) close( unix_fd );
+     if (shared_needs_close) close( shared_fd );
+-- 
+2.54.0 (Apple Git-157)
+

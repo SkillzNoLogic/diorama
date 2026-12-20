@@ -1,0 +1,608 @@
+From 3a96ac22ca1338cd2d0b38168ab1a0ae51d92775 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 16:46:22 +1100
+Subject: [PATCH 2/3] ntdll: Add host hooks for signed code of PE images on iOS
+ (hooks v3).
+
+iOS runs code from two kinds of pages only: pages an attached debugger has
+primed, and pages of a signed Mach-O of the app. The app can pack the
+executable sections of Wine's PE modules into signed dylibs and map them
+with vm_remap() wherever an image is loaded; such code needs no debugger.
+
+Version 3 of the host hook table adds two optional hooks for that:
+signed_image_find() tells whether the app has code for exactly the file
+that is being mapped (and where it is valid), signed_image_map() puts it
+over a fresh view. Tables of version 1 and 2 are accepted as before.
+
+Signed ranges are tracked as a subset of the executable ranges: they count
+as primed, but have no writable alias and can never be written. If one of
+their pages has to become writable, winios_unsign() replaces it with a
+primed copy, which needs the debugger.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/unix_private.h |   5 +
+ dlls/ntdll/unix/winios.c       | 333 ++++++++++++++++++++++++++-------
+ include/wine/winios_host.h     |  85 ++++++++-
+ 3 files changed, 348 insertions(+), 75 deletions(-)
+
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index d40125a..b5e55c1 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -311,6 +311,7 @@ extern void virtual_init(void);
+ 
+ /* winios.c: WiniOS host hooks and primed (debugger-prepared) executable ranges */
+ struct winios_host_hooks;
++struct winios_signed_image;
+ extern void winios_log( int level, const char *format, ... ) __WINE_PRINTF_ATTR(2,3);
+ extern void winios_init( UINT_PTR page_size );
+ extern const struct winios_host_hooks *winios_get_hooks(void);
+@@ -319,6 +320,7 @@ extern UINT_PTR winios_exec_limit(void);
+ extern BOOL winios_exec_is_primed( const void *addr );
+ extern BOOL winios_exec_any_primed( const void *start, const void *end );
+ extern BOOL winios_exec_all_primed( const void *start, const void *end );
++extern BOOL winios_exec_any_signed( const void *start, const void *end );
+ extern void winios_exec_add( void *start, void *end );
+ extern void winios_exec_remove( void *start, void *end );
+ extern void *winios_prime( void *addr, size_t size, const char *what );
+@@ -326,6 +328,9 @@ extern void winios_prime_done( void *addr, size_t size );
+ extern void winios_flush( void *addr, size_t size );
+ extern void *winios_alias_for( const void *addr );
+ extern void winios_exec_forget( void *start, void *end );
++extern BOOL winios_signed_find( const char *name, int fd, BOOL ec_view, struct winios_signed_image *image );
++extern BOOL winios_signed_map( const struct winios_signed_image *image, void *base );
++extern BOOL winios_unsign( void *start, void *end );
+ extern BOOL virtual_winios_write( void *addr, const void *data, size_t size, BOOL check_only );
+ #if defined(__aarch64__) && defined(__APPLE__)
+ extern BOOL winios_emulate_store( ucontext_t *ctx );
+diff --git a/dlls/ntdll/unix/winios.c b/dlls/ntdll/unix/winios.c
+index bcfbf03..464c144 100644
+--- a/dlls/ntdll/unix/winios.c
++++ b/dlls/ntdll/unix/winios.c
+@@ -26,6 +26,13 @@
+  * aliases, and the helpers virtual.c uses to prime and forget ranges. The policy
+  * itself (which memory gets primed) is in virtual.c.
+  *
++ * Pages of a signed Mach-O of the app can be mapped anywhere and execute with
++ * no debugger at all. The app offers the code of Wine's own PE modules that way
++ * (signed_image_find / signed_image_map hooks). Such "signed" ranges are kept in
++ * the same list as the primed ones, since both are r-x for good and must be
++ * unmapped before something else is mapped over them, and in a second list that
++ * tells them apart: signed pages have no RW alias and can never be written.
++ *
+  * All functions except __wine_winios_set_host_hooks() and winios_log() must be
+  * called with virtual_mutex held.
+  */
+@@ -68,6 +75,12 @@ struct exec_range
+ static struct exec_range *exec_ranges;
+ static unsigned int exec_count, exec_capacity;
+ 
++/* the ranges of exec_ranges that are signed code of the app (no alias, never
++ * writable); sorted, non-overlapping, non-adjacent */
++static struct exec_range *signed_ranges;
++static unsigned int signed_count, signed_capacity;
++static size_t signed_bytes;  /* statistics: signed code mapped so far */
++
+ /* RW aliases of primed ranges, one per successful prime, kept while the pages
+  * stay primed: writes to writable 4 KB pages that share a host page with code
+  * go through them (see virtual_winios_write). Sorted, non-overlapping. */
+@@ -93,11 +106,16 @@ DECLSPEC_EXPORT int __wine_winios_set_host_hooks( const struct winios_host_hooks
+     if (wine_started) return -2;
+     if (!hooks || hooks->size < WINIOS_HOST_HOOKS_V1_SIZE) return -1;
+     if (hooks->version < 1 || hooks->version > WINIOS_HOST_HOOKS_VERSION) return -1;
+-    if (hooks->version >= 2 && hooks->size < sizeof(struct winios_host_hooks)) return -1;
++    if (hooks->version == 2 && hooks->size < WINIOS_HOST_HOOKS_V2_SIZE) return -1;
++    if (hooks->version >= 3 && hooks->size < sizeof(struct winios_host_hooks)) return -1;
+     if (!hooks->jit_make_executable_at || !hooks->jit_release_alias || !hooks->jit_flush) return -1;
+     if (hooks->jit_alloc && !hooks->jit_free) return -1;
++    if (hooks->version >= 3 && !hooks->signed_image_find != !hooks->signed_image_map) return -1;
+ 
+-    size = min( hooks->size, sizeof(host_hooks) );
++    /* only the fields of the table's version are valid */
++    if (hooks->version == 1) size = WINIOS_HOST_HOOKS_V1_SIZE;
++    else if (hooks->version == 2) size = WINIOS_HOST_HOOKS_V2_SIZE;
++    else size = sizeof(host_hooks);
+     memset( &host_hooks, 0, sizeof(host_hooks) );
+     memcpy( &host_hooks, hooks, size );
+     host_hooks.size = size;
+@@ -154,10 +172,10 @@ void winios_init( UINT_PTR page_size )
+     if (host_hooks.host_page_size && host_hooks.host_page_size() != page_size)
+         winios_log( WINIOS_LOG_ERROR, "host page size mismatch: app says %zu, sysconf says %zu",
+                     host_hooks.host_page_size(), (size_t)page_size );
+-    winios_log( WINIOS_LOG_INFO, "host hooks v%u: jit_alloc %s, jit_available %s, exec limit %p",
++    winios_log( WINIOS_LOG_INFO, "host hooks v%u: jit_alloc %s, jit_available %s, exec limit %p, signed code %s",
+                 host_hooks.version, host_hooks.jit_alloc ? "yes" : "no",
+                 host_hooks.jit_available ? (host_hooks.jit_available() ? "yes" : "no now") : "assumed",
+-                (void *)winios_exec_limit() );
++                (void *)winios_exec_limit(), host_hooks.signed_image_find ? "yes" : "no" );
+ }
+ 
+ 
+@@ -197,23 +215,99 @@ BOOL winios_jit_available(void)
+ }
+ 
+ 
+-/* index of the first range that ends after addr */
+-static unsigned int find_exec_range( const char *addr )
++/* index of the first range of a list that ends after addr */
++static unsigned int find_range( const struct exec_range *ranges, unsigned int count, const char *addr )
+ {
+-    unsigned int min = 0, max = exec_count;
++    unsigned int min = 0, max = count;
+ 
+     while (min < max)
+     {
+         unsigned int pos = (min + max) / 2;
+-        if (exec_ranges[pos].end <= addr) min = pos + 1;
++        if (ranges[pos].end <= addr) min = pos + 1;
+         else max = pos;
+     }
+     return min;
+ }
+ 
++/* add [start, end) to a sorted list, merging it with the ranges it touches */
++static BOOL add_range( struct exec_range **list, unsigned int *count, unsigned int *capacity,
++                       char *start, char *end )
++{
++    struct exec_range *ranges = *list;
++    unsigned int pos, last;
++
++    if (start >= end) return TRUE;
++
++    /* first range that touches or follows start */
++    for (pos = find_range( ranges, *count, start ); pos && ranges[pos - 1].end == start; pos--) ;
++    for (last = pos; last < *count && ranges[last].start <= end; last++)
++    {
++        if (ranges[last].start < start) start = ranges[last].start;
++        if (ranges[last].end > end) end = ranges[last].end;
++    }
++    if (last == pos)  /* insert */
++    {
++        if (*count == *capacity)
++        {
++            unsigned int new_capacity = max( 64, *capacity * 2 );
++            struct exec_range *new_ranges = realloc( ranges, new_capacity * sizeof(*new_ranges) );
++            if (!new_ranges) return FALSE;
++            *list = ranges = new_ranges;
++            *capacity = new_capacity;
++        }
++        memmove( &ranges[pos + 1], &ranges[pos], (*count - pos) * sizeof(*ranges) );
++        (*count)++;
++    }
++    else  /* merge ranges pos..last-1 into pos */
++    {
++        memmove( &ranges[pos + 1], &ranges[last], (*count - last) * sizeof(*ranges) );
++        *count -= last - pos - 1;
++    }
++    ranges[pos].start = start;
++    ranges[pos].end = end;
++    return TRUE;
++}
++
++/* remove [start, end) from a sorted list */
++static void remove_range( struct exec_range **list, unsigned int *count, unsigned int *capacity,
++                          char *start, char *end )
++{
++    struct exec_range *ranges = *list;
++    unsigned int pos = find_range( ranges, *count, start ), last;
++
++    if (start >= end) return;
++    if (pos >= *count || ranges[pos].start >= end) return;
++
++    if (ranges[pos].start < start && ranges[pos].end > end)
++    {
++        /* split one range in two */
++        struct exec_range tail = { end, ranges[pos].end };
++        ranges[pos].end = start;
++        if (!add_range( list, count, capacity, tail.start, tail.end ))
++            ERR( "out of memory for the executable range list\n" );
++        return;
++    }
++    if (ranges[pos].start < start)  /* cut the tail of the first range */
++    {
++        ranges[pos].end = start;
++        pos++;
++    }
++    for (last = pos; last < *count && ranges[last].end <= end; last++) ;
++    if (last < *count && ranges[last].start < end) ranges[last].start = end;
++    memmove( &ranges[pos], &ranges[last], (*count - last) * sizeof(*ranges) );
++    *count -= last - pos;
++}
++
++static unsigned int find_exec_range( const char *addr )
++{
++    return find_range( exec_ranges, exec_count, addr );
++}
++
+ 
+ /***********************************************************************
+  *           winios_exec_is_primed
++ *
++ * Whether the host page at addr is executable for good: primed, or signed code.
+  */
+ BOOL winios_exec_is_primed( const void *addr )
+ {
+@@ -225,7 +319,7 @@ BOOL winios_exec_is_primed( const void *addr )
+ /***********************************************************************
+  *           winios_exec_any_primed
+  *
+- * Whether any byte of [start, end) is primed.
++ * Whether any byte of [start, end) is primed or signed code.
+  */
+ BOOL winios_exec_any_primed( const void *start, const void *end )
+ {
+@@ -237,7 +331,7 @@ BOOL winios_exec_any_primed( const void *start, const void *end )
+ /***********************************************************************
+  *           winios_exec_all_primed
+  *
+- * Whether all of [start, end) is primed.
++ * Whether all of [start, end) is primed or signed code.
+  */
+ BOOL winios_exec_all_primed( const void *start, const void *end )
+ {
+@@ -248,35 +342,26 @@ BOOL winios_exec_all_primed( const void *start, const void *end )
+ 
+ 
+ /***********************************************************************
+- *           winios_exec_remove
++ *           winios_exec_any_signed
+  *
+- * Forget that [start, end) is primed (the pages were replaced or unmapped).
++ * Whether any byte of [start, end) is signed code of the app (r-x, no alias).
+  */
+-void winios_exec_remove( void *start_ptr, void *end_ptr )
++BOOL winios_exec_any_signed( const void *start, const void *end )
+ {
+-    char *start = start_ptr, *end = end_ptr;
+-    unsigned int pos = find_exec_range( start ), last;
++    unsigned int pos = find_range( signed_ranges, signed_count, start );
++    return pos < signed_count && signed_ranges[pos].start < (const char *)end;
++}
+ 
+-    if (start >= end) return;
+-    if (pos >= exec_count || exec_ranges[pos].start >= end) return;
+ 
+-    if (exec_ranges[pos].start < start && exec_ranges[pos].end > end)
+-    {
+-        /* split one range in two */
+-        struct exec_range tail = { end, exec_ranges[pos].end };
+-        exec_ranges[pos].end = start;
+-        winios_exec_add( tail.start, tail.end );
+-        return;
+-    }
+-    if (exec_ranges[pos].start < start)  /* cut the tail of the first range */
+-    {
+-        exec_ranges[pos].end = start;
+-        pos++;
+-    }
+-    for (last = pos; last < exec_count && exec_ranges[last].end <= end; last++) ;
+-    if (last < exec_count && exec_ranges[last].start < end) exec_ranges[last].start = end;
+-    memmove( &exec_ranges[pos], &exec_ranges[last], (exec_count - last) * sizeof(*exec_ranges) );
+-    exec_count -= last - pos;
++/***********************************************************************
++ *           winios_exec_remove
++ *
++ * Forget that [start, end) is primed or signed (the pages were replaced or unmapped).
++ */
++void winios_exec_remove( void *start, void *end )
++{
++    remove_range( &exec_ranges, &exec_count, &exec_capacity, start, end );
++    remove_range( &signed_ranges, &signed_count, &signed_capacity, start, end );
+ }
+ 
+ 
+@@ -285,44 +370,10 @@ void winios_exec_remove( void *start_ptr, void *end_ptr )
+  *
+  * Record that [start, end) is primed.
+  */
+-void winios_exec_add( void *start_ptr, void *end_ptr )
++void winios_exec_add( void *start, void *end )
+ {
+-    char *start = start_ptr, *end = end_ptr;
+-    unsigned int pos, last;
+-
+-    if (start >= end) return;
+-
+-    /* first range that touches or follows start */
+-    for (pos = find_exec_range( start ); pos && exec_ranges[pos - 1].end == start; pos--) ;
+-    for (last = pos; last < exec_count && exec_ranges[last].start <= end; last++)
+-    {
+-        if (exec_ranges[last].start < start) start = exec_ranges[last].start;
+-        if (exec_ranges[last].end > end) end = exec_ranges[last].end;
+-    }
+-    if (last == pos)  /* insert */
+-    {
+-        if (exec_count == exec_capacity)
+-        {
+-            unsigned int new_capacity = max( 64, exec_capacity * 2 );
+-            struct exec_range *new_ranges = realloc( exec_ranges, new_capacity * sizeof(*new_ranges) );
+-            if (!new_ranges)
+-            {
+-                ERR( "out of memory for the primed range list\n" );
+-                return;
+-            }
+-            exec_ranges = new_ranges;
+-            exec_capacity = new_capacity;
+-        }
+-        memmove( &exec_ranges[pos + 1], &exec_ranges[pos], (exec_count - pos) * sizeof(*exec_ranges) );
+-        exec_count++;
+-    }
+-    else  /* merge ranges pos..last-1 into pos */
+-    {
+-        memmove( &exec_ranges[pos + 1], &exec_ranges[last], (exec_count - last) * sizeof(*exec_ranges) );
+-        exec_count -= last - pos - 1;
+-    }
+-    exec_ranges[pos].start = start;
+-    exec_ranges[pos].end = end;
++    if (!add_range( &exec_ranges, &exec_count, &exec_capacity, start, end ))
++        ERR( "out of memory for the primed range list\n" );
+ }
+ 
+ 
+@@ -459,3 +510,143 @@ void winios_exec_forget( void *start_ptr, void *end_ptr )
+         else i++;
+     }
+ }
++
++
++/***********************************************************************
++ *           winios_signed_find
++ *
++ * Ask the app if it has signed code for the PE file fd (a native image about
++ * to be mapped). name is the file name for logs. On success *image describes
++ * the ranges; nothing is mapped yet (see winios_signed_map).
++ */
++BOOL winios_signed_find( const char *name, int fd, BOOL ec_view, struct winios_signed_image *image )
++{
++    unsigned int i;
++    size_t end = 0;
++
++    if (!host_hooks_set || !host_hooks.signed_image_find) return FALSE;
++
++    memset( image, 0, sizeof(*image) );
++    image->name = name;
++    image->fd   = fd;
++    image->view = ec_view ? WINIOS_SIGNED_VIEW_EC : WINIOS_SIGNED_VIEW_NATIVE;
++    if (!host_hooks.signed_image_find( image )) return FALSE;
++
++    /* don't trust the answer blindly: a bad range would replace the wrong pages */
++    if (!image->count || image->count > WINIOS_SIGNED_MAX_RANGES ||
++        ((UINT_PTR)image->base & 0xffff)) goto invalid;
++    for (i = 0; i < image->count; i++)
++    {
++        const struct winios_signed_range *range = &image->ranges[i];
++
++        if (!range->size || ((range->rva | range->size) & (sysconf( _SC_PAGESIZE ) - 1))) goto invalid;
++        if (range->rva < end || range->rva + range->size < range->rva) goto invalid;
++        end = range->rva + range->size;
++    }
++    return TRUE;
++
++invalid:
++    winios_log( WINIOS_LOG_ERROR, "signed code for %s ignored: the host returned invalid ranges", name );
++    return FALSE;
++}
++
++
++/***********************************************************************
++ *           winios_signed_map
++ *
++ * Have the app map its signed code for image over the fresh view at base, and
++ * record the ranges as executable. On failure the ranges are fresh anonymous
++ * rw- memory again, so that they can be primed instead.
++ */
++BOOL winios_signed_map( const struct winios_signed_image *image, void *base )
++{
++    unsigned int i;
++    size_t total = 0;
++
++    if (host_hooks.signed_image_map( image, base ))
++    {
++        for (i = 0; i < image->count; i++)
++        {
++            char *start = (char *)base + image->ranges[i].rva;
++
++            winios_exec_add( start, start + image->ranges[i].size );
++            if (!add_range( &signed_ranges, &signed_count, &signed_capacity, start, start + image->ranges[i].size ))
++                ERR( "out of memory for the signed range list\n" );
++            total += image->ranges[i].size;
++        }
++        signed_bytes += total;
++        winios_log( WINIOS_LOG_INFO, "signed code: %s at %p, %u range(s), %#zx bytes%s (total %zu KB)",
++                    image->name, base, image->count, total,
++                    (image->flags & WINIOS_SIGNED_ALL_CODE) ? "" : ", rest primed", signed_bytes >> 10 );
++        return TRUE;
++    }
++
++    winios_log( WINIOS_LOG_ERROR, "signed code: mapping %s at %p failed: %s", image->name, base, winios_hook_error() );
++    for (i = 0; i < image->count; i++)
++    {
++        char *start = (char *)base + image->ranges[i].rva;
++
++        /* whatever the host left there can't be mapped over in place */
++        munmap( start, image->ranges[i].size );
++        if (anon_mmap_fixed( start, image->ranges[i].size, PROT_READ | PROT_WRITE, 0 ) == MAP_FAILED)
++            ERR( "can't restore %p-%p: %s\n", start, start + image->ranges[i].size, strerror(errno) );
++    }
++    return FALSE;
++}
++
++
++/***********************************************************************
++ *           winios_unsign
++ *
++ * Replace the signed host pages in [start, end) with primed copies that have an
++ * RW alias (something wants to write there, e.g. an app patching Wine's code).
++ * Needs the debugger. Returns FALSE if nothing could be replaced; the pages are
++ * then still signed and r-x.
++ */
++BOOL winios_unsign( void *start_ptr, void *end_ptr )
++{
++    char *start = start_ptr, *end = end_ptr;
++    unsigned int pos;
++
++    while ((pos = find_range( signed_ranges, signed_count, start )) < signed_count &&
++           signed_ranges[pos].start < end)
++    {
++        char *s = max( start, signed_ranges[pos].start ), *e = min( end, signed_ranges[pos].end );
++        size_t size = e - s;
++        char *copy, *alias;
++
++        if (!winios_jit_available())
++        {
++            winios_log( WINIOS_LOG_WARN, "signed code at %p-%p can't be made writable: no JIT", s, e );
++            return FALSE;
++        }
++        if ((copy = anon_mmap_alloc( size, PROT_READ | PROT_WRITE )) == MAP_FAILED) return FALSE;
++        memcpy( copy, s, size );
++        munmap( s, size );
++        winios_exec_remove( s, e );
++        if (anon_mmap_fixed( s, size, PROT_READ | PROT_WRITE, 0 ) == MAP_FAILED)
++        {
++            ERR( "can't replace signed code at %p-%p: %s\n", s, e, strerror(errno) );
++            munmap( copy, size );
++            return FALSE;
++        }
++        /* fresh, untouched pages: prime them, then fill them through the alias */
++        if ((alias = winios_prime( s, size, "replacing signed code" )))
++        {
++            memcpy( alias, copy, size );
++            winios_prime_done( s, size );
++            signed_bytes -= size;
++            winios_log( WINIOS_LOG_INFO, "signed code at %p-%p replaced with a writable primed copy", s, e );
++        }
++        else
++        {
++            /* keep the contents at least; code on these pages no longer runs */
++            memcpy( s, copy, size );
++            winios_log( WINIOS_LOG_ERROR, "signed code at %p-%p lost its execute permission", s, e );
++        }
++        munmap( copy, size );
++        if (!alias) return FALSE;
++        start = e;
++    }
++    return TRUE;
++}
+diff --git a/include/wine/winios_host.h b/include/wine/winios_host.h
+index c307e37..f022575 100644
+--- a/include/wine/winios_host.h
++++ b/include/wine/winios_host.h
+@@ -47,8 +47,9 @@
+ extern "C" {
+ #endif
+ 
+-#define WINIOS_HOST_HOOKS_VERSION 2
++#define WINIOS_HOST_HOOKS_VERSION 3
+ #define WINIOS_HOST_HOOKS_V1_SIZE offsetof( struct winios_host_hooks, exec_address_limit )
++#define WINIOS_HOST_HOOKS_V2_SIZE offsetof( struct winios_host_hooks, signed_image_find )
+ 
+ /* jit_alloc results */
+ #define WINIOS_JIT_OK          0  /* *rx and *rw are set */
+@@ -61,11 +62,67 @@ extern "C" {
+ #define WINIOS_LOG_INFO  2
+ #define WINIOS_LOG_TRACE 3
+ 
++/* ---- signed code (version 3) ----
++ *
++ * Pages of a signed Mach-O in the app bundle can be vm_remap()ed to any address
++ * and execute with no debugger. The app ships the executable sections of Wine's
++ * PE modules that way (scripts/make-signed-dll-code.py, App/Runtime/wi_signed.c).
++ * When ntdll maps a native PE image it asks the app, with signed_image_find, if
++ * it has the code of exactly that file; if so it places the image, and
++ * signed_image_map then puts the signed pages over the fresh view. Those pages
++ * are final: ntdll neither reads the file into them nor applies relocations or
++ * ARM64X fixups to them, and it never primes them. Docs: docs/m3/signed-dlls.md.
++ */
++
++#ifndef WINIOS_SIGNED_IMAGE_DEFINED
++#define WINIOS_SIGNED_IMAGE_DEFINED
++
++#define WINIOS_SIGNED_MAX_RANGES 8
++
++/* winios_signed_image.view (in) */
++#define WINIOS_SIGNED_VIEW_NATIVE 0x0001  /* mapped as the file is (ARM64 process) */
++#define WINIOS_SIGNED_VIEW_EC     0x0002  /* ARM64X fixups get applied (x86-64 / ARM64EC process) */
++
++/* winios_signed_image.flags (out) */
++#define WINIOS_SIGNED_ALL_CODE    0x0001  /* the ranges cover every executable host page of the image:
++                                           * nothing needs priming, so the image may be placed above
++                                           * exec_address_limit */
++
++/* winios_signed_range.flags (out) */
++#define WINIOS_SIGNED_RANGE_NO_NATIVE 0x0001  /* holds x86-64 code only (export and syscall thunks):
++                                               * it is read by the emulator, never executed by the CPU */
++
++struct winios_signed_range
++{
++    size_t       rva;    /* offset in the image; a multiple of the host page size */
++    size_t       size;   /* a multiple of the host page size */
++    unsigned int flags;  /* WINIOS_SIGNED_RANGE_* */
++};
++
++struct winios_signed_image
++{
++    /* in, set by ntdll before signed_image_find */
++    const char  *name;   /* file name without the path, lower case, UTF-8 (for logs; a prefix copy
++                          * may be named differently from the bundle file) */
++    int          fd;     /* the PE file. The hook may fstat() and pread() it, nothing else */
++    unsigned int view;   /* WINIOS_SIGNED_VIEW_NATIVE or WINIOS_SIGNED_VIEW_EC */
++
++    /* out, set by signed_image_find; ntdll passes the struct unchanged to signed_image_map */
++    void        *cookie; /* the host's own reference */
++    void        *base;   /* the only address the code is valid at, or NULL if it is valid anywhere */
++    unsigned int flags;  /* WINIOS_SIGNED_* */
++    unsigned int count;  /* number of ranges, at most WINIOS_SIGNED_MAX_RANGES */
++    struct winios_signed_range ranges[WINIOS_SIGNED_MAX_RANGES];  /* sorted, not overlapping */
++};
++
++#endif /* WINIOS_SIGNED_IMAGE_DEFINED */
++
+ struct winios_host_hooks
+ {
+     /* sizeof(struct winios_host_hooks) as compiled by the app, and
+      * WINIOS_HOST_HOOKS_VERSION. ntdll copies the table; the app may free it.
+-     * Version 1 tables (size WINIOS_HOST_HOOKS_V1_SIZE) are still accepted. */
++     * Version 1 and 2 tables (sizes WINIOS_HOST_HOOKS_V1_SIZE / _V2_SIZE) are
++     * still accepted. */
+     unsigned int size;
+     unsigned int version;
+ 
+@@ -135,12 +192,32 @@ struct winios_host_hooks
+      * 0: 0x10_0000_0000 (64 GB; StikDebug's universal.js encodes addresses with
+      * 36 bits). (size_t)-1: no limit (e.g. WiniOS's own lldb server). */
+     size_t exec_address_limit;
++
++    /* ---- version 3 (both NULL, or both set) ---- */
++
++    /* Does the app have signed code for the PE file image->fd, for image->view?
++     * The file must be identified by its contents (the app compares a hash of the
++     * whole file with the one recorded when the code was packed), never by name.
++     * Returns nonzero and fills the out fields if so. Nothing is mapped yet. Only
++     * host pages that hold nothing but non-writable executable sections may be
++     * offered, and their contents must be exactly what ntdll would produce for
++     * that view at image->base (at any base if base is NULL). */
++    int (*signed_image_find)( struct winios_signed_image *image );
++
++    /* Map the signed pages of image (as returned by signed_image_find) at
++     * base + ranges[i].rva, replacing what is mapped there (the view is fresh:
++     * anonymous, untouched), r-x. base is image->base if that is set. Returns
++     * nonzero on success. On failure the ranges may be partly replaced or
++     * unmapped; ntdll remaps them and falls back to priming. ntdll unmaps the
++     * pages itself (munmap) when the image is unloaded; no hook is called. */
++    int (*signed_image_map)( const struct winios_signed_image *image, void *base );
+ };
+ 
+ /* Exported by ntdll.so. Call once, after dlopen("ntdll.so") and before
+  * __wine_main(). Returns 0 on success, -1 if the table is invalid (size too
+- * small, version mismatch, a required hook missing), -2 if Wine has already
+- * started (too late; the table is ignored). */
++ * small for its version, unknown version, a required hook missing, only one of
++ * the two signed_image hooks set), -2 if Wine has already started (too late;
++ * the table is ignored). */
+ typedef int (*winios_set_host_hooks_fn)( const struct winios_host_hooks *hooks );
+ int __wine_winios_set_host_hooks( const struct winios_host_hooks *hooks );
+ 
+-- 
+2.54.0 (Apple Git-157)
+
