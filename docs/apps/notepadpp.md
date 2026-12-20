@@ -24,6 +24,10 @@ scripts/device-jit-test.sh $U $B -wine-hello -wine-fresh -wine-gui -wine-scale=2
 |---|---|
 | 2026-12-20, run 1 | Program loaded, plugins loaded, main window created, nothing on screen. The first window call came from a DllMain of an import; the in-process desktop thread could not start under the loader lock. |
 | 2026-12-20, run 2 | With `patches/wine/apps/0001`: **window on screen 0.36 s after the driver starts** (menus, toolbar, tab bar, editor, status bar). `notepadpp-first-run.png`. JIT attached (Mac lldb), 32 MB code cache. |
+| 2026-12-20, run 3 | Typing (synthetic keys) and the File menu (tap) work: status bar counts the characters, the menu opens. |
+| 2026-12-20, run 4 | **No debugger** (signed Wine code, Box64 interpreter): window, typing and the File menu work too. |
+| 2026-12-20, run 5 | File > Save As opens Wine's file dialog (folder tree, list, name field). |
+| 2026-12-20, run 6 | With `patches/wine/apps/0002` the main window is maximized to the 804 x 1556 desktop (it was 1100 wide and hung over the right edge). First window on screen 0.9 s after the display driver starts, 1.3 s after Wine starts; the lldb priming of the 32 MB code cache adds 2.0 s before that. |
 
 ## What it needs
 
@@ -31,3 +35,17 @@ scripts/device-jit-test.sh $U $B -wine-hello -wine-fresh -wine-gui -wine-scale=2
   its plugins from `scripts/dll-closure.py`, plus modules programs load by name). Staged with
   `stage-wine-runtime.sh --apps`; 105 signed images, 37.5 MB of code.
 - Unix modules staged with them: crypt32, dnsapi, dwrite, netapi32, secur32, winspool, ws2_32.
+
+## Crash behaviour (tests/pe-crash, 2026-12-20, ARM64, no debugger)
+
+`-wine-exe=crash-aarch64-64k.exe -wine-env=WINIOS_CRASH=<mode>`
+
+| Mode | Result |
+|---|---|
+| null, thread (unhandled NULL write, main or second thread) | Wine prints `Unhandled page fault ...`, can't start winedbg, the process ends at once |
+| gui (window first, then NULL write) | same, the app ends |
+| abort, exit3 (ExitProcess on a second thread), term (TerminateProcess) | process ends at once |
+| seh (vectored handler catches the fault) | handler runs, clean exit |
+
+Abnormal ends go through `_exit()`, which skips the app's exit handlers: ntdll now writes
+`winios: Windows process terminated, status 0x...` to the log first (`patches/wine/apps/0003`).

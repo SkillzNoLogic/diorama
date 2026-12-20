@@ -73,9 +73,11 @@ elif [ $DEBUGGER = 0 ]; then
   xcrun devicectl device process launch --device "$DEV" --terminate-existing "$BUNDLE" -- -selftest -no-wait "$@" >/dev/null
   WAIT="${WAIT:-20}"
   sleep 3
+  gone=0   # one failed query is not an exit: devicectl misses the process now and then
   for _ in $(seq 1 "$WAIT"); do
     sleep 1
-    xcrun devicectl device info processes --device "$DEV" 2>/dev/null | grep -q "WiniOS.app/WiniOS" || break
+    if xcrun devicectl device info processes --device "$DEV" 2>/dev/null | grep -q "WiniOS.app/WiniOS"; then gone=0
+    else gone=$((gone + 1)); [ $gone -ge 3 ] && break; fi
   done
 else
   xcrun devicectl device process launch --device "$DEV" --terminate-existing \

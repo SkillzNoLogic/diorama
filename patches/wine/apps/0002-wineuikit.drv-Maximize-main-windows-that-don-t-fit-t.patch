@@ -1,0 +1,131 @@
+From c144c8803569414db582418dfb25b0b2877b848d Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Sun, 20 Dec 2026 22:29:54 +1100
+Subject: [PATCH 2/3] wineuikit.drv: Maximize main windows that don't fit the
+ desktop, report the first window.
+
+WINIOS_AUTO_MAXIMIZE=0 turns it off, =1 maximizes every resizable main window.
+---
+ dlls/wineuikit.drv/window.c | 53 ++++++++++++++++++++++++++++++++++++-
+ 1 file changed, 52 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/wineuikit.drv/window.c b/dlls/wineuikit.drv/window.c
+index b1c9cff..e14dc4c 100644
+--- a/dlls/wineuikit.drv/window.c
++++ b/dlls/wineuikit.drv/window.c
+@@ -43,6 +43,7 @@
+ #include <stdarg.h>
+ #include <stdlib.h>
+ #include <string.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #include "uikitdrv.h"
+@@ -63,11 +64,15 @@ struct uikit_win_data
+     POINT       origin;     /* position of the front buffer in the visible rect (not 0,0 for cropped surfaces) */
+     BOOL        visible;
+     BOOL        opaque;     /* no transparent pixels in the front buffer */
++    BOOL        placed;     /* the auto-maximize policy has looked at this window */
+     UINT32     *bits;       /* front buffer: premultiplied BGRA, width * height */
+     int         width;
+     int         height;
+ };
+ 
++static struct timespec driver_start_time;
++static BOOL first_window_shown;
++
+ static pthread_mutex_t win_data_mutex = PTHREAD_MUTEX_INITIALIZER;  /* everything below */
+ static struct list win_data_list = LIST_INIT( win_data_list );
+ static HWND *zorder;            /* top-level windows, topmost first */
+@@ -265,6 +270,7 @@ BOOL uikit_init_display(void)
+     RECT rect = { 0, 0, screen_width, screen_height };
+ 
+     if (!(screen_bits = calloc( screen_width * screen_height, sizeof(*screen_bits) ))) return FALSE;
++    clock_gettime( CLOCK_MONOTONIC, &driver_start_time );
+     pthread_mutex_lock( &win_data_mutex );
+     composite( &rect );
+     pthread_mutex_unlock( &win_data_mutex );
+@@ -368,6 +374,15 @@ static BOOL uikit_surface_flush( struct window_surface *window_surface, const RE
+ 
+     data->opaque = !transparent;
+ 
++    if (window_surface->hwnd != desktop_hwnd && data->visible && !first_window_shown)
++    {
++        struct timespec ts;
++        first_window_shown = TRUE;
++        clock_gettime( CLOCK_MONOTONIC, &ts );
++        MESSAGE( "winios: first window on screen (%dx%d) %.3f s after the display driver started\n", width, height,
++                 (ts.tv_sec - driver_start_time.tv_sec) + (ts.tv_nsec - driver_start_time.tv_nsec) / 1e9 );
++    }
++
+     damage = rc;
+     OffsetRect( &damage, data->rect.left + data->origin.x, data->rect.top + data->origin.y );
+     if (data->visible) composite( &damage );
+@@ -452,13 +467,37 @@ BOOL UIKIT_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rec
+     return TRUE;
+ }
+ 
++/* A phone screen is small and there is no way to drag a window by its frame with a finger yet:
++ * a resizable main window that doesn't fit the desktop is maximized when it is first shown.
++ * WINIOS_AUTO_MAXIMIZE: "0" never, "1" every resizable main window, anything else (default)
++ * only the ones that don't fit. */
++static BOOL wants_maximize( HWND hwnd, UINT style, const RECT *rect )
++{
++    static int mode = -1;
++    UINT ex_style;
++
++    if (mode < 0)
++    {
++        const char *env = getenv( "WINIOS_AUTO_MAXIMIZE" );
++        mode = !env ? 2 : !strcmp( env, "0" ) ? 0 : !strcmp( env, "1" ) ? 1 : 2;
++    }
++    if (!mode) return FALSE;
++    if ((style & (WS_MAXIMIZEBOX | WS_THICKFRAME)) != (WS_MAXIMIZEBOX | WS_THICKFRAME)) return FALSE;
++    if (style & (WS_MAXIMIZE | WS_MINIMIZE | WS_CHILD)) return FALSE;
++    ex_style = NtUserGetWindowLongW( hwnd, GWL_EXSTYLE );
++    if (ex_style & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) return FALSE;
++    if (NtUserGetWindowRelative( hwnd, GW_OWNER )) return FALSE;
++    if (mode == 1) return TRUE;
++    return rect->left < 0 || rect->top < 0 || rect->right > screen_width || rect->bottom > screen_height;
++}
++
+ void UIKIT_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT swp_flags,
+                              const struct window_rects *new_rects, struct window_surface *surface )
+ {
+     UINT style = NtUserGetWindowLongW( hwnd, GWL_STYLE );
+     struct uikit_win_data *data;
+     RECT damage = {0};
+-    BOOL visible;
++    BOOL visible, maximize = FALSE;
+ 
+     if (!is_top_level( hwnd ) || is_message_window( hwnd )) return;
+ 
+@@ -474,6 +513,11 @@ void UIKIT_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT
+         if (data->visible) damage = data->rect;
+         data->rect = new_rects->visible;
+         data->visible = visible;
++        if (visible && !data->placed && hwnd != desktop_hwnd)
++        {
++            data->placed = TRUE;
++            maximize = wants_maximize( hwnd, style, &new_rects->window );
++        }
+         if (data->visible) union_rect( &damage, &data->rect );
+         else if (data->bits && hwnd != desktop_hwnd)
+         {
+@@ -486,6 +530,13 @@ void UIKIT_WindowPosChanged( HWND hwnd, HWND insert_after, HWND owner_hint, UINT
+         composite( &damage );
+     }
+     pthread_mutex_unlock( &win_data_mutex );
++
++    if (maximize)
++    {
++        TRACE( "hwnd %p %s doesn't fit %dx%d: maximizing\n", hwnd, wine_dbgstr_rect( &new_rects->window ),
++               screen_width, screen_height );
++        NtUserPostMessage( hwnd, WM_SYSCOMMAND, SC_MAXIMIZE, 0 );
++    }
+ }
+ 
+ /* the surface is flushed with the new attributes by win32u; nothing to do here */
+-- 
+2.54.0 (Apple Git-157)
+

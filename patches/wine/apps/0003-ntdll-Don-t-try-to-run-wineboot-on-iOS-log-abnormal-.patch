@@ -1,0 +1,48 @@
+From d0ea818efae2cc34e09202ff29f81afce85dbbca Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Sun, 20 Dec 2026 22:29:55 +1100
+Subject: [PATCH 3/3] ntdll: Don't try to run wineboot on iOS, log abnormal
+ process termination.
+
+---
+ dlls/ntdll/unix/env.c    | 2 ++
+ dlls/ntdll/unix/thread.c | 9 +++++++++
+ 2 files changed, 11 insertions(+)
+
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+index 78de98f..eb5b1af 100644
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -1950,7 +1950,9 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
+     set_env_var( &env, &env_pos, &env_size, bootstrapW, ARRAY_SIZE(bootstrapW), valueW );
+     is_prefix_bootstrap = TRUE;
+     env[env_pos] = 0;
++#ifndef __WINIOS__  /* no second process on iOS: bottles are made from a prebuilt prefix template */
+     run_wineboot( env, env_pos );
++#endif
+ 
+     /* reload environment now that wineboot has run */
+     set_env_var( &env, &env_pos, &env_size, pathW, 4, path );  /* reset PATH */
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 7a53e9b..b9fc0ff 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1546,6 +1546,15 @@ void abort_thread( int status )
+  */
+ void abort_process( int status )
+ {
++#ifdef __WINIOS__
++    /* The Windows process is the whole app here, and _exit() runs none of the app's exit
++     * handlers: leave the reason in the log, it is all the user gets to see afterwards. */
++    {
++        char buffer[96];
++        int len = snprintf( buffer, sizeof(buffer), "winios: Windows process terminated, status 0x%08x\n", status );
++        if (len > 0) write( 2, buffer, len );
++    }
++#endif
+     _exit( get_unix_exit_code( status ));
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
