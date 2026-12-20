@@ -91,3 +91,28 @@ grows once or twice during startup (0.2 to 0.4 s each, all threads stopped while
 
 With a debugger attached every signal and every priming stop goes through lldb over USB; the
 interpreter has none of that, which is why a light program starts faster without JIT.
+
+## Windowed work (`perfgui`, GDI and USER)
+
+```
+test                   unit       native   dyn  interp
+fillrect_mem           calls/s    3.04 M   96%     61%
+textout_mem            calls/s    1.57 M   97%     81%
+shapes_mem             calls/s    24.4 k  101%    101%
+bitblt_mem_mem         calls/s   249.8 k  180%    153%
+fillrect_win           calls/s    2.93 M   96%     62%
+textout_win            calls/s    1.52 M   97%     82%
+bitblt_mem_win         calls/s   206.9 k   99%     97%
+paint_roundtrip        paints/s   38.4 k   99%     98%
+postmessage_peek       msgs/s    185.7 k   99%     83%
+sendmessage            msgs/s    15.59 M   60%     23%
+getdc_release          pairs/s    1.78 M   95%     76%
+brush_create_delete    pairs/s   23.49 M   64%     21%
+window_create_destroy  pairs/s    5528.4  100%    100%
+geometric mean                      100%   96%     71%
+```
+
+Drawing, text and window messages run in Wine's own ARM64 code, so they barely depend on how the
+program's x86-64 code is executed: 96 % of native with the dynarec, 71 % interpreted. This is why
+Notepad++ and PuTTY feel usable with no JIT at all, and why only a program's own computation
+(parsing, compression, game logic) needs the dynarec.
