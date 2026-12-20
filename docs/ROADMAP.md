@@ -66,6 +66,12 @@ Done on the Mac: `wineuikit.drv` virtual-desktop driver with in-process desktop,
 static FreeType + bundled fonts + Windows font substitutes; signed DLL code (Wine's PE code as signed
 pages, no debugger needed) with a no-JIT interpreter mode; in-app diagnostics + StikDebug button.
 
+On the device 2026-12-20/21: Notepad++ 8.9.9.1, PuTTY (telnet connection) and SumatraPDF, all
+x64, run with JIT and with no debugger (`apps/`); bottles with import and run; native-resolution
+desktop at 200 % Windows scaling; on-screen keyboard with a Windows key bar; `D:` = the app's
+folder in Files. Left for the exit criterion: a person using it by hand (touch, keyboard, Files
+import), StikDebug from inside the app, clipboard bridge, file pickers.
+
 Original plan:
 - `wineuikit.drv`: virtual desktop in a `CAMetalLayer`, GDI blits.
 - Touch → mouse, on-screen keyboard, hardware keyboard / mouse / trackpad.
