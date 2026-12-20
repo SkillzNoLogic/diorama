@@ -22,7 +22,8 @@ import Foundation
 ///
 /// Composes with the diagnostics arguments (WiniOSApp.swift): needs -selftest (or starts it
 /// itself), waits for a debugger unless -no-wait, and honours -winedebug=, -wine-env=K=V,
-/// -wine-jit=, -wine-jit-mb=, -wine-server-debug=, -wine-scale=, -wine-timeout=, and the
+/// -wine-jit=, -wine-jit-mb=, -wine-server-debug=, -wine-scale= (default: automatic, see
+/// WineSession.displayPlan), -wine-dpi=, -wine-timeout=, and the
 /// desktop's -wine-tap= / -wine-rtap= / -wine-key= / -wine-shot=. Progress and "RESULT run: …"
 /// lines go to Documents/selftest.txt; the run's log is the bottle's (logs/run-*.log) and
 /// also Documents/wine.log (the same file under a second name), where the Mac scripts look.
@@ -138,7 +139,8 @@ enum RunHook {
         options.jitMode = jit == "attached" ? WI_WINE_JIT_ATTACHED : jit == "detach" ? WI_WINE_JIT_DETACH : WI_WINE_JIT_NONE
         if let mb = arg("wine-jit-mb").flatMap(Int.init) { options.jitReserveMB = mb }
         options.serverDebug = Int32(arg("wine-server-debug").flatMap(Int.init) ?? 0)
-        options.scale = Double(arg("wine-scale") ?? "") ?? 1
+        options.scale = Double(arg("wine-scale") ?? "") ?? 0
+        options.dpi = Int(arg("wine-dpi") ?? "") ?? 0
         options.mirrorLogTo = DiagnosticReport.wineLog
         // Unix env is inherited by the Windows process environment (and read by box64ec).
         for kv in args where kv.hasPrefix("-wine-env=") {

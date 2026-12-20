@@ -190,8 +190,8 @@ struct BottleDetailView: View {
 
     private var screenNote: String {
         switch bottle.screen {
-        case .fit: "The Windows desktop is as large as the screen in points (about 400 × 780 on an iPhone held upright). Sharp, but small for desktop programs."
-        case .fitLandscape: "The screen turns to landscape and the Windows desktop fills it 1:1 (about 750 × 380 on an iPhone)."
+        case .fit: "The Windows desktop fills the screen held upright, pixel for pixel, with Windows text and controls enlarged (200 % on an iPhone) so they can be read and tapped."
+        case .fitLandscape: "The screen turns to landscape and the Windows desktop fills it, pixel for pixel, with Windows text and controls enlarged (200 % on an iPhone)."
         case .fixed(let w, let h): "A \(w) × \(h) desktop, scaled down to fit" + (w > h ? " with the screen turned to landscape." : ".") + " Text gets small; taps land where you see them."
         }
     }

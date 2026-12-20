@@ -247,6 +247,7 @@ enum DiagnosticReport {
             request.jitReserveMB = Int(o.jit_reserve >> 20)
             request.serverDebug = o.server_debug
             request.scale = Double(arg("wine-scale") ?? "") ?? 1
+            request.dpi = Int(arg("wine-dpi") ?? "") ?? 0
             request.preparePrefix = false
             DispatchQueue.main.async { MainActor.assumeIsolated { WineSession.shared.begin(request) } }
             log("wine: gui launch requested (jit \(jit), WINEDEBUG=\(debug)); log \(wineLog)")

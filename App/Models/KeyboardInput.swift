@@ -244,6 +244,28 @@ struct KeyboardTranslator {
     mutating func toggle(_ m: KeyModifier) { latch.toggle(m) }
 }
 
+/// While the keyboard is up the desktop keeps its size and is slid up instead, by just
+/// enough to keep the point the user last touched above the keyboard (people tap a text
+/// field and then open the keyboard).
+enum KeyboardSlide {
+    /// Free space kept between the point of interest and the top of the keyboard's bar.
+    static let margin = 40.0
+
+    /// How far up to move the desktop view, in points.
+    /// - viewHeight: height of the desktop view (keyboard down).
+    /// - overlap: how much of the view's bottom the keyboard and its bar cover.
+    /// - interestY: the point of interest, from the view's top, where it is with the
+    ///   keyboard down. nil: nothing was touched yet, the top stays in view.
+    /// Never negative, never more than the overlap (no gap above the keyboard), whole points.
+    static func amount(viewHeight: Double, overlap: Double, interestY: Double?, margin: Double = margin) -> Double {
+        let overlap = min(max(overlap, 0), max(viewHeight, 0))
+        guard overlap > 0, let interestY else { return 0 }
+        let keyboardTop = viewHeight - overlap
+        let needed = min(max(interestY, 0), viewHeight) + margin - keyboardTop
+        return min(max(needed, 0), overlap).rounded()
+    }
+}
+
 // MARK: debug arguments (DesktopDiagnostics in Views/DesktopView.swift)
 
 /// -wine-type=<text>@<s>[;<text>@<s>…]: type text through the software keyboard's path, s

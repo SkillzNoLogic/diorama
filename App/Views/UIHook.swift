@@ -40,6 +40,53 @@ enum UIHook {
         }
     }
 
+    /// The desktop sliding up for a keyboard, with a made-up keyboard frame and desktop size
+    /// (this process never starts Wine): where the view goes and where touches land.
+    private static func slideDemo(_ desktop: WineDesktopUIView, _ window: UIWindow) {
+        guard let container = desktop.superview as? DesktopContainerView else {
+            DiagnosticReport.log("ui: slide-demo: the desktop view has no container")
+            return
+        }
+        let size = container.bounds.size
+        wi_display_configure(Int32(size.width * 2), Int32(size.height * 2), 96)
+        let screenRect = container.convert(container.bounds, to: window.screen.coordinateSpace)
+        func keyboard(covering fraction: CGFloat) {
+            var frame = screenRect
+            frame.origin.y = screenRect.maxY - screenRect.height * fraction
+            frame.size.height = screenRect.height * fraction + 50
+            NotificationCenter.default.post(name: UIResponder.keyboardWillChangeFrameNotification, object: nil, userInfo: [
+                UIResponder.keyboardFrameEndUserInfoKey: NSValue(cgRect: frame),
+                UIResponder.keyboardAnimationDurationUserInfoKey: 0.0,
+                UIResponder.keyboardAnimationCurveUserInfoKey: UInt(7)])
+        }
+        func report(_ what: String) {
+            let top = container.convert(CGPoint.zero, to: window).y
+            let probe = CGPoint(x: window.bounds.midX, y: top + size.height * 0.3)       // a visible spot
+            let hit = window.hitTest(probe, with: nil)
+            let local = desktop.convert(probe, from: window)
+            DiagnosticReport.log(String(format: "ui: slide-demo: %@: view %.0fx%.0f, desktop frame y %.0f h %.0f (slid up %.0f); "
+                                            + "touch %.0f below the view's top -> %@ at its y %.0f",
+                                        what, size.width, size.height, desktop.frame.minY, desktop.frame.height, -desktop.frame.minY,
+                                        probe.y - top, hit === desktop ? "desktop view" : String(describing: hit.map { type(of: $0) }), local.y))
+        }
+        keyboard(covering: 0.4)
+        report("keyboard over 40 %, nothing touched yet")
+        NotificationCenter.default.post(name: UIResponder.keyboardWillHideNotification, object: nil)
+        desktop.sendPointer(desktopX: 100, desktopY: Int32(size.height * 2 * 0.9), WINIOS_POINTER_MOVE)
+        keyboard(covering: 0.4)
+        report("keyboard over 40 %, last touch at 90 % of the height")
+        NotificationCenter.default.post(name: UIResponder.keyboardWillHideNotification, object: nil)
+        desktop.sendPointer(desktopX: 100, desktopY: Int32(size.height * 2 * 0.65), WINIOS_POINTER_MOVE)
+        keyboard(covering: 0.4)
+        report("keyboard over 40 %, last touch at 65 %")
+        NotificationCenter.default.post(name: UIResponder.keyboardWillHideNotification, object: nil)
+        desktop.sendPointer(desktopX: 100, desktopY: Int32(size.height * 2 * 0.2), WINIOS_POINTER_MOVE)
+        keyboard(covering: 0.4)
+        report("keyboard over 40 %, last touch at 20 %")
+        NotificationCenter.default.post(name: UIResponder.keyboardWillHideNotification, object: nil)
+        report("keyboard gone")
+    }
+
     private static func logDesktopHits() {
         let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
         func find(_ view: UIView) -> WineDesktopUIView? {
@@ -66,6 +113,7 @@ enum UIHook {
             DiagnosticReport.log("ui: desktop-demo: touch at \(name) (\(Int(point.x)),\(Int(point.y))) -> "
                 + (hit.map { $0 === desktop ? "WineDesktopUIView" : String(describing: type(of: $0)) } ?? "nothing"))
         }
+        slideDemo(desktop, window)
         // The on-screen keyboard's plumbing (there is no iOS keyboard to see on a Mac).
         func responder() -> String {
             desktop.isFirstResponder ? "desktop view" : desktop.keyboard.isShown ? "keyboard proxy" : "something else"

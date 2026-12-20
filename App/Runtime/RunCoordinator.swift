@@ -13,7 +13,9 @@ struct RunOptions {
     var jitMode: wi_wine_jit_mode = WI_WINE_JIT_ATTACHED
     var jitReserveMB = 8
     var serverDebug: Int32 = 0
-    var scale: Double = 1
+    /// 0: automatic (`WineSession.displayPlan`).
+    var scale: Double = 0
+    var dpi = 0
     /// A second name (hard link) for the run's log, e.g. Documents/wine.log for the Mac scripts.
     var mirrorLogTo: URL?
 }
@@ -89,6 +91,7 @@ enum RunStarter {
         request.jitReserveMB = options.jitReserveMB
         request.serverDebug = options.serverDebug
         request.scale = options.scale
+        request.dpi = options.dpi
         request.preparePrefix = true
         request.workingDirectory = exe.deletingLastPathComponent().path
         request.screen = screen

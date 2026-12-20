@@ -15,8 +15,11 @@ struct WineLaunchRequest {
     var jitReserveMB = 8
     var serverDebug: Int32 = 0
     /// Windows pixels per screen point for the "fit" screen modes. 1 = a 402 x 778 desktop
-    /// on an iPhone in portrait.
+    /// on an iPhone in portrait. 0 = automatic: the screen's own pixels, with the Windows
+    /// scale factor (`dpi`) raised so text and controls keep a usable size.
     var scale: Double = 1
+    /// The DPI Windows reports (96 = 100 %). 0 = automatic: 96, or what `scale` 0 picks.
+    var dpi = 0
     /// Copy the bundled prefix template / builtin DLLs into `prefix` before launching.
     var preparePrefix = true
     /// Unix path that becomes the program's current directory (ntdll maps the Unix cwd to a
@@ -93,18 +96,45 @@ final class WineSession {
 
     /// Called by the desktop view after every layout with a non-empty size (points). The
     /// first size in the wanted orientation starts Wine; later calls do nothing.
+    /// Desktop pixels per point and Windows DPI for a run. Automatic (scale 0) in a "fit" mode:
+    /// one Windows pixel per screen pixel, and a Windows scale factor that makes a 96-DPI
+    /// pixel 2/3 pt on a phone (a 603 x 1167 desktop's worth of content on an iPhone in
+    /// portrait, drawn sharp at 200 %) and 1 pt on an iPad. Measured on an iPhone 18 Pro:
+    /// Notepad++ and PuTTY are readable and their menus can be tapped; at 96 DPI and 2 pixels
+    /// per point the same text is 6 pt high.
+    static func displayPlan(for request: WineLaunchRequest) -> (scale: Double, dpi: Int) {
+        var scale = request.scale
+        var dpi = request.dpi
+        if scale <= 0 {
+            if case .fixed = request.screen {
+                scale = 1
+            } else {
+                scale = Double(max(UITraitCollection.current.displayScale, 1))
+                if dpi <= 0 {
+                    let pointsPerWindowsPixel = UIDevice.current.userInterfaceIdiom == .pad ? 1.0 : 2.0 / 3.0
+                    dpi = Int((96 * scale * pointsPerWindowsPixel / 24).rounded()) * 24   // steps of 25 %
+                }
+            }
+        }
+        return (scale, min(max(dpi, 96), 480))
+    }
+
     func desktopViewReady(size: CGSize) {
-        guard state == .waitingForView, let request else { return }
+        guard state == .waitingForView, let asked = self.request else { return }
+        var request = asked
         lastViewSize = size
         if request.screen.dependsOnView, let wanted = request.screen.orientation, Date() < orientationDeadline {
             let isLandscape = size.width > size.height
             if (wanted == .landscape) != isLandscape { return }   // the rotation is still to come
         }
+        let display = Self.displayPlan(for: request)
+        request.scale = display.scale
+        request.dpi = display.dpi
         let d = request.screen.desktopSize(viewWidth: size.width, viewHeight: size.height, scale: request.scale)
         desktopSize = CGSize(width: d.width, height: d.height)
         state = .starting
         launchTime = Date()
-        wi_display_configure(Int32(d.width), Int32(d.height), 96)
+        wi_display_configure(Int32(d.width), Int32(d.height), Int32(request.dpi))
         if let record = request.record { RunTracker.begin(record) }
         Thread.detachNewThread {
             let error = Self.launch(request) { text in
@@ -203,6 +233,8 @@ final class WineSession {
         // the Wine driver at start-up; unset = only windows that don't fit, as on the
         // fixed-size desktops). A value given with -wine-env= stays.
         if case .fixed = r.screen {} else { setenv("WINIOS_AUTO_MAXIMIZE", "1", 0) }
+        // The Windows scale factor of this run (win32u and the display driver read it).
+        if r.dpi > 96 { setenv("WINIOS_DPI", String(r.dpi), 0) }
         var o = wi_wine_default_options()
         o.jit_mode = r.jitMode
         o.jit_reserve = r.jitReserveMB << 20

@@ -5,9 +5,8 @@ import UIKit
 /// hardware-keyboard input, and the iOS keyboard on request (DesktopKeyboard.swift).
 /// Presented by RootView while WineSession is active.
 ///
-/// The desktop view is inside the safe area, and SwiftUI counts the keyboard as part of
-/// that: while the keyboard is up the view is the area above it, and the image is fitted
-/// into that smaller view by the code that fits it into the whole one.
+/// The keyboard doesn't resize the desktop (a shrunken desktop is unreadable): the view keeps
+/// its place in the safe area and DesktopContainerView slides the desktop up under it.
 struct DesktopScreen: View {
     @Environment(WineSession.self) private var session
     @State private var viewSize = CGSize.zero
@@ -30,6 +29,7 @@ struct DesktopScreen: View {
                 }
             overlay
         }
+        .ignoresSafeArea(.keyboard)     // the desktop is slid, not squeezed: DesktopContainerView
         .statusBarHidden()
         .persistentSystemOverlays(.hidden)
     }
@@ -171,13 +171,85 @@ private struct SessionMenu: View {
 private struct DesktopRepresentable: UIViewRepresentable {
     let session: WineSession
 
-    func makeUIView(context: Context) -> WineDesktopUIView {
-        let view = WineDesktopUIView()
-        view.onLayout = { size in session.desktopViewReady(size: size) }
+    func makeUIView(context: Context) -> DesktopContainerView {
+        let view = DesktopContainerView()
+        view.desktop.onLayout = { size in session.desktopViewReady(size: size) }
         return view
     }
 
-    func updateUIView(_ view: WineDesktopUIView, context: Context) {}
+    func updateUIView(_ view: DesktopContainerView, context: Context) {}
+}
+
+/// Holds the desktop view at its own size and moves it up while the keyboard covers the
+/// place the user last touched (KeyboardSlide in Models/KeyboardInput.swift): same image,
+/// same scale, same touch mapping as with the keyboard down, only higher. What leaves at the
+/// top is clipped; the strip that opens at the bottom is behind the keyboard.
+final class DesktopContainerView: UIView {
+    let desktop = WineDesktopUIView()
+    /// The keyboard's frame (with its bar) in screen coordinates, nil while it is away.
+    private var keyboardFrame: CGRect?
+    private var slide: CGFloat = 0
+    private var slideKey = CGRect.null
+    private var loggedKey = CGRect.null
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        backgroundColor = .black
+        clipsToBounds = true
+        addSubview(desktop)
+        let center = NotificationCenter.default
+        center.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main) { [weak self] note in
+            let frame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
+            let duration = note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
+            let curve = note.userInfo?[UIResponder.keyboardAnimationCurveUserInfoKey] as? UInt ?? 7
+            MainActor.assumeIsolated { self?.keyboardChanged(frame, duration: duration, curve: curve) }
+        }
+        center.addObserver(forName: UIResponder.keyboardWillHideNotification, object: nil, queue: .main) { [weak self] note in
+            let duration = note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? Double ?? 0.25
+            let curve = note.userInfo?[UIResponder.keyboardAnimationCurveUserInfoKey] as? UInt ?? 7
+            MainActor.assumeIsolated { self?.keyboardChanged(nil, duration: duration, curve: curve) }
+        }
+    }
+
+    required init?(coder: NSCoder) { fatalError("not used") }
+
+    private func keyboardChanged(_ frame: CGRect?, duration: Double, curve: UInt) {
+        keyboardFrame = frame
+        guard window != nil else { return }
+        // Move with the keyboard.
+        UIView.animate(withDuration: duration, delay: 0,
+                       options: [UIView.AnimationOptions(rawValue: curve << 16), .beginFromCurrentState]) {
+            self.place()
+        }
+    }
+
+    override func layoutSubviews() {
+        super.layoutSubviews()
+        place()
+    }
+
+    /// How much of this view's bottom the keyboard covers.
+    private var keyboardOverlap: CGFloat {
+        guard let keyboardFrame, let window, bounds.height > 0 else { return 0 }
+        let top = convert(keyboardFrame, from: window.screen.coordinateSpace).minY
+        return min(max(bounds.maxY - top, 0), bounds.height)
+    }
+
+    private func place() {
+        let overlap = keyboardOverlap
+        // The slide is decided when the keyboard or the view changes, not at every touch:
+        // the desktop must not move under a finger.
+        let key = CGRect(x: overlap, y: 0, width: bounds.width, height: bounds.height)
+        if key != slideKey {
+            slideKey = key
+            slide = CGFloat(KeyboardSlide.amount(viewHeight: Double(bounds.height), overlap: Double(overlap),
+                                                 interestY: desktop.pointOfInterestY(viewSize: bounds.size)))
+        }
+        desktop.bounds = CGRect(origin: .zero, size: bounds.size)
+        desktop.center = CGPoint(x: bounds.midX, y: bounds.midY - slide)
+        let logKey = CGRect(x: overlap, y: slide, width: bounds.width, height: bounds.height)
+        if logKey != loggedKey, desktop.logLayout(keyboardOverlap: overlap, slide: slide) { loggedKey = logKey }
+    }
 }
 
 /// Shows the desktop image as its layer contents and turns touches into mouse input:
@@ -198,7 +270,9 @@ final class WineDesktopUIView: UIView {
     static let toggleKeyboard = Notification.Name("WineDesktopUIView.toggleKeyboard")
     /// The on-screen keyboard (DesktopKeyboard.swift).
     let keyboard = DesktopKeyboard()
-    private var loggedSize = CGSize.zero
+    /// The last place a pointer event went, as a desktop pixel row (it stays right through a
+    /// rotation): what has to stay in view when the keyboard comes up.
+    private var pointOfInterestDesktopY: Int32?
 
     private var primaryTouch: UITouch?
     private var touchStart = CGPoint.zero
@@ -250,21 +324,32 @@ final class WineDesktopUIView: UIView {
         super.layoutSubviews()
         if bounds.width > 0, bounds.height > 0 { onLayout?(bounds.size) }
         updateFilters()
-        logLayout()
     }
 
-    /// One line per size change of a running desktop (the keyboard coming and going, a
-    /// rotation): where the image is drawn, for checks without a person at the phone.
-    private func logLayout() {
+    /// One line per change of a running desktop's place (the keyboard coming and going, a
+    /// rotation): where the image is drawn and how far it is slid up, for checks without a
+    /// person at the phone. Called by DesktopContainerView; false if there is no desktop yet.
+    func logLayout(keyboardOverlap: CGFloat, slide: CGFloat) -> Bool {
         let size = wi_display_size()
-        guard bounds.size != loggedSize, wi_display_running(), size.width > 0, size.height > 0,
-              bounds.width > 0, bounds.height > 0 else { return }
-        loggedSize = bounds.size
+        guard wi_display_running(), size.width > 0, size.height > 0, bounds.width > 0, bounds.height > 0 else { return false }
         let fit = min(bounds.width / size.width, bounds.height / size.height)
-        DiagnosticReport.log(String(format: "desktop: view %.0fx%.0f pt, keyboard %@, %dx%d image drawn %.0fx%.0f pt at %.0f,%.0f",
-                                    bounds.width, bounds.height, keyboard.isShown ? "up" : "down",
+        let interest = pointOfInterestY(viewSize: bounds.size).map { String(format: "%.0f", $0) } ?? "none"
+        DiagnosticReport.log(String(format: "desktop: view %.0fx%.0f pt, keyboard %@, %dx%d image drawn %.0fx%.0f pt at %.0f,%.0f, "
+                                        + "slid up %.0f pt (keyboard covers %.0f pt, point of interest y %@)",
+                                    bounds.width, bounds.height, keyboardOverlap > 0 ? "up" : "down",
                                     Int(size.width), Int(size.height), size.width * fit, size.height * fit,
-                                    (bounds.width - size.width * fit) / 2, (bounds.height - size.height * fit) / 2))
+                                    (bounds.width - size.width * fit) / 2, (bounds.height - size.height * fit) / 2,
+                                    slide, keyboardOverlap, interest))
+        return true
+    }
+
+    /// Where the last pointer event went, from the top of a view of that size (the inverse
+    /// of desktopPoint). nil before the first one.
+    func pointOfInterestY(viewSize: CGSize) -> Double? {
+        let size = wi_display_size()
+        guard let row = pointOfInterestDesktopY, size.width > 0, size.height > 0, viewSize.width > 0, viewSize.height > 0 else { return nil }
+        let fit = min(viewSize.width / size.width, viewSize.height / size.height)
+        return Double((viewSize.height - size.height * fit) / 2 + min(max(CGFloat(row), 0), size.height) * fit)
     }
 
     /// A desktop shown at a whole number of screen pixels per Windows pixel stays crisp with
@@ -318,6 +403,7 @@ final class WineDesktopUIView: UIView {
     }
 
     func sendPointer(desktopX x: Int32, desktopY y: Int32, _ flags: Int32, wheel: Int32 = 0) {
+        pointOfInterestDesktopY = y      // touches and -wine-tap alike
         wi_display_pointer(x, y, UInt32(flags), wheel)
     }
 
