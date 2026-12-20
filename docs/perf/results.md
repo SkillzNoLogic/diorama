@@ -123,6 +123,20 @@ open and untouched from 6 s to 41 s:
 
 Nothing spins: the display is only composed when a window changes.
 
+## Notepad++ opening a 2 MB C file: three ways to run it (2026-12-21)
+
+`-run-args=D:\big-test.c` (20,000 lines), 1206 x 2334, from the hook's status lines 6 s after the
+start (file loaded and coloured in all three):
+
+| Build and mode | CPU time by 6 s | Memory (iOS footprint) | Left before iOS would end the app |
+|---|---|---|---|
+| x64, no JIT (Box64 interpreter) | 4.87 s | 204 MB | 5940 MB |
+| x64, JIT (Box64 dynarec) | 1.87 s | 308 MB (24 MB of it code cache) | 5836 MB |
+| ARM64, JIT (native code, fault port) | 1.40 s | 199 MB | 5945 MB |
+
+Memory is no concern on this phone (about 6.1 GB allowed). With JIT on, the ARM64 build of a
+program is the one to pick when there is one.
+
 ## JIT code cache (docs/perf/jit-pool.md)
 
 | | Before | Now |

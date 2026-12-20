@@ -1,4 +1,5 @@
 import Foundation
+import os
 
 /// Launch arguments that do, from the Mac, what a person does in the bottle UI: import a
 /// program into a bottle and run it. Everything goes through the same code as the UI
@@ -37,6 +38,18 @@ enum RunHook {
     }
 
     private static func log(_ s: String) { DiagnosticReport.log(s) }
+
+    /// What iOS counts against the app's memory limit (phys_footprint), in MB.
+    private static func footprintMB() -> Double {
+        var info = task_vm_info_data_t()
+        var count = mach_msg_type_number_t(MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size)
+        let kr = withUnsafeMutablePointer(to: &info) {
+            $0.withMemoryRebound(to: integer_t.self, capacity: Int(count)) {
+                task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+            }
+        }
+        return kr == KERN_SUCCESS ? Double(info.phys_footprint) / 1_048_576 : 0
+    }
 
     /// CPU time the whole app has used so far (user + system, all threads): two "still running"
     /// lines give the load of a program that sits idle.
@@ -204,7 +217,9 @@ enum RunHook {
                 log(String(format: "run: Wine is running, desktop %dx%d, %.1f s after the start", Int(size.width), Int(size.height),
                            Date().timeIntervalSince(start)))
             } else if announced {
-                log(String(format: "run: still running after %.0f s, cpu %.2f s", Date().timeIntervalSince(start), Self.cpuSeconds()))
+                log(String(format: "run: still running after %.0f s, cpu %.2f s, memory %.0f MB (%.0f MB more before iOS ends the app)",
+                           Date().timeIntervalSince(start), Self.cpuSeconds(), Self.footprintMB(),
+                           Double(os_proc_available_memory()) / 1_048_576))
             }
         }
         log("RESULT run: still running after \(Int(timeout)) s (-wine-timeout); the hook stops watching")
