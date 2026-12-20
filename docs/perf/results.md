@@ -111,6 +111,18 @@ Checked after the change, debugger attached: crash tests (null and SEH, x64 and 
 before, the CPU benchmark is unchanged (46 % of native, 0 mismatches, no faults at all), x64
 Notepad++ starts in 1.19 s and takes typed text. With no debugger nothing changes (not installed).
 
+## CPU use of an idle program (2026-12-21, no debugger, 1206 x 2334)
+
+From the hook's `run: still running after N s, cpu X s` lines (whole app, all threads), window
+open and untouched from 6 s to 41 s:
+
+| Program | CPU time by 6 s | CPU while idle |
+|---|---|---|
+| Notepad++ x64 (Box64 interpreter) | 1.13 s | 3.1 % of one core (1.07 s in 35 s) |
+| Wine Notepad (native) | 0.46 s | 1.8 % of one core (0.62 s in 35 s) |
+
+Nothing spins: the display is only composed when a window changes.
+
 ## JIT code cache (docs/perf/jit-pool.md)
 
 | | Before | Now |

@@ -38,6 +38,15 @@ enum RunHook {
 
     private static func log(_ s: String) { DiagnosticReport.log(s) }
 
+    /// CPU time the whole app has used so far (user + system, all threads): two "still running"
+    /// lines give the load of a program that sits idle.
+    private static func cpuSeconds() -> Double {
+        var usage = rusage()
+        guard getrusage(RUSAGE_SELF, &usage) == 0 else { return 0 }
+        func seconds(_ t: timeval) -> Double { Double(t.tv_sec) + Double(t.tv_usec) / 1_000_000 }
+        return seconds(usage.ru_utime) + seconds(usage.ru_stime)
+    }
+
     private static func onMain<T: Sendable>(_ body: @MainActor () -> T) -> T {
         DispatchQueue.main.sync { MainActor.assumeIsolated { body() } }
     }
@@ -195,7 +204,7 @@ enum RunHook {
                 log(String(format: "run: Wine is running, desktop %dx%d, %.1f s after the start", Int(size.width), Int(size.height),
                            Date().timeIntervalSince(start)))
             } else if announced {
-                log(String(format: "run: still running after %.0f s", Date().timeIntervalSince(start)))
+                log(String(format: "run: still running after %.0f s, cpu %.2f s", Date().timeIntervalSince(start), Self.cpuSeconds()))
             }
         }
         log("RESULT run: still running after \(Int(timeout)) s (-wine-timeout); the hook stops watching")
