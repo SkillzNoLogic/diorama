@@ -13,8 +13,9 @@ The stub keeps what code outside the loader looks at:
   * Machine, Characteristics, Subsystem, image/OS versions, ImageBase, SizeOfImage;
   * the .rsrc section at its original RVA (version info, icons, manifests), so
     GetFileVersionInfo() and LoadLibraryEx(AS_DATAFILE) still work;
-  * the export directory name only matters if it differs from the file name; such
-    files are left as full copies.
+  * the export directory name, when it differs from the file name (winsxs
+    comctl32.dll exports as comctl32_v6.dll; the server passes that name to the
+    builtin lookup), in a tiny .edata section.
 It has no code (SizeOfCode = 0, no entry point, no executable section), so the server
 reports ImageContainsCode = FALSE and ntdll's is_valid_binary() accepts it from any
 process machine (ARM64 or ARM64EC/x64).
@@ -79,10 +80,11 @@ def convert(path):
     ndirs = struct.unpack_from("<I", data, opt + 108)[0]
     dirs = [struct.unpack_from("<II", data, opt + 112 + 8 * i) for i in range(ndirs)]
     exp_rva = dirs[0][0] if ndirs > 0 else 0
+    keep_name = None
     if exp_rva:
         en = export_name(data, secs, exp_rva)
         if en and en.lower() != os.path.basename(path).lower():
-            return ("kept", en)
+            keep_name = en  # the server reads it to pick the builtin (e.g. comctl32_v6.dll)
     res_rva, res_size = dirs[2] if ndirs > 2 else (0, 0)
     rsrc = None
     if res_rva:
@@ -93,7 +95,7 @@ def convert(path):
 
     # --- build the stub ---
     new_lfanew = align(0x40 + len(PLACEHOLDER), 16)
-    nsec_new = 1 if rsrc else 0
+    nsec_new = (1 if rsrc else 0) + (1 if keep_name else 0)
     hdr_size = new_lfanew + 24 + 240 + 40 * nsec_new
     size_of_headers = align(hdr_size, FILE_ALIGN)
     out = bytearray(size_of_headers)
@@ -128,6 +130,23 @@ def convert(path):
         struct.pack_into("<I", out, s + 36, IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ)
         out += blob
         out += bytes(align(len(out), FILE_ALIGN) - len(out))
+    if keep_name:
+        # minimal export directory holding only the name, in a new section after the image
+        sect_align = struct.unpack_from("<I", out, o + 32)[0]
+        size_of_image = struct.unpack_from("<I", out, o + 56)[0]
+        va = align(size_of_image, sect_align)
+        name_b = keep_name.encode("ascii") + b"\0"
+        edata = bytearray(40) + name_b
+        struct.pack_into("<I", edata, 12, va + 40)     # Name
+        struct.pack_into("<I", edata, 16, 1)           # Base
+        s = o + 240 + (40 if rsrc else 0)
+        out[s:s + 8] = b".edata\0\0"
+        struct.pack_into("<IIII", out, s + 8, len(edata), va, align(len(edata), FILE_ALIGN), len(out))
+        struct.pack_into("<I", out, s + 36, IMAGE_SCN_CNT_INITIALIZED_DATA | IMAGE_SCN_MEM_READ)
+        struct.pack_into("<II", out, o + 112, va, len(edata))         # EXPORT directory
+        struct.pack_into("<I", out, o + 56, align(va + len(edata), sect_align))  # SizeOfImage
+        out += edata
+        out += bytes(align(len(out), FILE_ALIGN) - len(out))
     with open(path, "wb") as f:
         f.write(out)
     return ("stub", hashlib.sha256(data).hexdigest()[:16], len(data), len(out))
@@ -144,9 +163,6 @@ def main():
                 r = convert(p)
                 rel = os.path.relpath(p, top)
                 if r is None:
-                    continue
-                if r[0] == "kept":
-                    print(f"kept\t{rel}\texport-name={r[1]}")
                     continue
                 _, sha, before, after = r
                 total_before += before

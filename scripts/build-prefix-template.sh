@@ -145,10 +145,6 @@ MANIFEST="${WORK}/manifest.txt"
 if [[ ${FULL_DLLS} -eq 0 ]]; then
   log "replacing builtin copies with placeholders"
   python3 -I "${HERE}/mkplaceholder.py" "${P}/drive_c" >> "${MANIFEST}"
-  # Files kept whole (export name != file name, e.g. winsxs comctl32 v6): drop their DWARF.
-  grep '^kept' "${MANIFEST}" | cut -f2 | while read -r f; do
-    llvm-strip --strip-debug "${P}/drive_c/${f}" 2>/dev/null || "${MINGW}/bin/aarch64-w64-mingw32-strip" --strip-debug "${P}/drive_c/${f}"
-  done
 else
   log "stripping DWARF from the full builtin copies"
   find "${P}/drive_c" -type f \( -iname '*.dll' -o -iname '*.exe' -o -iname '*.sys' -o -iname '*.drv' -o -iname '*.cpl' -o -iname '*.ocx' -o -iname '*.acm' -o -iname '*.ax' -o -iname '*.tlb' \) \
@@ -162,6 +158,6 @@ mv "${P}" "${OUT}"
 cp "${MANIFEST}" "${OUT}.manifest"
 # Deterministic order; keep the dosdevices/c: symlink.
 (cd "$(dirname "${OUT}")" && find "$(basename "${OUT}")" -print | LC_ALL=C sort > "${WORK}/filelist" &&
-  tar -c -n -f - -T "${WORK}/filelist" | zstd -q -19 -T4 -o "${OUT}.tar.zst")
+  tar -c -n --uid 0 --gid 0 --uname root --gname wheel -f - -T "${WORK}/filelist" | zstd -q -19 -T4 -o "${OUT}.tar.zst")
 du -sh "${OUT}" "${OUT}.tar.zst"
 echo "ok: ${OUT}"

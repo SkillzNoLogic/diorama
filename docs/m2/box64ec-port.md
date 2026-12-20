@@ -30,6 +30,8 @@ Doing the port on the old tag would have meant redoing it. The stock build at th
 | 0004 | Box64EC: 4 KB guest protections on 16 KB host pages | Notify hooks → `memprot_guest`, per-4 KB host protection, unknown pages queried from Wine (§4) |
 | 0005 | Box64EC: Redirect guest KUSER_SHARED_DATA accesses | `src/include/winios_usd.h`; interpreter, dynarec constants, JIT fault fallback, write-fault address fixup (§9) |
 | 0006 | Box64EC: Link with 16 KB section alignment | `--section-alignment 0x4000` under `WINIOS` (§9.4) |
+| 0007 | Don't read CTR_EL0 in ClearCache on iOS | Darwin traps EL0 `mrs ctr_el0` (SIGILL); fixed 64-byte lines, always clean+invalidate. Found on device (`x64-bringup.md` §2) |
+| 0008 | Box64EC: Log the native fault that cancels a FillBlock | code / PC (+ box64ec RVA) / access info / LR of the fault behind "FillBlock … triggered a segfault" |
 
 Build switch: `WINIOS_DUALMAP=1` (default) → CMake `-DWINIOS=ON` → defines `WINIOS`, `BOX64_JIT_DUALMAP` and
 `WINIOS_TEB_TSD_SLOT` (read from `shared/winios_teb.h`, currently **6**; `WINIOS_TEB_TSD_SLOT=n` overrides it)

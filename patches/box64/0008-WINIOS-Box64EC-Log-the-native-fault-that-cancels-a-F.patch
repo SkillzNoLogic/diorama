@@ -1,0 +1,41 @@
+From 3ab9d6b7fcd06764bbaba995e997b34551bf4e2a Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 16:05:19 +1100
+Subject: [PATCH 8/8] [WINIOS] Box64EC: Log the native fault that cancels a
+ FillBlock
+
+"FillBlock ... triggered a segfault" didn't say what faulted. Log the
+exception code, PC (also as a box64ec RVA, for llvm-symbolizer), access
+info and LR when ResetToConsistentState sends a fault back into
+FillBlock.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ wine/box64ec/box64ec_exception.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/wine/box64ec/box64ec_exception.c b/wine/box64ec/box64ec_exception.c
+index 7bc3580..69f1081 100644
+--- a/wine/box64ec/box64ec_exception.c
++++ b/wine/box64ec/box64ec_exception.c
+@@ -417,8 +417,16 @@ void WINAPI ResetToConsistentState(EXCEPTION_RECORD* record, CONTEXT* context,
+     /* FillBlock64 can read past the guest code it was given: as the Linux
+      * signal handler does, go back into it to cut the block short. */
+     if (fillblock_active && current_helper &&
+-        (uintptr_t)my_context->mutex_dyndump.OwningThread == (uintptr_t)GetTID())
++        (uintptr_t)my_context->mutex_dyndump.OwningThread == (uintptr_t)GetTID()) {
++        extern IMAGE_DOS_HEADER __ImageBase;
++        printf_log(LOG_INFO, "FillBlock fault: code %08lx pc %p (box64ec+0x%llx) info %llx %llx lr %p\n",
++                   (unsigned long)record->ExceptionCode, (void*)(uintptr_t)arm_context->Pc,
++                   (unsigned long long)(arm_context->Pc - (uintptr_t)&__ImageBase),
++                   (unsigned long long)(record->NumberParameters > 0 ? record->ExceptionInformation[0] : 0),
++                   (unsigned long long)(record->NumberParameters > 1 ? record->ExceptionInformation[1] : 0),
++                   (void*)(uintptr_t)arm_context->Lr);
+         cancelFillBlock();
++    }
+     /* In JIT code the guest registers are in the JIT map, and the deferred flags and
+      * cached SIMD registers are described by the block. */
+     dynablock_t* db = area->InSimulation ? find_jit_block(arm_context->Pc) : NULL;
+-- 
+2.54.0 (Apple Git-157)
+

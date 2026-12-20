@@ -1,0 +1,44 @@
+From 5a466a888b2a716cae3c0875fd73414985ec6d0c Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 16:05:19 +1100
+Subject: [PATCH 7/8] [WINIOS] Don't read CTR_EL0 in ClearCache on iOS
+
+Darwin traps EL0 reads of CTR_EL0: the first dynarec block raised
+STATUS_ILLEGAL_INSTRUCTION inside ClearCache (fill_block_metadata), which
+FillBlock treated as a guest code fault, truncating every block down to
+nothing; the guest then got an illegal-instruction exception and Wine
+died with a stack overflow in nested exception dispatch.
+
+Assume 64-byte D/I cache lines (Apple A-series: 64, M-series: 128; a
+smaller stride is still correct) and no IDC/DIC, so ClearCache always
+cleans the D-cache and invalidates the I-cache.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/dynarec/dynarec_native.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/dynarec/dynarec_native.c b/src/dynarec/dynarec_native.c
+index 9dd3422..bc9218e 100644
+--- a/src/dynarec/dynarec_native.c
++++ b/src/dynarec/dynarec_native.c
+@@ -385,8 +385,16 @@ void ClearCache(void* start, size_t len)
+     uintptr_t xend = (uintptr_t)start + len + 1;
+     // Cache Type Info. Only grab the info once
+     static uint64_t ctr_el0 = 0;
++#ifdef WINIOS
++    // Darwin traps EL0 reads of CTR_EL0 (SIGILL). Apple cores have 64-byte (A-series) or
++    // 128-byte (M-series) lines and neither IDC nor DIC: assume 64-byte lines (a smaller
++    // stride than the real line size is still correct) and always clean + invalidate.
++    if (ctr_el0 == 0)
++        ctr_el0 = (4ull << 16) | 4ull;  // DminLine = IminLine = 4 (64 bytes), IDC = DIC = 0
++#else
+     if (ctr_el0 == 0)
+         __asm __volatile("mrs %0, ctr_el0" : "=r"(ctr_el0));
++#endif
+     const int ctr_el0_idc = (ctr_el0>>28)&1;    // 0: datacache needs to be cleaned too, 1: no need
+     const int ctr_el0_dic = (ctr_el0>>29)&1;    // 0: instruction cache needs to be cleaned, 1: no need
+     const uintptr_t dcache_line_size = 4 << ((ctr_el0 >> 16) & 15);
+-- 
+2.54.0 (Apple Git-157)
+

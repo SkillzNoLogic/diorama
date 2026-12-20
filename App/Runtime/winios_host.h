@@ -49,7 +49,8 @@
 extern "C" {
 #endif
 
-#define WINIOS_HOST_HOOKS_VERSION 1
+#define WINIOS_HOST_HOOKS_VERSION 2
+#define WINIOS_HOST_HOOKS_V1_SIZE offsetof( struct winios_host_hooks, exec_address_limit )
 
 /* jit_alloc results */
 #define WINIOS_JIT_OK          0  /* *rx and *rw are set */
@@ -65,7 +66,8 @@ extern "C" {
 struct winios_host_hooks
 {
     /* sizeof(struct winios_host_hooks) as compiled by the app, and
-     * WINIOS_HOST_HOOKS_VERSION. ntdll copies the table; the app may free it. */
+     * WINIOS_HOST_HOOKS_VERSION. ntdll copies the table; the app may free it.
+     * Version 1 tables (size WINIOS_HOST_HOOKS_V1_SIZE) are still accepted. */
     unsigned int size;
     unsigned int version;
 
@@ -76,16 +78,18 @@ struct winios_host_hooks
      * (PROT_NONE, r-- or rw-) and host-page aligned. Existing contents MUST be
      * preserved (pages already touched are moved aside and copied back through
      * the alias; untouched pages are simply primed). On return the range is r-x.
-     * Returns NULL on failure (no debugger, detached, address >= 64 GB, ...).
-     * ntdll writes through the alias, calls jit_flush(addr, len), then always
-     * calls jit_release_alias(addr) before it returns to its caller. ntdll may
-     * later unmap or replace the r-x pages without telling the app, and may call
-     * this again for an overlapping range: the app must not keep per-range state
-     * beyond the alias. */
+     * Returns NULL on failure (no debugger, detached, address beyond
+     * exec_address_limit, ...). ntdll writes through the alias and calls
+     * jit_flush(addr, len). It keeps the alias for as long as the pages stay
+     * primed (stores to writable 4 KB pages sharing a host page with code are
+     * emulated through it), and calls jit_release_alias(addr) right before it
+     * unmaps the r-x pages. It may then call this again for an overlapping
+     * range. */
     void *(*jit_make_executable_at)( void *addr, size_t len );
 
-    /* Drop the RW alias made by jit_make_executable_at(addr, ...); the r-x pages
-     * stay (wi_jit_release_alias). Returns nonzero on success. */
+    /* Drop the RW alias made by jit_make_executable_at(addr, ...) (same addr);
+     * ntdll unmaps the r-x pages itself afterwards (wi_jit_release_alias).
+     * Returns nonzero on success. */
     int (*jit_release_alias)( void *addr );
 
     /* Make code written through an RW alias visible to instruction fetch at the
@@ -123,6 +127,16 @@ struct winios_host_hooks
     /* Last error text of the calling thread's failed jit_* call, for logs
      * (wi_jit_error). NULL: no detail. */
     const char *(*jit_error)( void );
+
+    /* ---- version 2 ---- */
+
+    /* Exclusive upper bound of the addresses jit_make_executable_at can prime.
+     * ntdll places native images and native executable memory below it, and
+     * keeps other memory (x86-64 images, heaps, stacks) above it when the
+     * address space allows, so the primeable range isn't used up by data.
+     * 0: 0x10_0000_0000 (64 GB; StikDebug's universal.js encodes addresses with
+     * 36 bits). (size_t)-1: no limit (e.g. WiniOS's own lldb server). */
+    size_t exec_address_limit;
 };
 
 /* Exported by ntdll.so. Call once, after dlopen("ntdll.so") and before

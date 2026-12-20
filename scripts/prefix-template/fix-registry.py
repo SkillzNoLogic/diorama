@@ -149,6 +149,8 @@ if find(blocks, VE) < 0:
                  ("LOCALAPPDATA", profile + "\\AppData\\Local"), ("SESSIONNAME", "Console"),
                  ("USERNAME", user), ("USERPROFILE", profile)]:
         set_value(blocks, VE, n, sz(v), "wineboot per-boot key; never created on iOS")
+set_value(blocks, "Software\\\\Wine\\\\DllOverrides", "winemenubuilder.exe", sz(""),
+          "disabled: shell32 spawns it whenever a shortcut / file association is written")
 set_value(blocks, VE, "LOGONSERVER", sz("\\\\" + computer), "was the Mac's host name")
 set_value(blocks, VE, "USERDOMAIN", sz(computer), "was the Mac's host name")
 save("user.reg", head, blocks)

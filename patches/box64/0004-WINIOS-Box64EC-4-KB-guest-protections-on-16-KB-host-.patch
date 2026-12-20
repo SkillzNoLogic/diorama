@@ -1,7 +1,7 @@
 From 841d66ab8822656df95b55094814a248adda407f Mon Sep 17 00:00:00 2001
 From: SkillzNoLogic <ar.filmstudios85@gmail.com>
 Date: Sun, 20 Dec 2026 15:07:55 +1100
-Subject: [PATCH 4/6] [WINIOS] Box64EC: 4 KB guest protections on 16 KB host
+Subject: [PATCH 4/8] [WINIOS] Box64EC: 4 KB guest protections on 16 KB host
  pages
 
 With box64_pagesize now the real host page size, Box64's existing mixed-page

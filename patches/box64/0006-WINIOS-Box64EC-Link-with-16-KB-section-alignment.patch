@@ -1,7 +1,7 @@
 From 3d8f5ba8d2c3ca58a3340223b149a44267abad1f Mon Sep 17 00:00:00 2001
 From: SkillzNoLogic <ar.filmstudios85@gmail.com>
 Date: Sun, 20 Dec 2026 15:53:45 +1100
-Subject: [PATCH 6/6] [WINIOS] Box64EC: Link with 16 KB section alignment
+Subject: [PATCH 6/8] [WINIOS] Box64EC: Link with 16 KB section alignment
 
 iOS pages are 16 KB. With the default 4 KB alignment, the end of .text and
 the start of .rdata (which holds the IAT) share a host page. Wine makes code

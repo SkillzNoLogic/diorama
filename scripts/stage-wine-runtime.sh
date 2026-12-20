@@ -2,7 +2,13 @@
 # Collects what the app needs from the iOS Wine build into build/wine-runtime/, which
 # project.yml bundles (every entry optional: the app builds without it).
 #
-#   scripts/stage-wine-runtime.sh [--no-strip] [--min-nls] [--dlls "a.dll b.dll"]
+#   scripts/stage-wine-runtime.sh [--no-strip] [--min-nls] [--dlls "a.dll b.dll"] [--x64]
+#                                 [--no-prefix-template]
+#
+#   --x64: also stage x86-64 emulation: Box64's box64ec.dll ($BOX64EC, default
+#          vendor/box64-build-ios/arm64ec/box64ec.dll) as aarch64-windows/xtajit64.dll (the
+#          ARM64EC emulator DLL Wine loads), plus tests/hello-x86_64.exe and hello-arm64ec.exe.
+#   --no-prefix-template: don't bundle build/prefix-template even if it exists.
 #
 # Layout (mirrors an installed Wine, because ntdll.so derives every other path from its
 # own location: dll_dir = dirname(ntdll.so) minus "/aarch64-unix", data_dir =
@@ -30,7 +36,8 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WB="${WINE_BUILD:-$ROOT/build/wine-ios}"
 OUT="$ROOT/build/wine-runtime"
 NTDLL_BRANCH="${NTDLL_BRANCH:-winios/m2-integrate}"
-STRIP=1; ALL_NLS=1
+STRIP=1; ALL_NLS=1; X64=0; PREFIX_TEMPLATE=1
+BOX64EC="${BOX64EC:-$ROOT/vendor/box64-build-ios/arm64ec/box64ec.dll}"
 # Minimal set for an ARM64 console hello.exe (transitive imports + what ntdll loads
 # itself): ntdll + apisetschema (loaded by ntdll.so), kernel32 + kernelbase (process
 # init), ucrtbase (api-ms-win-crt-* via apisetschema). Extend as +loaddll shows more.
@@ -41,6 +48,8 @@ while [ $# -gt 0 ]; do
     --min-nls) ALL_NLS=0 ;;
     --all-nls) ALL_NLS=1 ;;
     --dlls) DLLS="$DLLS $2"; shift ;;
+    --x64) X64=1 ;;
+    --no-prefix-template) PREFIX_TEMPLATE=0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
   shift
@@ -169,7 +178,16 @@ HELLO="$ROOT/tests/pe-hello/build/hello-aarch64.exe"
 # 16 KB host page, which ntdll can't make both writable and executable (first-device-run.md).
 "$LLVM/aarch64-w64-mingw32-clang" -O2 -Wl,--section-alignment,0x10000 \
   -o "$OUT/tests/hello-aarch64-64k.exe" "$ROOT/tests/pe-hello/hello.c"
-if [ -d "$ROOT/build/prefix-template/drive_c" ]; then
+if [ $X64 = 1 ]; then
+  [ -f "$BOX64EC" ] || { echo "--x64: no $BOX64EC (scripts/build-box64-ios.sh)" >&2; exit 1; }
+  # Not stripped: box64ec's symbols make Wine/lldb backtraces readable (size: ~17 MB).
+  cp "$BOX64EC" "$OUT/wine/lib/wine/aarch64-windows/xtajit64.dll"
+  echo "x64: $BOX64EC ($(git -C "$ROOT/vendor/box64" rev-parse --short HEAD 2>/dev/null)) -> xtajit64.dll" >> "$MAN"
+  for t in hello-x86_64.exe hello-arm64ec.exe; do
+    [ -f "$ROOT/tests/pe-hello/build/$t" ] && cp "$ROOT/tests/pe-hello/build/$t" "$OUT/tests/"
+  done
+fi
+if [ $PREFIX_TEMPLATE = 1 ] && [ -d "$ROOT/build/prefix-template/drive_c" ]; then
   cp -R "$ROOT/build/prefix-template" "$OUT/prefix-template"
   echo "prefix template: build/prefix-template" >> "$MAN"
 fi

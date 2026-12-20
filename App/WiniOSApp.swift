@@ -33,6 +33,8 @@ struct WiniOSApp: App {
 ///                        Options: -winedebug=<channels>  -wine-server-debug=<n>
 ///                        -wine-jit=none|detach|attached  -wine-jit-mb=<n>  -wine-fresh (new prefix)
 ///                        -wine-exe=<file in wine/tests/>  -wine-timeout=<s> (how long to wait for the program, default 90)
+///                        -wine-env=K=V (repeatable): set an environment variable for Wine and the
+///                        Windows program (e.g. -wine-env=BOX64_DYNAREC=0 -wine-env=BOX64_LOG=2)
 ///   -selftest-stop       raise SIGSTOP when finished, handing control back to lldb
 ///                        (skipped if the debugger already detached, e.g. after wi_jit_detach)
 enum DiagnosticReport {
@@ -119,6 +121,13 @@ enum DiagnosticReport {
         if let mb = arg("wine-jit-mb").flatMap(Int.init) { o.jit_reserve = mb << 20 }
         o.server_debug = Int32(arg("wine-server-debug").flatMap(Int.init) ?? 0)
         let debug = arg("winedebug") ?? "err+all,warn+all,+loaddll,+module,+process"
+        // Unix env is inherited by the Windows process environment (and read by box64ec).
+        for kv in args where kv.hasPrefix("-wine-env=") {
+            let pair = kv.dropFirst("-wine-env=".count)
+            guard let eq = pair.firstIndex(of: "=") else { continue }
+            setenv(String(pair[..<eq]), String(pair[pair.index(after: eq)...]), 1)
+            log("wine: env \(pair)")
+        }
         let rc = wineLog.withCString { lp in
             debug.withCString { dbg in
                 o.log_path = lp

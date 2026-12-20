@@ -30,4 +30,6 @@ Run: `scripts/build-inproc-device-test.sh` then `device-jit-test.sh … --no-deb
 - 🟡 **x64 `hello-x86_64.exe`** with box64ec.dll bundled as `system32/xtajit64.dll`:
   ARM64EC mode engages; `xtajit64.dll` loads at 0x118D20000; hello.exe + kernelbase/kernel32/ucrtbase load;
   then `virtual_setup_exception stack overflow 1632 bytes addr 0x118c0cff8` (inside ntdll.dll) ~5 s in.
-  Log: `docs/m2/x64-first-run.log`. Being debugged by agent x64-Bringup.
+  Log: `docs/m2/x64-first-run.log`.
+- ✅ **x64 `hello-x86_64.exe` prints `hello from x86_64`** (interpreter and dynarec; box64 patch 0007:
+  `mrs CTR_EL0` traps on iOS, so the dynarec's first `ClearCache` raised SIGILL). Details: `docs/m2/x64-bringup.md`.

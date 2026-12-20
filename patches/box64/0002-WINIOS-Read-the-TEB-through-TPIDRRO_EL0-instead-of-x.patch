@@ -1,7 +1,7 @@
 From 997c9a39630d862622bfc2fb1ea2bd5462c7e996 Mon Sep 17 00:00:00 2001
 From: SkillzNoLogic <ar.filmstudios85@gmail.com>
 Date: Sun, 20 Dec 2026 15:07:42 +1100
-Subject: [PATCH 2/6] [WINIOS] Read the TEB through TPIDRRO_EL0 instead of x18
+Subject: [PATCH 2/8] [WINIOS] Read the TEB through TPIDRRO_EL0 instead of x18
 
 iOS zeroes x18 on every kernel entry, so the Windows ARM64EC convention
 "x18 = TEB" cannot be used. The WiniOS Wine port stores each thread's TEB in

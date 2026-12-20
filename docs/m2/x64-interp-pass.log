@@ -1,0 +1,92 @@
+[winios   0.000s] launch: prefix /var/mobile/Containers/Data/Application/945A5654-CF07-402E-A86D-F8598D990F9C/Documents/wine-hello-prefix, program C:\hello.exe (+0 args), log /var/mobile/Containers/Data/Application/945A5654-CF07-402E-A86D-F8598D990F9C/Documents/wine.log
+[winios   1.908s] jit: 32 MB code cache primed in 1.86 s (server ext 1)
+[winios   1.967s] ntdll.so loaded from /private/var/containers/Bundle/Application/8D2F35CA-DD2A-404A-A297-11F2A643561C/WiniOS.app/wine/lib/wine/aarch64-unix/ntdll.so
+[winios   1.967s] hooks: installed (version 2)
+[winios   1.968s] env: WINEPREFIX=/var/mobile/Containers/Data/Application/945A5654-CF07-402E-A86D-F8598D990F9C/Documents/wine-hello-prefix WINEDEBUG=+loaddll,+seh,err LANG=en_US.UTF-8 HOME=/private/var/mobile/Containers/Data/Application/945A5654-CF07-402E-A86D-F8598D990F9C
+[winios   2.040s] wineserver: running in-process, client fd 3, WINESERVERSOCKET=3 WINESERVERMACHPORT=13859
+[winios   2.040s] vm (before __wine_main): min_address 0x102acc000 max_address 0x8000000000, footprint 50 MB
+[winios   2.041s] vm   0x001037e4000-0x001077e8000      64 MB prot 3/3
+[winios   2.042s] vm   0x0010b400000-0x00111b40000     103 MB prot 1/3
+[winios   2.054s] vm   0x0016d234000-0x0016d238000       0 MB prot 0/7
+[winios   2.054s] vm   0x0016d238000-0x0016d334000       0 MB prot 3/7
+[winios   2.054s] vm   0x0016d334000-0x0016d338000       0 MB prot 0/7
+[winios   2.054s] vm   0x0016d338000-0x0016d3c0000       0 MB prot 3/7
+[winios   2.054s] vm   0x0016d3c0000-0x0016d3c4000       0 MB prot 0/7
+[winios   2.054s] vm   0x0016d3c4000-0x0016d44c000       0 MB prot 3/7
+[winios   2.054s] vm   0x0016d44c000-0x0016d450000       0 MB prot 0/7
+[winios   2.054s] vm   0x0016d450000-0x0016d4d8000       0 MB prot 3/7
+[winios   2.054s] vm   0x0016d4d8000-0x0016d4dc000       0 MB prot 0/7
+[winios   2.054s] vm   0x0016d4dc000-0x0016d564000       0 MB prot 3/7
+[winios   2.054s] vm   0x0016d564000-0x0016d568000       0 MB prot 0/7
+[winios   2.054s] vm   0x0016d568000-0x0016d5f0000       0 MB prot 3/7
+[winios   2.054s] vm   0x0016d5f0000-0x0016d5f4000       0 MB prot 0/7
+[winios   2.054s] vm   0x0016d5f4000-0x0016d67c000       0 MB prot 3/7
+[winios   2.054s] vm   0x0016d708000-0x0016d70c000       0 MB prot 0/7
+[winios   2.054s] vm   0x0016d70c000-0x0016d794000       0 MB prot 3/7
+[winios   2.054s] vm   0x0016d794000-0x0016d798000       0 MB prot 0/7
+[winios   2.054s] vm   0x0016d798000-0x0016d820000       0 MB prot 3/7
+[winios   2.054s] vm   0x0016d820000-0x0016d824000       0 MB prot 0/7
+[winios   2.054s] vm   0x0016d824000-0x0016d8ac000       0 MB prot 3/7
+[winios   2.054s] vm   0x0016d8ac000-0x0016d8b0000       0 MB prot 0/7
+[winios   2.054s] vm   0x0016d8b0000-0x0016e0b8000       8 MB prot 3/7
+[winios   2.054s] vm   0x00180000000-0x0019a000000     416 MB prot 1/1 submap
+[winios   2.054s] vm   0x0019e000000-0x001fa000000    1472 MB prot 1/1 submap
+[winios   2.054s] vm   0x00200000000-0x00202000000      32 MB prot 1/1 submap
+[winios   2.054s] vm   0x00202000000-0x002021b0000       1 MB prot 1/1 submap
+[winios   2.054s] vm   0x002021b0000-0x002021d4000       0 MB prot 1/3
+[winios   2.055s] vm   0x002021d4000-0x00204408000      34 MB prot 3/3
+[winios   2.055s] vm   0x00204408000-0x0020b4e0000     112 MB prot 1/3
+[winios   2.055s] vm   0x0020b4e0000-0x0020c000000      11 MB prot 1/1 submap
+[winios   2.055s] vm   0x0020c000000-0x00282000000    1888 MB prot 1/1 submap
+[winios   2.055s] vm   0x00282000000-0x00283520000      21 MB prot 1/1 submap
+[winios   2.056s] vm   0x00283520000-0x0028542c000      31 MB prot 1/3
+[winios   2.056s] vm   0x0028542c000-0x00286000000      11 MB prot 1/1 submap
+[winios   2.056s] vm   0x00286000000-0x0028a000000      64 MB prot 1/1 submap
+[winios   2.056s] vm   0x0028a000000-0x0028bafc000      26 MB prot 1/1 submap
+[winios   2.056s] vm   0x0028bafc000-0x0028bb00000       0 MB prot 1/3
+[winios   2.056s] vm   0x0028bb00000-0x0028d53c000      26 MB prot 3/3
+[winios   2.056s] vm   0x0028d53c000-0x0029308c000      91 MB prot 1/3
+[winios   2.056s] vm   0x0029308c000-0x00294000000      15 MB prot 1/1 submap
+[winios   2.056s] vm   0x00294000000-0x002da000000    1120 MB prot 1/1 submap
+[winios   2.056s] vm   0x002da000000-0x002da81c000       8 MB prot 1/1 submap
+[winios   2.056s] vm   0x002da81c000-0x002da820000       0 MB prot 5/7
+[winios   2.056s] vm   0x002da820000-0x002da824000       0 MB prot 5/7
+[winios   2.056s] vm   0x002da824000-0x002dc000000      23 MB prot 1/1 submap
+[winios   2.056s] vm   0x002dc000000-0x002e2000000      96 MB prot 1/1 submap
+[winios   2.056s] vm   0x002e2000000-0x002e34d0000      20 MB prot 1/1 submap
+[winios   2.056s] vm   0x002e34d0000-0x002e5218000      29 MB prot 1/3
+[winios   2.056s] vm   0x002e5218000-0x002e6000000      13 MB prot 1/1 submap
+[winios   2.056s] vm   0x002e6000000-0x002e8000000      32 MB prot 1/1 submap
+[winios   2.056s] vm   0x002e8000000-0x002e9a6c000      26 MB prot 1/1 submap
+[winios   2.056s] vm   0x002e9a6c000-0x002e9a70000       0 MB prot 1/3
+[winios   2.057s] vm   0x002e9a70000-0x002ea994000      15 MB prot 3/3
+[winios   2.057s] vm   0x002ea994000-0x002ee110000      55 MB prot 1/3
+[winios   2.057s] vm   0x002ee110000-0x002f0000000      30 MB prot 1/1 submap
+[winios   2.057s] vm   0x002f0000000-0x00fc0000000   52480 MB prot 1/1 submap
+[winios   2.057s] vm   0x00fc0000000-0x01000000000    1024 MB prot 0/0
+[winios   2.057s] vm   0x01000000000-0x07000000000  393216 MB prot 0/0
+[winios   2.057s] vm (before __wine_main): 4246 regions
+[winios   2.057s] vm probe: vm_allocate FIXED 64 KB at 0x140000000 -> (os/kern) successful
+[winios   2.057s] vm probe: vm_allocate FIXED 64 KB at 0x7fffe0000 -> (os/kern) no space available
+[winios   2.057s] vm probe: vm_allocate FIXED 64 KB at 0x17ffe0000 -> (os/kern) successful
+[winios   2.057s] vm probe: vm_allocate FIXED 64 KB at 0xf7ffe0000 -> (os/kern) no space available
+[winios   2.057s] vm probe: vm_allocate FIXED 64 KB at 0x107ffe0000 -> (os/kern) no space available
+[winios   2.057s] vm probe: vm_allocate FIXED 64 KB at 0x707ffe0000 -> (os/kern) successful
+[winios   2.057s] vm probe: vm_allocate FIXED 64 KB at 0x7f7ffe0000 -> (os/kern) successful
+[winios   2.057s] vm probe: mmap(NULL, 64 GB, PROT_NONE) -> 0x7000000000
+[winios   2.057s] calling __wine_main(2, {"wine", "C:\hello.exe", ...}) on thread 0x16f0bf000
+[spike] wine: launched (jit attached, WINEDEBUG=+loaddll,+seh,err); log /var/mobile/Containers/Data/Application/945A5654-CF07-402E-A86D-F8598D990F9C/Documents/wine.log
+[winios   2.059s] ntdll[2]: host hooks v2: jit_alloc yes, jit_available yes, exec limit 0x1000000000
+[winios   2.060s] ntdll[2]: KUSER_SHARED_DATA at 0x707ffe0000
+0024:err:process:NtCreateUserProcess cannot create process L"C:\\windows\\system32\\wineboot.exe": not supported with the in-process wineserver
+0024:err:environ:run_wineboot failed to start wineboot c00000bb
+0024:trace:loaddll:build_module Loaded L"C:\\hello.exe" at 0000000140000000: native
+0024:trace:loaddll:build_ntdll_module Loaded L"C:\\windows\\system32\\ntdll.dll" at 0000000117000000: builtin
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\xtajit64.dll" at 00000001171F0000: builtin
+[BOX64] Host page size is 16384, guest pages are 4096: using the mixed-page code protection
+[BOX64] Dynarec memory: dual-mapped (__wine_winios_jit_alloc)
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\kernelbase.dll" at 00000001193A0000: builtin
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 0000000107E20000: builtin
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ucrtbase.dll" at 0000000119780000: builtin
+hello from x86_64
+[winios   2.749s] exit() called: the Windows process ended (or Wine hit a fatal error); app terminates
