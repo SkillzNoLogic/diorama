@@ -61,7 +61,7 @@ Critical path, riskiest first:
 6. **ARM64 `hello.exe` prints on the iPhone**: ✅ *first success 2026-12-20* ("hello from aarch64", Wine in-app, debugger attached) with two local fixes; clean pass needs: KUSER address 0x70_7FFE_0000, image bases iOS can map, 4 KB-section images (code+IAT in one 16 KB page). (`m2/first-device-run.md`)
 7. box64ec: ~~RW/RX split, 16 KB pages, no x18~~ **done** on Box64 main (patches 0001–0004, host-tested); needs Wine exports `__wine_winios_jit_alloc/free/host_page_size` → **x64 `hello.exe`**. (`m2/box64ec-port.md`)
 
-## M3 — Windows on screen  *(built + host-verified 2026-12-20; device runs pending: `m3/device-test-plan.md`)*
+## M3 — Windows on screen  *(on device 2026-12-20: Part 1 passed, `m3/device-results.md`; Part 2 = StikDebug in-app pending)*
 Done on the Mac: `wineuikit.drv` virtual-desktop driver with in-process desktop, touch → mouse, keys;
 static FreeType + bundled fonts + Windows font substitutes; signed DLL code (Wine's PE code as signed
 pages, no debugger needed) with a no-JIT interpreter mode; in-app diagnostics + StikDebug button.

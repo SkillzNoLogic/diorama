@@ -48,7 +48,7 @@ NTDLL_BRANCH="${NTDLL_BRANCH:-HEAD}"
 STRIP=1; ALL_NLS=1; X64=0; PREFIX_TEMPLATE=1; GUI=0
 # PE modules for a windowed program: user32's import closure, plus what user32/win32u load
 # on demand for a plain window or MessageBox (see +loaddll in a device run).
-GUI_DLLS="${GUI_DLLS:-user32.dll gdi32.dll win32u.dll advapi32.dll sechost.dll msvcrt.dll imm32.dll version.dll uxtheme.dll wineuikit.drv}"
+GUI_DLLS="${GUI_DLLS:-user32.dll gdi32.dll win32u.dll advapi32.dll sechost.dll msvcrt.dll imm32.dll version.dll uxtheme.dll ole32.dll combase.dll rpcrt4.dll coml2.dll wineuikit.drv}"
 # Unix modules that go with them (signed by the "Bundle Wine runtime" build phase).
 GUI_UNIXLIBS="${GUI_UNIXLIBS:-win32u.so wineuikit.so}"
 BOX64EC="${BOX64EC:-$ROOT/vendor/box64-build-ios/arm64ec/box64ec.dll}"

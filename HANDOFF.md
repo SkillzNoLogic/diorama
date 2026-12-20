@@ -9,10 +9,14 @@ team for dev). Repo: https://github.com/SkillzNoLogic/winios (private, branch `m
   **x86-64** (Box64 interpreter + dynarec) console `hello.exe` print, booting from a
   prebuilt prefix template. All runs had the Mac lldb attached (= JIT). Evidence:
   `docs/spikes/M2-device-integration.md` (last section).
-- **M3 built, host-verified, NOT yet run on device (2026-12-20):** display driver `wineuikit.drv`
-  (virtual desktop, touch/keys), fonts (static FreeType + bundled fonts), signed DLL code
-  (no-debugger loading), in-app diagnostics. Wine branch `winios/m3`. **Next step: run
-  `docs/m3/device-test-plan.md` on the phone.** StikDebug 3.4.0 is installed and attaches to WiniOS.
+- **M3 runs on device (2026-12-20):** Part 1 of `docs/m3/device-test-plan.md` passed, see
+  `docs/m3/device-results.md`. An x86-64 MessageBox and a GDI test window are on the iPhone
+  screen with taps and keys reaching them; fonts work (bundled + iOS system fonts); ARM64 and
+  x86-64 (interpreter) programs, console and windowed, run with **no debugger at all** from
+  signed DLL code. Wine branch `winios/m3`. Not run yet: Part 2 (StikDebug in-app, real finger).
+- **Now (night of 2026-12-20):** target program is Notepad++ portable x64
+  (`build/apps/npp`, downloaded, not in git); work on the DLL set it needs, raw performance,
+  and the app's import/run flow.
 
 ## Read in this order
 1. `docs/ROADMAP.md`: milestones and status
