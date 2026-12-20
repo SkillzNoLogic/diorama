@@ -244,6 +244,39 @@ J -wine-hello -wine-fresh -wine-gui -wine-exe=wingui-x86_64.exe -wine-timeout=12
    Close. `build/wine.log`: `[wingui] L down x y` where the finger was, `R down`, `move`
    lines during the drag, `wheel`, `button clicked`, `bye`.
 
+### 10. The app's own flow, by hand (added 2026-12-21; everything here passed when driven from the Mac)
+
+No Mac needed, no JIT needed.
+
+1. **New bottle**, any name. It appears in under a second.
+2. On the bottle page: **Import**, pick `Notepad++ x64.zip` from the WiniOS folder in Files
+   (it was left in the app's Documents folder). Expect about 220 files; `notepad++.exe` is offered.
+3. **Run**. The window is there in about half a second. Type with the on-screen keyboard.
+4. File, Save As: the name field is selected; type `D:\hand.txt`, Enter. The file shows up in the
+   WiniOS folder in the Files app.
+5. Settings, Preferences in portrait: the dialog is cut off on both sides (known, see
+   `docs/apps/notepadpp.md`). Change the bottle's screen to landscape, run again: it fits.
+6. Close the program (X or File, Exit): the end screen shows "ended normally". **Close WiniOS**
+   button: never pressed by a finger so far.
+7. Bottle page, scroll down to **Included programs**: Minesweeper, Notepad, WordPad, Registry
+   Editor, Task Manager, Wine configuration, Wine File Manager, Clock, About Wine. Each starts in
+   well under a second. Scrolling this page was only checked on the Mac build.
+8. **Windows version** on the bottle page (new, the picker itself was never touched by a finger):
+   set Windows 7, run *About Wine* or any program; from the Mac the setting is known to reach
+   the program (Windows 6.1 build 7601).
+9. A crash on purpose (needs the Mac): `-wine-env=WINIOS_CRASH=gui -run-stay` with
+   `crash-x86_64.exe` shows "The Windows program stopped / It tried to use memory it does not own".
+
+### 11. With JIT from StikDebug (never run; the Mac's debugger was used for all JIT numbers)
+
+1. Enable JIT with StikDebug, run the ARM64 Notepad++ bottle (`npp-arm64`). With the Mac debugger
+   the first window takes 2.4 s; the log has `fault port: N faults emulated without the debugger`.
+2. If it hangs or crashes at start under StikDebug but not under the Mac debugger, run once with
+   `-wine-env=WINIOS_NO_FAULT_PORT=1` (from the Mac) to see whether the fault port is the reason.
+3. Run the x64 Notepad++ bottle with JIT enabled: Last run should say dynarec, first window in
+   about 1.2 to 1.5 s (it is 0.4 s without JIT: starting is faster interpreted, long work is
+   faster with JIT, e.g. loading a 2 MB file 1.9 s against 4.9 s of CPU).
+
 ## What to write down
 
 | Number | Step |

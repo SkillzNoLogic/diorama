@@ -158,6 +158,17 @@ Driven with `-wine-chord`, one screenshot per step, ended with Alt+F4 (clean exi
 | Preferences, portrait (`fit`) | Alt+T, Enter | opens but is **cut off on both sides**: the dialog is 1746 px wide at 200 %, the portrait desktop is 1206 px, and Notepad++ centres it at x = -270 |
 | Preferences, landscape (`fit-landscape`, 2250 x 960) | same | fits completely (`shots/npp-preferences-landscape.png`) |
 
+More of the same, in landscape, all without a crash and with a clean exit:
+
+| Step | Result |
+|---|---|
+| Style Configurator (Settings, second entry) | opens complete |
+| Plugins Admin (Plugins menu) | opens, lists the available plugins from the bundled list |
+| Print (Ctrl+P) | Wine's "you need to install a printer" message, OK closes it |
+| Open `D:\edit-me.txt` by typing the path in the Open dialog | file opens in a new tab |
+| Replace All (Ctrl+H, "alpha", Alt+L, "OMEGA", Alt+A), Ctrl+S | file on the Mac afterwards has all 3 replacements |
+| 3 minutes: a 70 character line every 20 s, Find and Open dialogs in between, Save As at the end | memory 202 MB at start, 215 MB at the end; 20.5 s of CPU in 186 s (about 15 ms of CPU per typed character); all 9 lines in the saved file |
+
 So: for wide dialogs use the bottle's landscape screen setting. What to do about windows wider
 than the portrait desktop in general (pan, zoom, lower scale, turn automatically) belongs to the
 input and display discussion; nothing was changed in the driver for it.
