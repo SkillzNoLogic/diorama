@@ -1,4 +1,4 @@
-/* Copy of vendor/wine include/wine/winios_host.h (branch winios/m3, a55226c).
+/* Copy of vendor/wine include/wine/winios_host.h (branch winios/apps).
  * Keep in sync: scripts/stage-wine-runtime.sh copies the current one to build/wine-runtime/include. */
 /*
  * WiniOS: services the iOS app provides to ntdll's Unix side (ntdll.so).
@@ -49,9 +49,10 @@
 extern "C" {
 #endif
 
-#define WINIOS_HOST_HOOKS_VERSION 3
+#define WINIOS_HOST_HOOKS_VERSION 4
 #define WINIOS_HOST_HOOKS_V1_SIZE offsetof( struct winios_host_hooks, exec_address_limit )
 #define WINIOS_HOST_HOOKS_V2_SIZE offsetof( struct winios_host_hooks, signed_image_find )
+#define WINIOS_HOST_HOOKS_V3_SIZE offsetof( struct winios_host_hooks, process_terminated )
 
 /* jit_alloc results */
 #define WINIOS_JIT_OK          0  /* *rx and *rw are set */
@@ -123,8 +124,8 @@ struct winios_host_hooks
 {
     /* sizeof(struct winios_host_hooks) as compiled by the app, and
      * WINIOS_HOST_HOOKS_VERSION. ntdll copies the table; the app may free it.
-     * Version 1 and 2 tables (sizes WINIOS_HOST_HOOKS_V1_SIZE / _V2_SIZE) are
-     * still accepted. */
+     * Version 1, 2 and 3 tables (sizes WINIOS_HOST_HOOKS_V1_SIZE / _V2_SIZE /
+     * _V3_SIZE) are still accepted. */
     unsigned int size;
     unsigned int version;
 
@@ -213,6 +214,16 @@ struct winios_host_hooks
      * unmapped; ntdll remaps them and falls back to priming. ntdll unmaps the
      * pages itself (munmap) when the image is unloaded; no hook is called. */
     int (*signed_image_map)( const struct winios_signed_image *image, void *base );
+
+    /* ---- version 4 (optional, may be NULL) ---- */
+
+    /* The Windows process was ended abnormally (unhandled exception,
+     * TerminateProcess) with this NTSTATUS. Called on the thread that is about
+     * to end the app, after the reason was written to stderr. The app may keep
+     * that thread here for good to stay up and tell the user; if the hook
+     * returns, ntdll calls _exit(). (A normal end goes through exit() and the
+     * app's own exit handlers instead.) */
+    void (*process_terminated)( unsigned int status );
 };
 
 /* Exported by ntdll.so. Call once, after dlopen("ntdll.so") and before

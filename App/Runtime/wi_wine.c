@@ -280,6 +280,24 @@ void wi_wine_quit(void) {
     _exit(0);
 }
 
+// ntdll, when the Windows process was ended abnormally (unhandled exception, TerminateProcess):
+// it calls _exit() when this returns. The reason is already in the log.
+static void h_process_terminated(unsigned int status) {
+    static bool once;
+    if (once) return;
+    once = true;
+    fflush(stdout);
+    fflush(stderr);
+    bool stay = g_ended_callback && g_ended_callback();
+    wi_wine_log("the Windows process was terminated (status 0x%08x); %s", status,
+                stay ? "the app stays up until the user closes it" : "app terminates");
+    char jit[640];
+    wi_jit_status_line(jit, sizeof jit);
+    wi_wine_log("jit: final: %s", jit);
+    if (g_log_fd >= 0) fsync(g_log_fd);
+    if (stay) for (;;) pause();
+}
+
 static void at_exit(void) {
     // ntdll ends the Windows process with exit(). Wine can't be started twice in one process,
     // so the app has to end too; but the app may ask to stay up to tell the user first.
@@ -495,11 +513,12 @@ static int setup_host_hooks(void *ntdll) {
         .jit_available = h_available, .jit_alloc = h_alloc, .jit_free = h_free,
         .host_page_size = h_page, .log = h_log, .jit_error = wi_jit_error,
         .signed_image_find = wi_signed_find, .signed_image_map = wi_signed_map,
+        .process_terminated = h_process_terminated,
     };
     int rc = set(&hooks);
     if (rc) {
         set_error("__wine_winios_set_host_hooks returned %d%s", rc,
-                  rc == -1 ? " (ntdll.so is older than hook table version 3: rebuild and restage Wine)" : "");
+                  rc == -1 ? " (ntdll.so is older than this hook table: rebuild and restage Wine)" : "");
         return -1;
     }
     g_hooks_set = true;

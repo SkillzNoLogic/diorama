@@ -1,0 +1,105 @@
+From af29c5f55daa7eaf94634273042c4cfa721c5117 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 00:27:01 +1100
+Subject: [PATCH 7/7] ntdll: Tell the app when the Windows process is
+ terminated abnormally (host hooks version 4).
+
+---
+ dlls/ntdll/unix/thread.c   |  6 ++++++
+ dlls/ntdll/unix/winios.c   |  4 +++-
+ include/wine/winios_host.h | 17 ++++++++++++++---
+ 3 files changed, 23 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index b9fc0ff..0ca83a1 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -76,6 +76,9 @@
+ #include "wine/server.h"
+ #include "wine/debug.h"
+ #include "unix_private.h"
++#ifdef __WINIOS__
++#include "wine/winios_host.h"
++#endif
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(thread);
+ WINE_DECLARE_DEBUG_CHANNEL(seh);
+@@ -1553,6 +1556,9 @@ void abort_process( int status )
+         char buffer[96];
+         int len = snprintf( buffer, sizeof(buffer), "winios: Windows process terminated, status 0x%08x\n", status );
+         if (len > 0) write( 2, buffer, len );
++        /* the app may keep this thread, to stay up and tell the user */
++        if (winios_get_hooks() && winios_get_hooks()->process_terminated)
++            winios_get_hooks()->process_terminated( status );
+     }
+ #endif
+     _exit( get_unix_exit_code( status ));
+diff --git a/dlls/ntdll/unix/winios.c b/dlls/ntdll/unix/winios.c
+index 464c144..dcb9376 100644
+--- a/dlls/ntdll/unix/winios.c
++++ b/dlls/ntdll/unix/winios.c
+@@ -107,7 +107,8 @@ DECLSPEC_EXPORT int __wine_winios_set_host_hooks( const struct winios_host_hooks
+     if (!hooks || hooks->size < WINIOS_HOST_HOOKS_V1_SIZE) return -1;
+     if (hooks->version < 1 || hooks->version > WINIOS_HOST_HOOKS_VERSION) return -1;
+     if (hooks->version == 2 && hooks->size < WINIOS_HOST_HOOKS_V2_SIZE) return -1;
+-    if (hooks->version >= 3 && hooks->size < sizeof(struct winios_host_hooks)) return -1;
++    if (hooks->version == 3 && hooks->size < WINIOS_HOST_HOOKS_V3_SIZE) return -1;
++    if (hooks->version >= 4 && hooks->size < sizeof(struct winios_host_hooks)) return -1;
+     if (!hooks->jit_make_executable_at || !hooks->jit_release_alias || !hooks->jit_flush) return -1;
+     if (hooks->jit_alloc && !hooks->jit_free) return -1;
+     if (hooks->version >= 3 && !hooks->signed_image_find != !hooks->signed_image_map) return -1;
+@@ -115,6 +116,7 @@ DECLSPEC_EXPORT int __wine_winios_set_host_hooks( const struct winios_host_hooks
+     /* only the fields of the table's version are valid */
+     if (hooks->version == 1) size = WINIOS_HOST_HOOKS_V1_SIZE;
+     else if (hooks->version == 2) size = WINIOS_HOST_HOOKS_V2_SIZE;
++    else if (hooks->version == 3) size = WINIOS_HOST_HOOKS_V3_SIZE;
+     else size = sizeof(host_hooks);
+     memset( &host_hooks, 0, sizeof(host_hooks) );
+     memcpy( &host_hooks, hooks, size );
+diff --git a/include/wine/winios_host.h b/include/wine/winios_host.h
+index f022575..b14083c 100644
+--- a/include/wine/winios_host.h
++++ b/include/wine/winios_host.h
+@@ -47,9 +47,10 @@
+ extern "C" {
+ #endif
+ 
+-#define WINIOS_HOST_HOOKS_VERSION 3
++#define WINIOS_HOST_HOOKS_VERSION 4
+ #define WINIOS_HOST_HOOKS_V1_SIZE offsetof( struct winios_host_hooks, exec_address_limit )
+ #define WINIOS_HOST_HOOKS_V2_SIZE offsetof( struct winios_host_hooks, signed_image_find )
++#define WINIOS_HOST_HOOKS_V3_SIZE offsetof( struct winios_host_hooks, process_terminated )
+ 
+ /* jit_alloc results */
+ #define WINIOS_JIT_OK          0  /* *rx and *rw are set */
+@@ -121,8 +122,8 @@ struct winios_host_hooks
+ {
+     /* sizeof(struct winios_host_hooks) as compiled by the app, and
+      * WINIOS_HOST_HOOKS_VERSION. ntdll copies the table; the app may free it.
+-     * Version 1 and 2 tables (sizes WINIOS_HOST_HOOKS_V1_SIZE / _V2_SIZE) are
+-     * still accepted. */
++     * Version 1, 2 and 3 tables (sizes WINIOS_HOST_HOOKS_V1_SIZE / _V2_SIZE /
++     * _V3_SIZE) are still accepted. */
+     unsigned int size;
+     unsigned int version;
+ 
+@@ -211,6 +212,16 @@ struct winios_host_hooks
+      * unmapped; ntdll remaps them and falls back to priming. ntdll unmaps the
+      * pages itself (munmap) when the image is unloaded; no hook is called. */
+     int (*signed_image_map)( const struct winios_signed_image *image, void *base );
++
++    /* ---- version 4 (optional, may be NULL) ---- */
++
++    /* The Windows process was ended abnormally (unhandled exception,
++     * TerminateProcess) with this NTSTATUS. Called on the thread that is about
++     * to end the app, after the reason was written to stderr. The app may keep
++     * that thread here for good to stay up and tell the user; if the hook
++     * returns, ntdll calls _exit(). (A normal end goes through exit() and the
++     * app's own exit handlers instead.) */
++    void (*process_terminated)( unsigned int status );
+ };
+ 
+ /* Exported by ntdll.so. Call once, after dlopen("ntdll.so") and before
+-- 
+2.54.0 (Apple Git-157)
+
