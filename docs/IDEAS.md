@@ -235,3 +235,20 @@ native code. What follows from that:
 3. StikDebug on-device priming speed vs Mac lldb (needs StikDebug installed).
 4. Interpreter-only Box64 speed on device (once box64ec runs) for sizing No-JIT mode.
 5. Debugger-attached vs detached cost of 10k SIGSEGV round-trips (→ #8).
+
+
+## Fault port: done for three kinds of fault, the general case is open (2026-12-21)
+
+Done (`patches/wine/apps/0010`): a per-thread Mach exception port whose server emulates TEB
+accesses through x18, KUSER_SHARED_DATA loads and stores to primed pages, from the thread state
+in the message. Everything else is refused and becomes a signal, which with a debugger attached
+still costs a round trip (about 9 ms over USB lldb).
+
+Open: run Wine's whole SIGSEGV handler without the debugger. That handler must run on the
+faulting thread, so the server would have to redirect the thread: build a ucontext on the
+thread's signal stack, set pc to a trampoline that calls the handler, and have the trampoline
+end with a deliberate trap that the server answers by setting the full thread state from the
+(possibly changed) ucontext. Two Mach round trips per fault instead of one debugger round trip.
+Who gains: Box64's write protection of translated x64 code (self-modifying code checks), guard
+pages, write watches. Count the faults of an x64 program under JIT first (the fault port's log
+line gives "passed on as signals") to see whether it is worth it: the CPU benchmark has none.

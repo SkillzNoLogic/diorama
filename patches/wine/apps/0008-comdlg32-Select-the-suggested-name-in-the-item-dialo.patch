@@ -1,8 +1,8 @@
 From b29f2175db2fcfbefbb3ec995f589a8daddf0b83 Mon Sep 17 00:00:00 2001
 From: WiniOS <noreply@winios.invalid>
 Date: Mon, 21 Dec 2026 00:51:59 +1100
-Subject: [PATCH 8/9] comdlg32: Select the suggested name in the item dialog's
- file name box.
+Subject: [PATCH 08/10] comdlg32: Select the suggested name in the item
+ dialog's file name box.
 
 ---
  dlls/comdlg32/itemdlg.c | 4 ++++

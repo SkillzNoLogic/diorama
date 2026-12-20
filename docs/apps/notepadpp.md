@@ -112,7 +112,12 @@ such a DLL costs its code size in address space below 64 GB (about 80 to 130 KB 
 With no debugger the check itself still fails (an ARM64 image view needs JIT), which does not
 matter because imported ARM64 programs need JIT anyway.
 
-Before that fix, with the plugins folder emptied (bottle `npp-arm64b`) the main window came up, but
+Since `patches/wine/apps/0010` (the fault port, `docs/perf/results.md`) the ARM64 build is also
+fast under JIT: launch to first window 2.4 s instead of 17.9 s, the complete window within 10 s,
+typed text arrives. It is now the faster of the two builds when JIT is on, and still cannot run
+without JIT.
+
+Before those two fixes, with the plugins folder emptied (bottle `npp-arm64b`) the main window came up, but
 slowly: first window 10.7 s after the driver starts, still drawing its toolbar at 69 s. The log
 counts 4096 emulated x18 accesses in the first 40 s, and under USB lldb every one of them (and
 every emulated store on a mixed code and data page) is a round trip through the debugger, several

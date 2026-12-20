@@ -88,6 +88,29 @@ What the settings cannot move is the cost of leaving the emulator: `sort_qsort` 
 `memset_small` (13 %), `gettickcount` (6 %), `ntqpc` (13 %) are all calls from x64 code into
 Wine's native DLLs, about 10 ns per call.
 
+## Native ARM64 programs under JIT: the fault port (2026-12-21)
+
+With a debugger attached every SIGSEGV is a round trip through it, about 9 ms over USB lldb.
+MSVC-built ARM64 code faults for each TEB access through x18, each read of KUSER_SHARED_DATA and
+each store to a 16 KB page shared by code and data. `patches/wine/apps/0010` gives each Wine
+thread its own Mach exception port for EXC_BAD_ACCESS; one thread emulates these three kinds of
+fault from the message and resumes the thread, and refuses everything else (which then becomes a
+signal as before). Only installed when a debugger is attached; `WINIOS_NO_FAULT_PORT=1` turns it off.
+
+Notepad++ 8.9.9.1 ARM64 with its plugins (bottle `npp-arm64`), Mac lldb attached, same build:
+
+| | Fault port off | Fault port on |
+|---|---|---|
+| Driver starts after launch | 4.7 s | 0.8 s |
+| First window after the driver starts | 13.2 s | 1.6 s |
+| Launch to first window | 17.9 s | 2.4 s |
+| Faults that went through the debugger in the first 3 s of Wine | all | 0 of 2048 (1418 TEB, 4 shared data, 626 stores) |
+| Complete window (toolbar, status bar) | not yet at 40 s | at the 10 s picture |
+
+Checked after the change, debugger attached: crash tests (null and SEH, x64 and ARM64) behave as
+before, the CPU benchmark is unchanged (46 % of native, 0 mismatches, no faults at all), x64
+Notepad++ starts in 1.19 s and takes typed text. With no debugger nothing changes (not installed).
+
 ## JIT code cache (docs/perf/jit-pool.md)
 
 | | Before | Now |
