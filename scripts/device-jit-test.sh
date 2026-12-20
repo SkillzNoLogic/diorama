@@ -75,11 +75,18 @@ elif [ $DEBUGGER = 0 ]; then
   xcrun devicectl device process launch --device "$DEV" --terminate-existing "$BUNDLE" -- -selftest -no-wait "$@" >/dev/null
   WAIT="${WAIT:-20}"
   sleep 3
-  gone=0   # one failed query is not an exit: devicectl misses the process now and then
+  # The app is gone when three process lists in a row are real lists (they name launchd) and
+  # lack it. devicectl sometimes returns nothing or a partial list while the app is busy; that
+  # used to end the wait early and pull a half-written log (seen 2026-12-21).
+  gone=0
   for _ in $(seq 1 "$WAIT"); do
     sleep 1
-    if xcrun devicectl device info processes --device "$DEV" 2>/dev/null | grep -q "WiniOS.app/WiniOS"; then gone=0
-    else gone=$((gone + 1)); [ $gone -ge 3 ] && break; fi
+    procs=$(xcrun devicectl device info processes --device "$DEV" 2>/dev/null || true)
+    case "$procs" in
+      *WiniOS.app/WiniOS*) gone=0 ;;
+      *launchd*) gone=$((gone + 1)); [ $gone -ge 3 ] && break ;;
+      *) ;;
+    esac
   done
 else
   xcrun devicectl device process launch --device "$DEV" --terminate-existing \

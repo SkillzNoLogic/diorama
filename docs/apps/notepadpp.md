@@ -105,3 +105,20 @@ page goes through the debugger). The x64 build stays the one to use.
 
 Crash tests (`tests/pe-crash`, null and seh, ARM64 and x64, no debugger) were re-run after this
 change and behave as before.
+
+## A scripted session, 2026-12-21 (x64, no debugger, 1206 x 2334 at 200 %)
+
+```sh
+scripts/device-jit-test.sh $U $B --no-debugger -run-bottle=npp -run-exe='Programs\npp\notepad++.exe' -run-screen=fit \
+  '-wine-chord=ctrl+n@6;ctrl+f@9;esc@12;alt+f@13;esc@15.5;esc@16;ctrl+alt+s@17;alt+f4@27' \
+  '-wine-type=Written on the phone.\nSecond line.@7;phone@10;D:\\from-phone.txt\n@20' -wine-shot=11,14.5,19,24,31
+```
+
+| Step | Result |
+|---|---|
+| Ctrl+N, type two lines | new tab with the text |
+| Ctrl+F, type | Find dialog with "phone" in the field |
+| Alt+F | File menu opens |
+| Ctrl+Alt+S, type a name, Enter | Save As dialog; file written to `D:` (the typed name went in front of the suggested one, because Wine's dialog does not select the suggested name: file is `from-phone.txtnew 2.txt`) |
+| Alt+F4 | Notepad++ closes; the iOS app ends with it |
+| 60 Page Down at 20 per second in a 2 MB C file | every page drawn |
