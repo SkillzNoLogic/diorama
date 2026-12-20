@@ -1,0 +1,197 @@
+# WiniOS — Workaround & Performance Ideas (brainstorm, 2026-12-20)
+
+A parking lot for later. Nothing here is decided. Each idea has a rough **effort**
+(S = days, M = weeks, L = months) and a **status**: `idea`, `test` (a quick device
+experiment would answer it), or `known` (backed by a measurement or a project that does it).
+Facts referenced: `docs/spikes/*`, `docs/m2/*`.
+
+---
+
+## 0. Top picks (highest value for the effort)
+
+| # | Idea | Why | Effort | Status |
+|---|---|---|---|---|
+| 1 | **Signed Wine DLL code**: carry the `.text` of Wine's ARM64 PE DLLs inside a signed Mach-O dylib and map it into the PE image | Wine's own DLLs would need no debugger priming at all; only the translator's JIT would | M | **known ✅** signed pages `vm_remap`ed to 0x150000000 run without a debugger (spikes/M2-signed-code-results.md) |
+| 2 | **No-JIT mode**: signed Wine DLLs (#1) + Box64 *interpreter* | App works **without StikDebug** at all, just slowly. Good for utilities, installers, first launch. | M | idea |
+| 3 | **Mac companion for installs**: run installers in Wine/CrossOver on the Mac, sync the bottle to the phone | Sidesteps "no child processes" for installers, the hardest single-process case | S–M | idea |
+| 4 | **Persistent translation cache** | Translation cost paid once per app, not per launch | M | idea |
+| 5 | **Pre-prime one big pool, then detach the debugger** | Avoids signals routing through the debugger (perf), keeps JIT working after detach | S | known (detach tested) |
+| 6 | **DXMT (D3D11→Metal) instead of DXVK→MoltenVK** | One translation layer instead of two | M | idea |
+
+---
+
+## 1. JIT needs a debugger (StikDebug) every launch
+
+**Constraints measured:** only debugger-written ("primed") pages can execute; priming is
+per 16 KB page; pages touched while RW can never become executable; after detach nothing new
+can be primed; ~1.1 ms/page over USB lldb (64 MB ≈ 4.5 s); primed pages are dirty, i.e. resident.
+
+Workarounds:
+- **Signed code for everything we compile** (top pick #1). Wine's ARM64/ARM64EC PE DLLs
+  and box64ec.dll are ours. Build them, then wrap each DLL's code section into a signed
+  dylib (page-aligned, 16 KB) shipped in the app. When Wine maps the image, `vm_remap` the
+  signed pages to the image's code address instead of priming.
+  *Test:* does `vm_remap` of a signed dylib's `__TEXT` page to another address stay executable?
+  If not, can we relocate the DLL so its code runs from the dylib's own address (rebase the
+  PE to wherever dyld put the dylib; PE relocations make that possible)?
+- **No-JIT mode** (top pick #2): Box64 has an interpreter. With #1, the only code needing
+  JIT is translated x64. Interpreter is perhaps 5–20× slower than dynarec, fine for
+  light apps. Offer it in Settings: "JIT: StikDebug / Off (slow)".
+- **AOT translation on the Mac** (L, ambitious): like Rosetta's AOT. A Mac-side tool
+  translates a specific app's x64 code with Box64's dynarec into a signed dylib that gets
+  bundled into the IPA. Hot paths run signed and native-speed with no debugger; JIT or
+  interpreter covers the rest (dynamic code, missed blocks). Hard parts: indirect branches,
+  self-modifying code, code from DLLs loaded later. Box64 has no AOT mode today.
+- **Pre-prime and detach** (top pick #5): prime a fixed JIT pool plus an image pool at launch
+  (sizes in Settings: 64/128/256 MB), then send StikDebug's detach. Everything later must fit
+  in those pools, so they need a solid allocator with reuse (`wi_jit` already does free and reuse).
+- **Cut priming cost**
+  - *Test:* after priming, does `madvise(MADV_FREE / MADV_DONTNEED)` or `vm_purgable` on a page
+    keep it executable? If yes, pools could be primed and then released, so they're no longer resident.
+  - Prime in a background thread while the UI shows "Preparing…"; lazy chunked priming
+    (tested: ~0.14 s per 1 MB chunk over USB).
+  - Measure StikDebug's on-device priming; it pipelines writes and should be much faster than lldb over USB.
+- **Pages touched while writable can't become executable:** always map fresh pages for code,
+  prime, then fill through the alias. Wine's image loader must follow this order (already
+  noted). Never `mmap` a file directly as code.
+
+## 2. x18 is zeroed by iOS
+
+**Decided:** TEB via `TPIDRRO_EL0` + TSD slot for code we compile (`shared/winios_teb.h`).
+Remaining ideas:
+- **Native ARM64 Windows apps** (unsupported today): at load time, binary-rewrite x18 uses
+  in the app's code. ARM64 has fixed 4-byte instructions, so finding `mov xN, x18` and
+  `ldr/str [x18, #imm]` is easy. Replace each with a branch to a stub that loads the TEB and
+  does the access. Cost: a code scan per module, and a few cycles per TEB access. Effort M.
+  Low priority, since few ARM64 Windows apps exist and all x64 apps work anyway.
+- Keep a debug build that fills x18 with a poison value (e.g. `0xdead…`) whenever we enter
+  Windows code, so any leftover x18 use crashes loudly instead of silently reading address 0.
+
+## 3. KUSER_SHARED_DATA must live at 0x7ffe0000 (below 4 GB, unmappable)
+
+- Wine's own reads (6 places): patch them to a relocated copy above 4 GB. Decided direction.
+- **x64 apps that read it directly** (timing code, some games, anti-cheat):
+  - Box64 dynarec: catch memory operands whose address is a constant in `0x7ffe0000–0x7ffe0fff`
+    when translating (common pattern `mov eax, [0x7ffe0014]`) and rewrite them to the relocated
+    page. Cheap, catches most cases. Effort S–M.
+  - Fallback: fault handler. An access to `0x7ffe0xxx` faults (pagezero), so decode the faulting
+    instruction, emulate it against the relocated page, and skip it. Slow, but rare after the
+    rewrite above. Needs the debugger detached (signals).
+- Keep the relocated page updated (time fields) from a host thread, the way Wine already does.
+
+## 4. No memory below 4 GB → 32-bit x86 apps
+
+- **Offset ("guest base") addressing**: run 32-bit guest code with all guest pointers being
+  `base + 32-bit offset` (as QEMU user-mode does). Box64's 32-bit mode (box32) and Wine's WoW64
+  thunks assume identity mapping, so this means adding the base in the emulator's memory
+  accesses and in every WoW64 thunk (32↔64 structure conversion). Effort L, but it's the only
+  real path.
+- Cheaper partial path: many "32-bit" games have 64-bit or Linux/Mac ports; steer users to 64-bit builds.
+- Note: iOS `__PAGEZERO` is fixed at 4 GB for arm64 apps; no linker flag to shrink it.
+
+## 5. Single process (no fork/exec/posix_spawn)
+
+- **Pre-built prefix** (decided for M2): create the bottle template on the Mac (wineboot) and
+  ship it in the app; new bottles copy it.
+- **Mac companion** (top pick #3): installers run on the Mac in Wine/CrossOver; WiniOS
+  imports the bottle (zip over AirDrop/Files, or a small sync tool). Fine for enthusiasts.
+- **Offline installer unpacking** in-app: many installers are archives. Inno Setup
+  (innoextract), NSIS and MSI (msiextract / Wine's own msi.dll `msiexec /a` administrative
+  install) and 7z SFX can often be unpacked without running the installer. Effort S–M per format.
+- **"Exec-style" CreateProcess**: when a launcher starts the real app and exits (very common),
+  emulate it as "tear down this Windows process, start the new one in the same Unix process."
+  Needs clean process teardown in Wine. Effort M.
+- **True multi-process in one address space** (L, research): several Windows processes sharing
+  one Unix process, each with its own PEB/TEB set, handle table and module list. The server
+  already tracks processes by socket, so the hard part is ntdll's process-global state. Address
+  ranges would have to be partitioned between processes. The last resort, for apps that need it.
+- Research: iOS **app extensions** run as separate processes, but they're launched by the
+  system and can't be spawned freely. Probably a dead end, but worth a look.
+
+## 6. 16 KB host pages vs 4 KB Windows pages
+
+- Wine already merges four 4 KB protections per 16 KB host page.
+- Box64: use the real page size (agent in progress), so self-modifying code detection falls
+  back to hash checks when a 16 KB page mixes code and data.
+- Idea: when the PE loader maps images, pad or align sections to 16 KB in our own builds
+  (Wine's DLLs already use 64 KB section alignment), so mixed pages only come from third-party x64 code.
+- Watch for apps that use guard pages (`PAGE_GUARD`) at 4 KB granularity (stack probing, some
+  JITs). The fault lands on a 16 KB page, so we need precise emulation. Wine has partial
+  handling; test with .NET and a JS engine.
+
+## 7. Memory (~6 GB usable with increased-memory-limit, free team)
+
+- Primed pages are dirty, so count them in the budget. Size pools by device RAM.
+- Box64 code cache: cap it and evict LRU blocks. Persistent cache (#4 in top picks) cuts re-translation.
+- Use `os_proc_available_memory()` to drive pressure handling: purge translation cache, drop
+  shader caches, warn the user.
+- Prefer `MAP_NORESERVE`-style reservations for big Windows `VirtualAlloc(MEM_RESERVE)`
+  calls (tested: 64 GB reservations work).
+- A paid developer account makes extended-virtual-addressing possible, though 64 GB already works.
+
+## 8. Signals and the debugger
+
+- While a debugger is attached, every hardware fault or signal goes through it first, which
+  hurts Wine (exceptions) and Box64 (SMC detection faults). So: prime, detach (#5), then run guest code.
+- If staying attached is unavoidable, StikDebug's script should pass signals straight
+  through. Check `universal.js` behaviour, and contribute a pass-through if needed.
+- Our Mac lldb server (`jit_serve`) stops on any signal. Add `process handle -p true -s false`
+  for SIGSEGV/SIGBUS/SIGILL/SIGTRAP when running real Wine under it.
+
+## 9. iOS app lifecycle
+
+- iOS suspends backgrounded apps after a short time. Ideas: pause the Windows "machine"
+  cleanly (freeze threads); keep audio-only apps alive with the audio background mode
+  (sideloaded, so no review, but battery-sensitive); warn about unsaved work.
+- Picture-in-Picture or an external display for the virtual desktop (iPad Stage Manager).
+
+---
+
+## 10. Performance
+
+### CPU translation (Box64 dynarec)
+- **Memory ordering**: x86 is TSO, ARM is weakly ordered. Rosetta flips Apple CPUs into a
+  hardware TSO mode, which isn't available to iOS apps. So Box64 must use its "strongmem"
+  heuristics. Expose per-app settings (STRONGMEM 0–3); default low, raise for apps that misbehave.
+- Tune Box64 dynarec flags per app (BIGBLOCK, CALLRET, SAFEFLAGS, FASTNAN/FASTROUND,
+  NATIVEFLAGS) and ship per-app profiles, like CrossOver's per-game tweaks.
+- Persistent translation cache (key by module hash + RVA); load into the primed pool at launch.
+- Warm-up: pre-translate the entry points of hot DLLs at load, in a background thread.
+- Avoid an icache flush per block: batch flushes per allocation chunk.
+- ARM64EC advantage: Wine's DLLs run natively, so only app code is translated. Make sure
+  heavy APIs (memcpy, string functions, math) resolve to the native ARM64EC implementations,
+  not translated x64 versions.
+
+### Graphics
+- Baseline plan: D3D9–11 → DXVK → Vulkan → MoltenVK → Metal (two translation layers).
+- **DXMT** (open-source D3D11→Metal for Wine on macOS): one layer, built for Apple GPUs.
+  Check iOS compatibility (Metal feature set, needs a Metal unix-side lib). Could be the
+  default for D3D11, with DXVK as fallback.
+- D3D9: DXVK's d3d9 or wined3d-on-Vulkan; evaluate both.
+- Shader compile stutter: persist DXVK/MoltenVK pipeline caches per bottle; Metal binary
+  archives; optional "compile shaders now" step.
+- Render scale + upscaling (MetalFX is available on iOS), frame caps (30/60/120 Hz), and
+  thermal-aware quality presets.
+- Present directly into a `CAMetalLayer` with no extra copy in the display driver.
+
+### Startup & I/O
+- Pre-built prefix + registry snapshot: skip `wineboot` entirely.
+- Lazy DLL loading; with signed DLL code (#1), mapping is nearly free.
+- Keep the bottle on the app's own container storage (fast); avoid security-scoped
+  File Provider paths for hot data.
+- Font cache prebuilt in the prefix.
+
+### Power / thermals
+- Frame limiter by default; pause rendering when the scene is occluded or the app is backgrounded.
+- Detect thermal state (`ProcessInfo.thermalState`), lower the render scale or frame cap.
+- Avoid busy-wait loops in the server thread; use kqueue.
+
+---
+
+## 11. Quick device tests queued
+1. ~~`vm_remap` signed `__TEXT` page elsewhere~~ **✅ works without debugger**, incl. fixed address + adjacent data.
+2. ~~`madvise` on primed pages~~ **partly ✅**: `MADV_FREE_REUSABLE` drops a 64 MB primed pool from the
+   footprint (81→17 MB) and it stays executable on reuse; real kernel reclamation not observed yet.
+3. StikDebug on-device priming speed vs Mac lldb (needs StikDebug installed).
+4. Interpreter-only Box64 speed on device (once box64ec runs) for sizing No-JIT mode.
+5. Debugger-attached vs detached cost of 10k SIGSEGV round-trips (→ #8).

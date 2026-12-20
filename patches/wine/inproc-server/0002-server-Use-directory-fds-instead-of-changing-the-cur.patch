@@ -1,0 +1,352 @@
+From 212f637d5867fa416c2801d284b1386d79a7f16e Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 14:51:35 +1100
+Subject: [PATCH 2/8] server: Use directory fds instead of changing the current
+ directory.
+
+open_fd() used fchdir() to the root directory fd to resolve relative
+names, the registry code fchdir()ed to the config dir to load and save
+the registry files, and anonymous mapping temp files were created in
+whatever the cwd happened to be.
+
+Use openat()/mkdirat()/fstatat()/renameat()/unlinkat() on the root,
+config and server directory fds instead. Behaviour is unchanged for
+the standalone server, but the server no longer depends on, or
+modifies, the process-wide current directory, which is a prerequisite
+for running it as a thread inside a client process (where ntdll owns
+the cwd).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ server/fd.c       | 33 +++++++++++++++------------------
+ server/mapping.c  | 31 ++++++++++++-------------------
+ server/registry.c | 40 ++++++++++++++++++----------------------
+ 3 files changed, 45 insertions(+), 59 deletions(-)
+
+diff --git a/server/fd.c b/server/fd.c
+index f87de4a..9a49e1a 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -1875,18 +1875,18 @@ struct unicode_str get_nt_name( struct fd *fd )
+     return name;
+ }
+ 
+-static int open_file_or_dir( const char *name, unsigned int access, int flags, mode_t mode )
++static int open_file_or_dir( int dir_fd, const char *name, unsigned int access, int flags, mode_t mode )
+ {
+     int fd, rw_mode = O_RDONLY;
+ 
+     if (access & (FILE_WRITE_DATA | FILE_APPEND_DATA))
+         rw_mode = (access & FILE_READ_DATA) ? O_RDWR : O_WRONLY;
+ 
+-    fd = open( name, rw_mode | flags | O_NONBLOCK, mode );
++    fd = openat( dir_fd, name, rw_mode | flags | O_NONBLOCK, mode );
+ 
+     /* if we tried to open a directory for write access, retry read-only */
+     if (fd == -1 && errno == EISDIR && (rw_mode != O_RDONLY || (flags & O_CREAT)))
+-        fd = open( name, O_RDONLY | O_NONBLOCK, mode );
++        fd = openat( dir_fd, name, O_RDONLY | O_NONBLOCK, mode );
+ 
+     return fd;
+ }
+@@ -1900,6 +1900,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
+     struct closed_fd *closed_fd;
+     struct fd *fd;
+     int root_fd = -1;
++    int dir_fd = server_dir_fd != -1 ? server_dir_fd : AT_FDCWD;
+     char *path;
+ 
+     if ((options & FILE_DELETE_ON_CLOSE) && !(access & DELETE))
+@@ -1917,15 +1918,13 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
+         return NULL;
+     }
+ 
++    /* names relative to root are resolved with *at() calls on the root fd, instead of
++     * changing the process-wide current directory (which an in-process server shares
++     * with its client) */
+     if (root)
+     {
+         if ((root_fd = get_unix_fd( root )) == -1) goto error;
+-        if (fchdir( root_fd ) == -1)
+-        {
+-            file_set_error();
+-            root_fd = -1;
+-            goto error;
+-        }
++        dir_fd = root_fd;
+     }
+ 
+     if (options & FILE_DIRECTORY_FILE)
+@@ -1934,7 +1933,7 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
+         {
+         case FILE_CREATE:
+         case FILE_OPEN_IF:
+-            if (mkdir( name, *mode ) != -1) break;
++            if (mkdirat( dir_fd, name, *mode ) != -1) break;
+             if (errno == EEXIST && disposition == FILE_OPEN_IF) break;
+             file_set_error();
+             goto error;
+@@ -1946,27 +1945,27 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
+             set_error( STATUS_INVALID_PARAMETER );
+             goto error;
+         }
+-        fd->unix_fd = open( name, O_RDONLY | O_NONBLOCK, *mode );
++        fd->unix_fd = openat( dir_fd, name, O_RDONLY | O_NONBLOCK, *mode );
+     }
+     else
+     {
+         switch (disposition)
+         {
+         case FILE_OPEN:
+-            fd->unix_fd = open_file_or_dir( name, access, 0, *mode );
++            fd->unix_fd = open_file_or_dir( dir_fd, name, access, 0, *mode );
+             break;
+         case FILE_CREATE:
+-            fd->unix_fd = open_file_or_dir( name, access, O_CREAT | O_EXCL, *mode );
++            fd->unix_fd = open_file_or_dir( dir_fd, name, access, O_CREAT | O_EXCL, *mode );
+             break;
+         case FILE_OVERWRITE:
+-            fd->unix_fd = open_file_or_dir( name, access | FILE_WRITE_DATA, 0, *mode );
++            fd->unix_fd = open_file_or_dir( dir_fd, name, access | FILE_WRITE_DATA, 0, *mode );
+             break;
+         case FILE_OVERWRITE_IF:
+-            fd->unix_fd = open_file_or_dir( name, access | FILE_WRITE_DATA, O_CREAT, *mode );
++            fd->unix_fd = open_file_or_dir( dir_fd, name, access | FILE_WRITE_DATA, O_CREAT, *mode );
+             break;
+         case FILE_OPEN_IF:
+         case FILE_SUPERSEDE:
+-            fd->unix_fd = open_file_or_dir( name, access, O_CREAT, *mode );
++            fd->unix_fd = open_file_or_dir( dir_fd, name, access, O_CREAT, *mode );
+             break;
+         }
+     }
+@@ -2076,13 +2075,11 @@ struct fd *open_fd( struct fd *root, const char *name, struct unicode_str nt_nam
+     }
+ #endif
+ 
+-    if (root_fd != -1) fchdir( server_dir_fd ); /* go back to the server dir */
+     return fd;
+ 
+ error:
+     release_object( fd );
+     free( closed_fd );
+-    if (root_fd != -1) fchdir( server_dir_fd ); /* go back to the server dir */
+     return NULL;
+ }
+ 
+diff --git a/server/mapping.c b/server/mapping.c
+index 8d717ba..86f11bb 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -307,7 +307,7 @@ int grow_file( int unix_fd, file_pos_t new_size )
+ }
+ 
+ /* simplified version of mkstemps() */
+-static int make_temp_file( char name[16] )
++static int make_temp_file( int dir_fd, char name[16] )
+ {
+     static unsigned int value;
+     int i, fd = -1;
+@@ -316,19 +316,19 @@ static int make_temp_file( char name[16] )
+     for (i = 0; i < 0x8000 && fd < 0; i++, value += 7777)
+     {
+         snprintf( name, 16, "tmpmap-%08x", value );
+-        fd = open( name, O_RDWR | O_CREAT | O_EXCL, 0600 );
++        fd = openat( dir_fd, name, O_RDWR | O_CREAT | O_EXCL, 0600 );
+     }
+     return fd;
+ }
+ 
+-/* check if the current directory allows exec mappings */
+-static int check_current_dir_for_exec(void)
++/* check if the given directory allows exec mappings */
++static int check_dir_for_exec( int dir_fd )
+ {
+     int fd, ret = 0;
+     char tmpfn[16];
+     void *mem;
+ 
+-    fd = make_temp_file( tmpfn );
++    fd = make_temp_file( dir_fd, tmpfn );
+     if (fd == -1) return 0;
+     if (grow_file( fd, 1 ))
+     {
+@@ -340,7 +340,7 @@ static int check_current_dir_for_exec(void)
+         }
+     }
+     close( fd );
+-    unlink( tmpfn );
++    unlinkat( dir_fd, tmpfn, 0 );
+     return ret;
+ }
+ 
+@@ -361,19 +361,13 @@ static int create_temp_file( file_pos_t size )
+     if (temp_dir_fd == -1)
+     {
+         temp_dir_fd = server_dir_fd;
+-        if (!check_current_dir_for_exec())
+-        {
+-            /* the server dir is noexec, try the config dir instead */
+-            fchdir( config_dir_fd );
+-            if (check_current_dir_for_exec())
+-                temp_dir_fd = config_dir_fd;
+-            else  /* neither works, fall back to server dir */
+-                fchdir( server_dir_fd );
+-        }
++        /* if the server dir is noexec, try the config dir instead;
++         * if neither works, fall back to server dir */
++        if (!check_dir_for_exec( server_dir_fd ) && check_dir_for_exec( config_dir_fd ))
++            temp_dir_fd = config_dir_fd;
+     }
+-    else if (temp_dir_fd != server_dir_fd) fchdir( temp_dir_fd );
+ 
+-    fd = make_temp_file( tmpfn );
++    fd = make_temp_file( temp_dir_fd, tmpfn );
+     if (fd != -1)
+     {
+         if (!grow_file( fd, size ))
+@@ -381,11 +375,10 @@ static int create_temp_file( file_pos_t size )
+             close( fd );
+             fd = -1;
+         }
+-        unlink( tmpfn );
++        unlinkat( temp_dir_fd, tmpfn, 0 );
+     }
+     else file_set_error();
+ 
+-    if (temp_dir_fd != server_dir_fd) fchdir( server_dir_fd );
+     return fd;
+ }
+ 
+diff --git a/server/registry.c b/server/registry.c
+index e71d023..0a4e6fb 100644
+--- a/server/registry.c
++++ b/server/registry.c
+@@ -1751,9 +1751,11 @@ static void load_registry( struct key *key, obj_handle_t handle )
+ /* load one of the initial registry files */
+ static int load_init_registry_from_file( const char *filename, struct key *key )
+ {
+-    FILE *f;
++    FILE *f = NULL;
++    int fd;
+ 
+-    if ((f = fopen( filename, "r" )))
++    if ((fd = openat( config_dir_fd, filename, O_RDONLY )) != -1 && !(f = fdopen( fd, "r" ))) close( fd );
++    if (f)
+     {
+         load_keys( key, filename, f, 0 );
+         fclose( f );
+@@ -1865,9 +1867,7 @@ void init_registry(void)
+                                     .attr = OBJ_PERMANENT, .init_data = &data };
+ 
+ 
+-    /* switch to the config dir */
+-
+-    if (fchdir( config_dir_fd ) == -1) fatal_error( "chdir to config dir: %s\n", strerror( errno ));
++    /* registry files are opened relative to config_dir_fd (no chdir) */
+ 
+     /* create the root key */
+     root_key = create_named_object( &params );
+@@ -1949,21 +1949,18 @@ void init_registry(void)
+ 
+     /* create windows directories */
+ 
+-    if (!mkdir( "drive_c/windows", 0777 ))
++    if (!mkdirat( config_dir_fd, "drive_c/windows", 0777 ))
+     {
+-        mkdir( "drive_c/windows/system32", 0777 );
++        mkdirat( config_dir_fd, "drive_c/windows/system32", 0777 );
+         for (i = 1; i < supported_machines_count; i++)
+         {
+             switch (supported_machines[i])
+             {
+-            case IMAGE_FILE_MACHINE_I386:  mkdir( "drive_c/windows/syswow64", 0777 ); break;
+-            case IMAGE_FILE_MACHINE_ARMNT: mkdir( "drive_c/windows/sysarm32", 0777 ); break;
++            case IMAGE_FILE_MACHINE_I386:  mkdirat( config_dir_fd, "drive_c/windows/syswow64", 0777 ); break;
++            case IMAGE_FILE_MACHINE_ARMNT: mkdirat( config_dir_fd, "drive_c/windows/sysarm32", 0777 ); break;
+             }
+         }
+     }
+-
+-    /* go back to the server dir */
+-    if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
+ }
+ 
+ /* save a registry branch to a file */
+@@ -2029,11 +2026,12 @@ static int save_branch( struct key *key, const char *filename )
+ 
+     /* test the file type */
+ 
+-    if ((fd = open( filename, O_WRONLY )) != -1)
++    if ((fd = openat( config_dir_fd, filename, O_WRONLY )) != -1)
+     {
+         /* if file is not a regular file or has multiple links or is accessed
+          * via symbolic links, write directly into it; otherwise use a temp file */
+-        if (!lstat( filename, &st ) && (!S_ISREG(st.st_mode) || st.st_nlink > 1))
++        if (!fstatat( config_dir_fd, filename, &st, AT_SYMLINK_NOFOLLOW ) &&
++            (!S_ISREG(st.st_mode) || st.st_nlink > 1))
+         {
+             ftruncate( fd, 0 );
+             goto save;
+@@ -2046,7 +2044,7 @@ static int save_branch( struct key *key, const char *filename )
+     for (;;)
+     {
+         snprintf( tmp, sizeof(tmp), "reg%lx%04x.tmp", (long) getpid(), count++ );
+-        if ((fd = open( tmp, O_CREAT | O_EXCL | O_WRONLY, 0666 )) != -1) break;
++        if ((fd = openat( config_dir_fd, tmp, O_CREAT | O_EXCL | O_WRONLY, 0666 )) != -1) break;
+         if (errno != EEXIST) goto done;
+         close( fd );
+     }
+@@ -2056,7 +2054,7 @@ static int save_branch( struct key *key, const char *filename )
+  save:
+     if (!(f = fdopen( fd, "w" )))
+     {
+-        if (tmp[0]) unlink( tmp );
++        if (tmp[0]) unlinkat( config_dir_fd, tmp, 0 );
+         close( fd );
+         goto done;
+     }
+@@ -2073,8 +2071,8 @@ static int save_branch( struct key *key, const char *filename )
+     if (tmp[0])
+     {
+         /* if successfully written, rename to final name */
+-        if (ret) ret = !rename( tmp, filename );
+-        if (!ret) unlink( tmp );
++        if (ret) ret = !renameat( config_dir_fd, tmp, config_dir_fd, filename );
++        if (!ret) unlinkat( config_dir_fd, tmp, 0 );
+     }
+ 
+ done:
+@@ -2087,11 +2085,10 @@ static void periodic_save( void *arg )
+ {
+     int i;
+ 
+-    if (fchdir( config_dir_fd ) == -1) return;
++    if (config_dir_fd == -1) return;
+     save_timeout_user = NULL;
+     for (i = 0; i < save_branch_count; i++)
+         save_branch( save_branch_info[i].key, save_branch_info[i].filename );
+-    if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
+     set_periodic_save_timer();
+ }
+ 
+@@ -2107,7 +2104,7 @@ void flush_registry(void)
+ {
+     int i;
+ 
+-    if (fchdir( config_dir_fd ) == -1) return;
++    if (config_dir_fd == -1) return;
+     for (i = 0; i < save_branch_count; i++)
+     {
+         if (!save_branch( save_branch_info[i].key, save_branch_info[i].filename ))
+@@ -2117,7 +2114,6 @@ void flush_registry(void)
+             perror( " " );
+         }
+     }
+-    if (fchdir( server_dir_fd ) == -1) fatal_error( "chdir to server dir: %s\n", strerror( errno ));
+ }
+ 
+ 
+-- 
+2.54.0 (Apple Git-157)
+

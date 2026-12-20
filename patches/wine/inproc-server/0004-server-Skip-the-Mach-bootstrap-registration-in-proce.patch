@@ -1,0 +1,159 @@
+From 7ae80a3c4bbb2bec9acb2b56ac8835488133244e Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 15:06:19 +1100
+Subject: [PATCH 4/8] server: Skip the Mach bootstrap registration in-process
+ and build mach.c for iOS.
+
+The client and the in-process server share a task, so the client can
+send its ports straight to the server's receive port, whose name it
+gets from the host (WINESERVERMACHPORT); no bootstrap name is
+registered, which a sandboxed iOS app can't do anyway. The task port
+the client sends is then simply mach_task_self().
+
+In-process the sender audit check is unnecessary (the port name never
+leaves the task), and write_process_memory() must not task_suspend()
+the target task, since that is our own task, server thread included.
+
+servers/bootstrap.h and mach_vm.h are not available on iOS: leave out
+the standalone bootstrap code there and map the few mach_vm_* calls to
+their vm_* equivalents.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ server/mach.c | 75 ++++++++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 65 insertions(+), 10 deletions(-)
+
+diff --git a/server/mach.c b/server/mach.c
+index cce180b..b3a3004 100644
+--- a/server/mach.c
++++ b/server/mach.c
+@@ -42,11 +42,46 @@
+ 
+ #ifdef USE_MACH
+ 
++#include <TargetConditionals.h>
+ #include <mach/mach.h>
+ #include <mach/mach_error.h>
+ #include <mach/thread_act.h>
++#if TARGET_OS_IPHONE
++/* mach_vm.h is not available on iOS; on 64-bit the vm_* calls are equivalent */
++#include <mach/vm_map.h>
++static inline kern_return_t mach_vm_read_overwrite( vm_map_t task, mach_vm_address_t addr, mach_vm_size_t size,
++                                                    mach_vm_address_t data, mach_vm_size_t *outsize )
++{
++    vm_size_t out = 0;
++    kern_return_t ret = vm_read_overwrite( task, addr, size, data, &out );
++    *outsize = out;
++    return ret;
++}
++static inline kern_return_t mach_vm_write( vm_map_t task, mach_vm_address_t addr, vm_offset_t data,
++                                           mach_msg_type_number_t count )
++{
++    return vm_write( task, addr, data, count );
++}
++static inline kern_return_t mach_vm_protect( vm_map_t task, mach_vm_address_t addr, mach_vm_size_t size,
++                                             boolean_t set_max, vm_prot_t prot )
++{
++    return vm_protect( task, addr, size, set_max, prot );
++}
++static inline kern_return_t mach_vm_region( vm_map_t task, mach_vm_address_t *addr, mach_vm_size_t *size,
++                                            vm_region_flavor_t flavor, vm_region_info_t info,
++                                            mach_msg_type_number_t *count, mach_port_t *object_name )
++{
++    vm_address_t a = *addr;
++    vm_size_t sz = 0;
++    kern_return_t ret = vm_region_64( task, &a, &sz, flavor, info, count, object_name );
++    *addr = a;
++    *size = sz;
++    return ret;
++}
++#else
+ #include <mach/mach_vm.h>
+ #include <servers/bootstrap.h>
++#endif
+ 
+ static mach_port_t server_mach_port;
+ 
+@@ -87,15 +122,13 @@ static int is_rosetta( void )
+     return rosetta_status;
+ }
+ 
++#if !TARGET_OS_IPHONE
+ extern kern_return_t bootstrap_register2( mach_port_t bp, name_t service_name, mach_port_t sp, uint64_t flags );
++#endif
+ 
+ /* initialize the process control mechanism */
+ void init_tracing_mechanism(void)
+ {
+-    mach_port_t bp;
+-
+-    if (task_get_bootstrap_port( mach_task_self(), &bp ) != KERN_SUCCESS)
+-        fatal_error( "Can't find bootstrap port\n" );
+     if (mach_port_allocate( mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &server_mach_port ) != KERN_SUCCESS)
+         fatal_error( "Can't allocate port\n" );
+     if  (mach_port_insert_right( mach_task_self(),
+@@ -103,9 +136,26 @@ void init_tracing_mechanism(void)
+                                  server_mach_port,
+                                  MACH_MSG_TYPE_MAKE_SEND ) != KERN_SUCCESS)
+             fatal_error( "Error inserting rights\n" );
+-    if (bootstrap_register2( bp, server_dir, server_mach_port, 0 ) != KERN_SUCCESS)
+-        fatal_error( "Can't check in server_mach_port\n" );
+-    mach_port_deallocate( mach_task_self(), bp );
++
++    /* The in-process server shares its task with the client, so the client uses the port
++     * name directly (see wineserver_inproc_mach_port()) and no bootstrap name is needed;
++     * sandboxed iOS apps can't register one anyway. The client still sends its task port
++     * (i.e. mach_task_self()) and its message port over it, as usual. */
++    if (inproc_server) return;
++
++#if TARGET_OS_IPHONE
++    fatal_error( "the standalone wineserver is not supported on iOS\n" );
++#else
++    {
++        mach_port_t bp;
++
++        if (task_get_bootstrap_port( mach_task_self(), &bp ) != KERN_SUCCESS)
++            fatal_error( "Can't find bootstrap port\n" );
++        if (bootstrap_register2( bp, server_dir, server_mach_port, 0 ) != KERN_SUCCESS)
++            fatal_error( "Can't check in server_mach_port\n" );
++        mach_port_deallocate( mach_task_self(), bp );
++    }
++#endif
+ }
+ 
+ /* return the receive port of the server, for clients in the same task */
+@@ -186,6 +236,10 @@ static bool check_mach_sender( struct process *process, mach_port_t port, const
+     if (process->audit_token)
+         return !memcmp( sender, process->audit_token, sizeof(*sender) );
+ 
++    /* in-process, the server port name is never published outside our own task,
++     * so the sender can only be ourselves */
++    if (inproc_server) return true;
++
+     if (pid_for_task( port, &pid ) || pid != process->unix_pid)
+         return false;
+ 
+@@ -629,8 +683,9 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
+         }
+ 
+         /* The following operations should seem atomic from the perspective of the
+-         * target process. */
+-        if ((ret = task_suspend( process_port )) != KERN_SUCCESS)
++         * target process. We can't suspend our own task though (in-process server),
++         * that would suspend the server thread too. */
++        if (process_port != mach_task_self() && (ret = task_suspend( process_port )) != KERN_SUCCESS)
+             goto out;
+ 
+         /* Iterate over all applicable memory regions until the write is completed. */
+@@ -676,7 +731,7 @@ int write_process_memory( struct process *process, client_ptr_t ptr, data_size_t
+             remaining_size        -= write_size;
+         }
+ 
+-        task_resume( process_port );
++        if (process_port != mach_task_self()) task_resume( process_port );
+     }
+ 
+ out:
+-- 
+2.54.0 (Apple Git-157)
+

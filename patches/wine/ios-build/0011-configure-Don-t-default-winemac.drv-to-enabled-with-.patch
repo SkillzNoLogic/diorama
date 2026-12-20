@@ -1,0 +1,44 @@
+From e1dc98dd2fe248027ead7e6d90b39448dd909c03 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 14:58:28 +1100
+Subject: [PATCH 11/16] configure: Don't default winemac.drv to enabled with
+ --enable-winios.
+
+The generic Darwin default was set before the WiniOS block, so winemac.drv
+(AppKit) was still built.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ configure    | 2 +-
+ configure.ac | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+diff --git a/configure b/configure
+index e90467b..a4d4abe 100755
+--- a/configure
++++ b/configure
+@@ -12410,7 +12410,7 @@ case $host_os in
+     LIBEXT="dylib"
+     DLLFLAGS="$DLLFLAGS -fPIC"
+     LDDLLFLAGS="-fPIC"
+-    enable_winemac_drv=${enable_winemac_drv:-yes}
++    test "x$enable_winios" = xyes || enable_winemac_drv=${enable_winemac_drv:-yes}
+     with_fontconfig=${with_fontconfig:-no}
+         CORETEXT_LIBS="-framework CoreText"
+ 
+diff --git a/configure.ac b/configure.ac
+index 00903d8..6ac9d57 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -982,7 +982,7 @@ case $host_os in
+     LIBEXT="dylib"
+     DLLFLAGS="$DLLFLAGS -fPIC"
+     LDDLLFLAGS="-fPIC"
+-    enable_winemac_drv=${enable_winemac_drv:-yes}
++    test "x$enable_winios" = xyes || enable_winemac_drv=${enable_winemac_drv:-yes}
+     with_fontconfig=${with_fontconfig:-no}
+     dnl declare needed frameworks
+     AC_SUBST(CORETEXT_LIBS,"-framework CoreText")
+-- 
+2.54.0 (Apple Git-157)
+

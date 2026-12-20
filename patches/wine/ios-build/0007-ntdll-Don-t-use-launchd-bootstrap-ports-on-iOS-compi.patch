@@ -1,0 +1,54 @@
+From d7ac9f2461c4dc2c853dddf62c20a867a90f98dc Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 14:51:58 +1100
+Subject: [PATCH 07/16] ntdll: Don't use launchd bootstrap ports on iOS
+ (compile fix only).
+
+<servers/bootstrap.h> is not in the iOS SDK, and a sandboxed app can't
+register launchd names anyway. Skip the task-port exchange with the
+server for now; the in-process wineserver (winios/inproc-server) runs in
+our own task and will provide the ports directly. Marked WINIOS_TODO.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/server.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 17848a1..51b378d 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1472,7 +1472,9 @@ static int server_connect(void)
+ #ifdef __APPLE__
+ #include <mach/mach.h>
+ #include <mach/mach_error.h>
++#ifndef __WINIOS__
+ #include <servers/bootstrap.h>
++#endif
+ 
+ extern NTSTATUS apple_spawn_main_thread(void);
+ static mach_port_t wineserver_port; /* port to send mach messages to wineserver */
+@@ -1524,6 +1526,12 @@ static mach_port_t receive_mach_port( obj_handle_t *handle )
+ /* send our task port to the server */
+ static void init_wineserver_port(void)
+ {
++#ifdef __WINIOS__
++    /* WINIOS_TODO(inproc-server): <servers/bootstrap.h> is not in the iOS SDK and a
++     * sandboxed app can't register launchd names. The in-process wineserver lives in
++     * our own task, so it will set wineserver_port/message_port directly. */
++    return;
++#else
+     mach_port_t bootstrap_port;
+     kern_return_t kret;
+ 
+@@ -1549,6 +1557,7 @@ static void init_wineserver_port(void)
+ 
+     send_mach_port( mach_task_self(), 1 );
+     send_mach_port( message_port, 2 );
++#endif
+ }
+ 
+ /***********************************************************************
+-- 
+2.54.0 (Apple Git-157)
+

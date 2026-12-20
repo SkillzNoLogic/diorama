@@ -1,0 +1,196 @@
+From d3163246237d24d4fdc3d3441b2c0a4d6cd469ab Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 15:06:19 +1100
+Subject: [PATCH 6/8] ntdll: Support connecting to an in-process wineserver.
+
+is_inproc_server() is true on iOS, or when WINEINPROCSERVER=1 is set.
+In that mode the host app has already started the server thread with
+wineserver_thread_start() and passes the client socket in
+WINESERVERSOCKET and the server Mach port in WINESERVERMACHPORT:
+
+- server_init_process() requires WINESERVERSOCKET (it still sets up
+  the config dir like server_connect() does) and never starts a
+  server; start_server() refuses to run;
+- init_wineserver_port() takes the server port from the environment
+  instead of a bootstrap lookup; the bootstrap code is left out on iOS,
+  where servers/bootstrap.h doesn't exist;
+- __wine_main() skips check_command_line(), so the loader is never
+  re-executed (no preloader, no builtin-exe basename handling), and
+  reexec_loader() and exec_wineloader() refuse to exec.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/loader.c       | 16 +++++++++-
+ dlls/ntdll/unix/server.c       | 58 ++++++++++++++++++++++++++++++++++
+ dlls/ntdll/unix/unix_private.h |  1 +
+ 3 files changed, 74 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 348aa7f..22e02dc 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -495,6 +495,8 @@ NTSTATUS exec_wineloader( char **argv, int socketfd, const struct pe_image_info
+     WORD machine = pe_info->machine;
+     char preloader_reserve[64], socket_env[64];
+ 
++    if (is_inproc_server()) return STATUS_NOT_SUPPORTED;  /* can't exec in-process */
++
+     if (pe_info->image_flags & IMAGE_FLAGS_ComPlusNativeReady)
+         machine = is_machine_64bit( native_machine ) ? IMAGE_FILE_MACHINE_AMD64 : native_machine;
+ 
+@@ -552,6 +554,9 @@ void start_server( BOOL debug )
+     char *argv[3];
+     static char debug_flag[] = "-d";
+ 
++    if (is_inproc_server())
++        fatal_error( "in-process server mode: the wineserver must be started by the host application\n" );
++
+     if (!started)
+     {
+         int status;
+@@ -2013,6 +2018,8 @@ static void reexec_loader( int argc, char *argv[], char *extra_arg )
+     WORD machine = current_machine;
+     char **new_argv;
+ 
++    if (is_inproc_server()) fatal_error( "cannot re-exec the wine loader with the in-process server\n" );
++
+     /* have to exec if we have a preloader, or an argument, or if we are the initial wrapper */
+     if (!pre_exec() && !extra_arg && dlsym( RTLD_DEFAULT, "wine_main_preload_info" )) return;
+ 
+@@ -2104,7 +2111,14 @@ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
+     main_argv = argv;
+ 
+     init_paths();
+-    if (!getenv( "WINELOADERNOEXEC" ) || argc <= 1) check_command_line( argc, argv );
++    /* With the in-process server the host app calls us directly (argv[0] = "wine",
++     * argv[1] = program); there is no preloader and nothing to re-exec, so the
++     * wine_main_preload_info export is optional. */
++    if (is_inproc_server())
++    {
++        if (argc <= 1) fatal_error( "in-process server mode: no program to run\n" );
++    }
++    else if (!getenv( "WINELOADERNOEXEC" ) || argc <= 1) check_command_line( argc, argv );
+     unsetenv( "WINELOADERNOEXEC" );
+ 
+ #ifdef RLIMIT_NOFILE
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 17848a1..bb8474b 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -64,6 +64,7 @@
+ #endif
+ #include <unistd.h>
+ #ifdef __APPLE__
++#include <TargetConditionals.h>
+ #include <crt_externs.h>
+ #include <spawn.h>
+ #ifndef _POSIX_SPAWN_DISABLE_ASLR
+@@ -1361,6 +1362,32 @@ static int setup_config_dir(void)
+ }
+ 
+ 
++/***********************************************************************
++ *           is_inproc_server
++ *
++ * Check whether the wineserver runs as a thread of this process, started by the host
++ * application with wineserver_thread_start() (server/wineserver_inproc.h). This is
++ * always the case on iOS, where no other process can be spawned, and can be requested
++ * elsewhere with WINEINPROCSERVER=1. The host passes the client socket in
++ * WINESERVERSOCKET and the server Mach port in WINESERVERMACHPORT.
++ */
++BOOL is_inproc_server(void)
++{
++    static int inproc = -1;
++
++    if (inproc == -1)
++    {
++#if defined(__APPLE__) && TARGET_OS_IPHONE
++        inproc = 1;
++#else
++        const char *env = getenv( "WINEINPROCSERVER" );
++        inproc = env && atoi( env );
++#endif
++    }
++    return inproc;
++}
++
++
+ /***********************************************************************
+  *           server_connect_error
+  *
+@@ -1472,7 +1499,9 @@ static int server_connect(void)
+ #ifdef __APPLE__
+ #include <mach/mach.h>
+ #include <mach/mach_error.h>
++#if !TARGET_OS_IPHONE
+ #include <servers/bootstrap.h>
++#endif
+ 
+ extern NTSTATUS apple_spawn_main_thread(void);
+ static mach_port_t wineserver_port; /* port to send mach messages to wineserver */
+@@ -1527,6 +1556,22 @@ static void init_wineserver_port(void)
+     mach_port_t bootstrap_port;
+     kern_return_t kret;
+ 
++    if (is_inproc_server())
++    {
++        /* same task as the server: use its receive port name directly */
++        const char *env = getenv( "WINESERVERMACHPORT" );
++
++        if (!env || !(wineserver_port = strtoul( env, NULL, 10 )))
++            fatal_error( "in-process server: WINESERVERMACHPORT is not set\n" );
++        unsetenv( "WINESERVERMACHPORT" );
++        goto send_ports;
++    }
++
++#if TARGET_OS_IPHONE
++    (void)bootstrap_port;
++    (void)kret;
++    fatal_error( "only the in-process wineserver is supported on iOS\n" );
++#else
+     if (task_get_bootstrap_port(mach_task_self(), &bootstrap_port) != KERN_SUCCESS) return;
+ 
+     if (!server_dir)
+@@ -1540,7 +1585,9 @@ static void init_wineserver_port(void)
+         fatal_error( "cannot find the server port: 0x%08x\n", kret );
+ 
+     mach_port_deallocate(mach_task_self(), bootstrap_port);
++#endif
+ 
++send_ports:
+     if (mach_port_allocate( mach_task_self(), MACH_PORT_RIGHT_RECEIVE, &message_port ) != KERN_SUCCESS)
+         fatal_error( "Can't allocate port\n" );
+     if (mach_port_insert_right( mach_task_self(), message_port, message_port,
+@@ -1699,6 +1746,17 @@ void server_init_process( struct thread_data *data )
+     struct sigaction sig_act;
+ 
+     server_pid = -1;
++    if (is_inproc_server())
++    {
++        /* the server runs as a thread of this process and was started by the host app,
++         * which must have passed us a connected socket; never try to spawn one */
++        if (!env_socket)
++            fatal_error( "in-process server mode, but WINESERVERSOCKET is not set; "
++                         "the host must call wineserver_thread_start() first\n" );
++        /* set up the prefix as server_connect() would, then return to the initial dir */
++        initial_cwd = setup_config_dir();
++        if (fchdir( initial_cwd ) == -1) fatal_perror( "fchdir to initial directory" );
++    }
+     if (env_socket)
+     {
+         fd_socket = atoi( env_socket );
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 81b5471..d45dc17 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -251,6 +251,7 @@ extern NTSTATUS load_main_exe( UNICODE_STRING *nt_name, USHORT load_machine );
+ extern NTSTATUS load_start_exe( UNICODE_STRING *nt_name );
+ extern ULONG_PTR redirect_arm64ec_rva( void *module, ULONG_PTR rva, const IMAGE_ARM64EC_METADATA *metadata );
+ extern void start_server( BOOL debug );
++extern BOOL is_inproc_server(void);
+ 
+ extern unsigned int server_call_unlocked( void *req_ptr );
+ extern void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
+-- 
+2.54.0 (Apple Git-157)
+

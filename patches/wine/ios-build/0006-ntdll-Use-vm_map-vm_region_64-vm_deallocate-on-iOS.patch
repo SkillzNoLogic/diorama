@@ -1,0 +1,44 @@
+From 2b548ae8c0e93c8c840ff6ec1cbfc9cd0d93dcea Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 14:51:44 +1100
+Subject: [PATCH 06/16] ntdll: Use vm_map/vm_region_64/vm_deallocate on iOS.
+
+<mach/mach_vm.h> is marked unsupported in the iOS SDK. On a 64-bit task
+the vm_* variants from <mach/vm_map.h> are equivalent.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/virtual.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index b86bef7..30b9f17 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -66,11 +66,22 @@
+ #if defined(__APPLE__)
+ #define host_page_size mac_host_page_size
+ # include <mach/mach_init.h>
+-# include <mach/mach_vm.h>
++# ifndef __WINIOS__
++#  include <mach/mach_vm.h>
++# endif
+ # include <mach/task.h>
+ # include <mach/thread_state.h>
+ # include <mach/vm_map.h>
+ #undef host_page_size
++# ifdef __WINIOS__
++/* <mach/mach_vm.h> is "unsupported" in the iOS SDK; on a 64-bit task the
++ * vm_* calls from <mach/vm_map.h> take the same 64-bit values. */
++#  define mach_vm_address_t  vm_address_t
++#  define mach_vm_size_t     vm_size_t
++#  define mach_vm_map        vm_map
++#  define mach_vm_region     vm_region_64
++#  define mach_vm_deallocate vm_deallocate
++# endif
+ #endif
+ 
+ #if defined(HAVE_LINUX_USERFAULTFD_H) && defined(HAVE_LINUX_FS_H) && !defined(__ANDROID__)
+-- 
+2.54.0 (Apple Git-157)
+

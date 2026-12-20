@@ -1,0 +1,442 @@
+// Wine launcher: in-process wineserver + ntdll __wine_main on a dedicated thread.
+// See wi_wine.h and docs/m2/first-device-run.md.
+#include "wi_wine.h"
+#include "wi_jit.h"
+#include "winios_host.h"
+
+#include <copyfile.h>
+#include <dlfcn.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <mach-o/dyld.h>
+#include <mach/mach.h>
+#include <pthread.h>
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/time.h>
+#include <time.h>
+#include <unistd.h>
+
+// ---- in-process wineserver API (server/wineserver_inproc.h, winios/m2-merge) ---------
+// Declared here so the app builds without the staged runtime; resolved with dlsym.
+typedef void (*wineserver_exit_callback)(int status, const char *message, void *context);
+struct wineserver_inproc_options {
+    unsigned int size;
+    const char *nls_dir;
+    int debug_level;
+    int idle_timeout;
+    wineserver_exit_callback on_exit;
+    void *context;
+};
+typedef int (*wineserver_thread_start_fn)(int *client_fd_out, const char *prefix_dir,
+                                          const struct wineserver_inproc_options *options);
+typedef int (*wineserver_inproc_setenv_fn)(int client_fd);
+typedef void (*wine_main_fn)(int argc, char *argv[]);
+
+static char g_error[512];
+static char g_log_path[1024];
+static int g_log_fd = -1;
+static struct timeval g_t0;
+static bool g_launched;
+
+static void set_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
+static void set_error(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g_error, sizeof g_error, fmt, ap);
+    va_end(ap);
+    wi_wine_log("error: %s", g_error);
+}
+
+const char *wi_wine_error(void) { return g_error; }
+const char *wi_wine_log_path(void) { return g_log_path; }
+
+void wi_wine_log(const char *fmt, ...) {
+    char msg[1024];
+    struct timeval now;
+    gettimeofday(&now, NULL);
+    double t = g_t0.tv_sec ? (double)(now.tv_sec - g_t0.tv_sec) + (now.tv_usec - g_t0.tv_usec) / 1e6 : 0;
+    int n = snprintf(msg, sizeof msg, "[winios %7.3fs] ", t);
+    va_list ap;
+    va_start(ap, fmt);
+    n += vsnprintf(msg + n, sizeof msg - (size_t)n - 1, fmt, ap);
+    va_end(ap);
+    if (n > (int)sizeof msg - 2) n = (int)sizeof msg - 2;
+    msg[n++] = '\n';
+    // The log fd is stderr once stdio is captured; before that, write to both.
+    if (g_log_fd >= 0) write(g_log_fd, msg, (size_t)n);
+    if (g_log_fd != STDERR_FILENO) write(STDERR_FILENO, msg, (size_t)n);
+}
+
+// ---- paths -----------------------------------------------------------------------------
+static void bundle_path(char *out, size_t len, const char *rel) {
+    char exe[1024];
+    uint32_t sz = sizeof exe;
+    if (_NSGetExecutablePath(exe, &sz) != 0) exe[0] = 0;
+    char *slash = strrchr(exe, '/');
+    if (slash) *slash = 0;
+    snprintf(out, len, "%s/%s", exe, rel);
+}
+
+static bool exists(const char *path) {
+    struct stat st;
+    return stat(path, &st) == 0;
+}
+
+#define NTDLL_REL  "wine/lib/wine/aarch64-unix/ntdll.so"
+#define PEDIR_REL  "wine/lib/wine/aarch64-windows"
+#define NLS_REL    "wine/share/wine/nls"
+#define SERVER_REL "Frameworks/libwineserver_inproc.dylib"
+#define TEMPLATE_REL "wine/prefix-template"
+
+bool wi_wine_runtime_present(void) {
+    const char *rels[] = { NTDLL_REL, PEDIR_REL "/ntdll.dll", PEDIR_REL "/kernel32.dll",
+                           NLS_REL "/l_intl.nls", SERVER_REL };
+    char p[1200];
+    for (size_t i = 0; i < sizeof rels / sizeof *rels; i++) {
+        bundle_path(p, sizeof p, rels[i]);
+        if (!exists(p)) return false;
+    }
+    return true;
+}
+
+wi_wine_options wi_wine_default_options(void) {
+    wi_wine_options o = {0};
+    o.jit_mode = WI_WINE_JIT_NONE;
+    o.jit_reserve = 32u << 20;
+    o.capture_stdio = true;
+    return o;
+}
+
+// ---- prefix ------------------------------------------------------------------------------
+static int mkdirs(const char *path) {
+    char tmp[1200];
+    strlcpy(tmp, path, sizeof tmp);
+    for (char *p = tmp + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(tmp, 0755) && errno != EEXIST) return -1;
+        *p = '/';
+    }
+    return (mkdir(tmp, 0755) && errno != EEXIST) ? -1 : 0;
+}
+
+int wi_wine_prepare_prefix(const char *prefix_dir, const char *exe_src, const char *exe_name) {
+    char p[1200], q[1200];
+    snprintf(p, sizeof p, "%s/drive_c", prefix_dir);
+    if (!exists(p)) {
+        char tmpl[1200];
+        bundle_path(tmpl, sizeof tmpl, TEMPLATE_REL);
+        if (mkdirs(prefix_dir)) { set_error("mkdir %s: %s", prefix_dir, strerror(errno)); return -1; }
+        if (exists(tmpl)) {
+            snprintf(q, sizeof q, "%s/drive_c", tmpl);
+            wi_wine_log("prefix: copying template %s -> %s", tmpl, prefix_dir);
+            if (copyfile(tmpl, prefix_dir, NULL, COPYFILE_ALL | COPYFILE_RECURSIVE) != 0) {
+                set_error("copying prefix template: %s", strerror(errno));
+                return -1;
+            }
+        } else {
+            wi_wine_log("prefix: no template bundled; creating a minimal prefix in %s", prefix_dir);
+            const char *dirs[] = { "drive_c/windows/system32", "drive_c/windows/temp",
+                                   "drive_c/users/Public", "drive_c/Program Files", "dosdevices" };
+            for (size_t i = 0; i < sizeof dirs / sizeof *dirs; i++) {
+                snprintf(q, sizeof q, "%s/%s", prefix_dir, dirs[i]);
+                if (mkdirs(q)) { set_error("mkdir %s: %s", q, strerror(errno)); return -1; }
+            }
+        }
+    }
+    // dosdevices as ntdll's setup_config_dir() would create them for a new prefix.
+    snprintf(q, sizeof q, "%s/dosdevices", prefix_dir);
+    mkdirs(q);
+    snprintf(q, sizeof q, "%s/dosdevices/c:", prefix_dir);
+    struct stat st;
+    if (lstat(q, &st)) symlink("../drive_c", q);
+    snprintf(q, sizeof q, "%s/dosdevices/z:", prefix_dir);
+    if (lstat(q, &st)) symlink("/", q);
+
+    if (exe_src && exe_name) {
+        snprintf(q, sizeof q, "%s/drive_c/%s", prefix_dir, exe_name);
+        unlink(q);
+        if (copyfile(exe_src, q, NULL, COPYFILE_DATA) != 0) {
+            set_error("copying %s -> %s: %s", exe_src, q, strerror(errno));
+            return -1;
+        }
+        wi_wine_log("prefix: installed %s as C:\\%s", exe_src, exe_name);
+    }
+    return 0;
+}
+
+// ---- logging / exit ------------------------------------------------------------------------
+static void at_exit(void) {
+    // ntdll ends the Windows process with exit(); everything after it is gone.
+    fflush(stdout);
+    fflush(stderr);
+    wi_wine_log("exit() called: the Windows process ended (or Wine hit a fatal error); app terminates");
+    if (g_log_fd >= 0) fsync(g_log_fd);
+}
+
+static int open_log(const char *path) {
+    if (path) {
+        strlcpy(g_log_path, path, sizeof g_log_path);
+    } else {
+        char dir[1100];
+        const char *home = getenv("HOME");
+        snprintf(dir, sizeof dir, "%s/Documents/wine-logs", home ? home : "/tmp");
+        mkdirs(dir);
+        time_t now = time(NULL);
+        struct tm tm;
+        localtime_r(&now, &tm);
+        char stamp[32];
+        strftime(stamp, sizeof stamp, "%Y%m%d-%H%M%S", &tm);
+        snprintf(g_log_path, sizeof g_log_path, "%s/run-%s-%d.log", dir, stamp, getpid());
+    }
+    int fd = open(g_log_path, O_WRONLY | O_CREAT | O_TRUNC | O_APPEND | O_CLOEXEC, 0644);
+    if (fd < 0) { set_error("open log %s: %s", g_log_path, strerror(errno)); return -1; }
+    g_log_fd = fd;
+    return 0;
+}
+
+static void capture_stdio(void) {
+    fflush(stdout);
+    fflush(stderr);
+    int null_fd = open("/dev/null", O_RDONLY);
+    if (null_fd >= 0) { dup2(null_fd, STDIN_FILENO); close(null_fd); }
+    // fd 1 = the Windows program's stdout (ntdll wraps unix fd 1 as its std handle: not a
+    // tty, so no conhost); fd 2 = Wine's debug channel output and server traces.
+    dup2(g_log_fd, STDOUT_FILENO);
+    dup2(g_log_fd, STDERR_FILENO);
+    close(g_log_fd);
+    g_log_fd = STDERR_FILENO;
+    setvbuf(stdout, NULL, _IONBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
+}
+
+static void server_exited(int status, const char *message, void *ctx) {
+    (void)ctx;
+    wi_wine_log("wineserver thread ended: status %d %s", status, message ? message : "");
+    if (status) {
+        if (g_log_fd >= 0) fsync(g_log_fd);
+        abort();  // Wine can't continue without its server (inproc-server.md §4.3)
+    }
+}
+
+// ---- JIT ---------------------------------------------------------------------------------
+static int setup_jit(const wi_wine_options *o) {
+    if (o->jit_mode == WI_WINE_JIT_NONE) {
+        wi_wine_log("jit: none (debugger attached: %d)", wi_jit_debugger_attached());
+        return 0;
+    }
+    if (!wi_jit_debugger_attached()) {
+        set_error("jit: mode %d needs an attached debugger serving the JIT protocol", o->jit_mode);
+        return -1;
+    }
+    size_t reserve = o->jit_reserve ? o->jit_reserve : (32u << 20);
+    const char *err = wi_jit_init(reserve);
+    if (err) { set_error("jit: wi_jit_init(%zu MB): %s", reserve >> 20, err); return -1; }
+    wi_jit_status s = wi_jit_get_status();
+    wi_wine_log("jit: %zu MB code cache primed in %.2f s (server ext %d)", s.reserve >> 20,
+                s.prime_seconds, s.server_extensions);
+    if (o->jit_mode == WI_WINE_JIT_DETACH) {
+        if (!wi_jit_detach(true)) { set_error("jit: detach: %s", wi_jit_error()); return -1; }
+        wi_wine_log("jit: debugger detached (signals no longer go through it)");
+    }
+    return 0;
+}
+
+// ---- host hooks (ntdll asks us for executable memory; docs/m2/ntdll-host-hooks.md) --------
+// Called with ntdll's virtual-memory lock held and async signals blocked, from any Wine
+// thread: no Wine calls, no locks a Wine thread could hold. Only wi_jit's brk may trap.
+static void *h_make_exec(void *a, size_t n) {
+    void *rw = wi_jit_make_executable_at(a, n);
+    if (!rw) wi_wine_log("hook: make_executable_at(%p, 0x%zx) failed: %s", a, n, wi_jit_error());
+    return rw;
+}
+static int h_release(void *a) { return wi_jit_release_alias(a); }
+static void h_flush(void *rx, size_t n) { wi_jit_flush(rx, n); }
+static int h_available(void) { return wi_jit_debugger_attached() && !wi_jit_get_status().detached; }
+static int h_alloc(size_t n, size_t al, void **rx, void **rw) {
+    if (!wi_jit_is_initialized() || wi_jit_get_status().detached) return WINIOS_JIT_UNAVAILABLE;
+    wi_jit_block b = wi_jit_alloc(n, al);
+    if (!b.rx) return WINIOS_JIT_NO_MEMORY;
+    *rx = b.rx;
+    *rw = b.rw;
+    return WINIOS_JIT_OK;
+}
+static void h_free(void *rx, void *rw, size_t n) { wi_jit_free((wi_jit_block){ rx, rw, n }); }
+static size_t h_page(void) { return WI_JIT_PAGE; }
+static void h_log(int lvl, const char *m) { wi_wine_log("ntdll[%d]: %s", lvl, m); }
+
+static bool g_hooks_set;
+
+static int setup_host_hooks(void *ntdll) {
+    winios_set_host_hooks_fn set = (winios_set_host_hooks_fn)dlsym(ntdll, "__wine_winios_set_host_hooks");
+    if (!set) {
+        wi_wine_log("hooks: ntdll has no __wine_winios_set_host_hooks; running without JIT hooks "
+                    "(native PE images can't become executable)");
+        return 0;
+    }
+    static const struct winios_host_hooks hooks = {
+        .size = sizeof(hooks), .version = WINIOS_HOST_HOOKS_VERSION,
+        .jit_make_executable_at = h_make_exec, .jit_release_alias = h_release, .jit_flush = h_flush,
+        .jit_available = h_available, .jit_alloc = h_alloc, .jit_free = h_free,
+        .host_page_size = h_page, .log = h_log, .jit_error = wi_jit_error,
+    };
+    int rc = set(&hooks);
+    if (rc) { set_error("__wine_winios_set_host_hooks returned %d", rc); return -1; }
+    g_hooks_set = true;
+    wi_wine_log("hooks: installed (version %d)", WINIOS_HOST_HOOKS_VERSION);
+    return 0;
+}
+
+// ---- address-space diagnostics -------------------------------------------------------------
+// Logs the task's VM limits and every mapped region (top-level), so Wine-side placement
+// problems (KUSER_SHARED_DATA, reserve_area, image bases) can be read from the run log.
+static void log_address_space(const char *when) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) == KERN_SUCCESS)
+        wi_wine_log("vm (%s): min_address 0x%llx max_address 0x%llx, footprint %llu MB", when,
+                    (unsigned long long)info.min_address, (unsigned long long)info.max_address,
+                    (unsigned long long)info.phys_footprint >> 20);
+    vm_address_t addr = 0;
+    int n = 0;
+    for (;;) {
+        vm_size_t size = 0;
+        natural_t depth = 0;
+        struct vm_region_submap_info_64 ri;
+        mach_msg_type_number_t c = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (vm_region_recurse_64(mach_task_self(), &addr, &size, &depth, (vm_region_recurse_info_t)&ri, &c) != KERN_SUCCESS)
+            break;
+        // Collapse the many small regions below 4 GB-ish app/dyld area: print big ones and
+        // everything above 8 GB.
+        if (size >= (64u << 20) || addr >= 0x200000000ull ||
+            (addr + size > 0x130000000ull && addr < 0x180000000ull))
+            wi_wine_log("vm   0x%011llx-0x%011llx %7llu MB prot %d/%d%s", (unsigned long long)addr,
+                        (unsigned long long)(addr + size), (unsigned long long)size >> 20,
+                        ri.protection, ri.max_protection, ri.is_submap ? " submap" : "");
+        n++;
+        addr += size;
+    }
+    wi_wine_log("vm (%s): %d regions", when, n);
+    // Which KUSER_SHARED_DATA-style addresses (low 32 bits 0x7ffe0000) can be mapped fixed?
+    static const unsigned long long probes[] = {
+        0x140000000ull, 0x7fffe0000ull, 0x17ffe0000ull, 0xf7ffe0000ull, 0x107ffe0000ull, 0x707ffe0000ull, 0x7f7ffe0000ull,
+    };
+    for (size_t i = 0; i < sizeof probes / sizeof *probes; i++) {
+        vm_address_t a = (vm_address_t)probes[i];
+        kern_return_t kr = vm_allocate(mach_task_self(), &a, 0x10000, VM_FLAGS_FIXED);
+        wi_wine_log("vm probe: vm_allocate FIXED 64 KB at 0x%llx -> %s", probes[i], mach_error_string(kr));
+        if (kr == KERN_SUCCESS) vm_deallocate(mach_task_self(), a, 0x10000);
+    }
+    void *big = mmap(NULL, 64ull << 30, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0);
+    wi_wine_log("vm probe: mmap(NULL, 64 GB, PROT_NONE) -> %p", big);
+    if (big != MAP_FAILED) munmap(big, 64ull << 30);
+}
+
+// ---- launch --------------------------------------------------------------------------------
+static wine_main_fn g_wine_main;
+static int g_argc;
+static char **g_argv;
+
+static void *wine_thread(void *arg) {
+    (void)arg;
+    pthread_setname_np("wine-main");
+    wi_wine_log("calling __wine_main(%d, {\"%s\", \"%s\", ...}) on thread %p", g_argc, g_argv[0],
+                g_argv[1], (void *)pthread_self());
+    fsync(g_log_fd);
+    g_wine_main(g_argc, g_argv);
+    wi_wine_log("__wine_main returned (unexpected)");
+    return NULL;
+}
+
+int wi_wine_launch(const char *prefix_dir, const char *exe_windows_path,
+                   int argc, const char *const *argv) {
+    wi_wine_options o = wi_wine_default_options();
+    return wi_wine_launch_ex(&o, prefix_dir, exe_windows_path, argc, argv);
+}
+
+int wi_wine_launch_ex(const wi_wine_options *o, const char *prefix_dir,
+                      const char *exe_windows_path, int argc, const char *const *argv) {
+    if (g_launched) { set_error("Wine was already launched in this process (one run per launch)"); return -1; }
+    gettimeofday(&g_t0, NULL);
+    if (open_log(o->log_path)) return -1;
+    atexit(at_exit);
+    wi_wine_log("launch: prefix %s, program %s (+%d args), log %s", prefix_dir, exe_windows_path,
+                argc, g_log_path);
+
+    char ntdll_path[1200], server_path[1200], nls_dir[1200];
+    bundle_path(ntdll_path, sizeof ntdll_path, NTDLL_REL);
+    bundle_path(server_path, sizeof server_path, SERVER_REL);
+    bundle_path(nls_dir, sizeof nls_dir, NLS_REL);
+    if (!wi_wine_runtime_present()) {
+        set_error("the Wine runtime is not bundled (run scripts/stage-wine-runtime.sh, rebuild)");
+        return -1;
+    }
+
+    // 1. Executable memory. Before stdio capture so failures show in the app's own stderr too.
+    if (setup_jit(o)) return -1;
+
+    // 2. ntdll.so (signed dylib in the bundle). Only dlopen here; __wine_main runs later.
+    void *ntdll = dlopen(ntdll_path, RTLD_NOW | RTLD_LOCAL);
+    if (!ntdll) { set_error("dlopen ntdll.so: %s", dlerror()); return -1; }
+    g_wine_main = (wine_main_fn)dlsym(ntdll, "__wine_main");
+    if (!g_wine_main) { set_error("ntdll.so has no __wine_main"); return -1; }
+    wi_wine_log("ntdll.so loaded from %s", ntdll_path);
+    if (setup_host_hooks(ntdll)) return -1;
+
+    // 3. Environment (before the server: it reads WINEPREFIX only through prefix_dir).
+    setenv("WINEPREFIX", prefix_dir, 1);
+    if (o->winedebug) setenv("WINEDEBUG", o->winedebug, 1);
+    if (!getenv("LANG")) setenv("LANG", "en_US.UTF-8", 1);
+    if (!getenv("USER")) setenv("USER", "winios", 1);
+    unsetenv("WINEDLLPATH");  // dll_dir comes from ntdll.so's location in the bundle
+    unsetenv("WINELOADER");
+    wi_wine_log("env: WINEPREFIX=%s WINEDEBUG=%s LANG=%s HOME=%s", prefix_dir,
+                getenv("WINEDEBUG") ? getenv("WINEDEBUG") : "(unset)", getenv("LANG"), getenv("HOME"));
+
+    // 4. From here on, Wine and the server write to fds 1/2: capture them into the log.
+    if (o->capture_stdio) capture_stdio();
+
+    // 5. In-process wineserver.
+    void *srv = dlopen(server_path, RTLD_NOW | RTLD_LOCAL);
+    if (!srv) { set_error("dlopen server: %s", dlerror()); return -1; }
+    wineserver_thread_start_fn start = (wineserver_thread_start_fn)dlsym(srv, "wineserver_thread_start");
+    wineserver_inproc_setenv_fn set_env = (wineserver_inproc_setenv_fn)dlsym(srv, "wineserver_inproc_setenv");
+    if (!start || !set_env) { set_error("server library lacks the wineserver_* API"); return -1; }
+    struct wineserver_inproc_options so = {
+        .size = sizeof so, .nls_dir = nls_dir, .debug_level = o->server_debug,
+        .idle_timeout = 0, .on_exit = server_exited, .context = NULL,
+    };
+    int client_fd = -1;
+    if (start(&client_fd, prefix_dir, &so) != 0) {
+        set_error("wineserver_thread_start failed: %s", strerror(errno));
+        return -1;
+    }
+    if (set_env(client_fd) != 0) { set_error("wineserver_inproc_setenv failed"); return -1; }
+    wi_wine_log("wineserver: running in-process, client fd %d, WINESERVERSOCKET=%s WINESERVERMACHPORT=%s",
+                client_fd, getenv("WINESERVERSOCKET"), getenv("WINESERVERMACHPORT"));
+
+    log_address_space("before __wine_main");
+
+    // 6. __wine_main on its own thread (never returns: the program's exit ends the process).
+    g_argc = 2 + argc;
+    g_argv = calloc((size_t)g_argc + 1, sizeof *g_argv);
+    g_argv[0] = strdup("wine");
+    g_argv[1] = strdup(exe_windows_path);
+    for (int i = 0; i < argc; i++) g_argv[2 + i] = strdup(argv[i]);
+
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, 16u << 20);
+    pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+    pthread_t th;
+    int rc = pthread_create(&th, &attr, wine_thread, NULL);
+    pthread_attr_destroy(&attr);
+    if (rc) { set_error("pthread_create: %s", strerror(rc)); return -1; }
+    g_launched = true;
+    return 0;
+}

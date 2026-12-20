@@ -1,0 +1,841 @@
+From 0f2452a664e2ab1a8765407bdf12292a31483e5a Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 15:36:17 +1100
+Subject: [PATCH 5/6] ntdll: Make native code executable through the host hooks
+ on iOS.
+
+On iOS a page can only run code if it was never touched, was made r-x
+and was then prepared by an attached debugger; a page that was ever
+writable can never become executable in place. Route every place that
+gives memory host execute permission through the app's hooks:
+
+- Only native code needs PROT_EXEC: views get VPROT_NATIVE_CODE for
+  ARM64/ARM64X/ARM64EC images, ARM64EC code allocations
+  (MEM_EXTENDED_PARAMETER_EC_CODE) and every allocation in a native
+  ARM64 process. x86-64 code is read as data by the emulator, so its
+  pages never get PROT_EXEC.
+- mprotect_range() has an iOS version that primes host pages when they
+  become executable (move-and-copy if already touched, done by the
+  hook), turns primed pages back into writable copies when write access
+  is requested (writable wins over executable on a mixed 16 KB page),
+  and keeps primed pages r-x otherwise. Ranges are forgotten when their
+  pages are unmapped or replaced.
+- Native PE images are mapped fresh, the host pages of their executable
+  sections are primed before anything is written, and the header and
+  section data are read in through the returned RW alias instead of
+  read()/mmap() into the target. All relocations (dynamic base, ARM64X
+  fixups, and images not at their preferred base) are applied there,
+  through the alias, since code pages can't be written later. Gaps
+  between sections are set read-only so they don't make their host page
+  writable. Native images are placed below 64 GB (JIT protocol limit).
+- Native write+execute requests and execute requests while the JIT is
+  unavailable fail with STATUS_DYNAMIC_CODE_BLOCKED, like Windows'
+  arbitrary code guard, instead of returning non-executable memory.
+- The macOS W^X fault flip is disabled; it can't work on iOS.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/virtual.c | 544 ++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 517 insertions(+), 27 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 61ccfcb..2f74367 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -148,6 +148,11 @@ struct file_view
+ #define VPROT_SYSTEM           0x0200  /* system view (underlying mmap not under our control) */
+ #define VPROT_PLACEHOLDER      0x0400
+ #define VPROT_FREE_PLACEHOLDER 0x0800
++#define VPROT_NATIVE_CODE      0x1000  /* WiniOS: native (ARM64/ARM64EC) code here needs host PROT_EXEC */
++#define VPROT_JIT_POOL         0x2000  /* WiniOS: block of the app's pre-primed JIT pool (rx side) */
++
++/* the JIT protocol (StikDebug) can only prepare memory below 64 GB */
++#define WINIOS_JIT_LIMIT ((ULONG_PTR)0x1000000000)
+ 
+ /* Conversion from VPROT_* to Win32 flags */
+ static const BYTE VIRTUAL_Win32Flags[16] =
+@@ -219,6 +224,15 @@ static struct list teb_list = LIST_INIT( teb_list );
+ 
+ #define VIRTUAL_DEBUG_DUMP_VIEW(view) do { if (TRACE_ON(virtual)) dump_view(view); } while (0)
+ 
++#ifdef __WINIOS__
++/* the host pages in [start, start+size) are being replaced or unmapped: they are no longer primed */
++#define WINIOS_FORGET_EXEC(start,size) \
++    winios_exec_remove( ROUND_ADDR( (start), host_page_mask ), \
++                        (char *)ROUND_SIZE( 0, (char *)(start) + (size), host_page_mask ))
++#else
++#define WINIOS_FORGET_EXEC(start,size) do { } while (0)
++#endif
++
+ #ifndef MAP_NORESERVE
+ #define MAP_NORESERVE 0
+ #endif
+@@ -301,6 +315,11 @@ static inline BOOL needs_force_exec( const void *addr )
+ /* check if a write or exec fault can be caused by write+exec being disallowed */
+ static inline BOOL is_write_exec_fault( const void *addr, BYTE vprot )
+ {
++#ifdef __WINIOS__
++    /* Flipping a page between rw- and r-x on faults can't work on iOS: a page that
++     * was ever writable can't become executable again. See mprotect_range(). */
++    return FALSE;
++#endif
+     if (!write_exec_disallowed) return FALSE;
+     if (!(vprot & (VPROT_WRITE | VPROT_WRITECOPY))) return FALSE;  /* not writable */
+     if (vprot & VPROT_EXEC) return TRUE;  /* explicit exec */
+@@ -1539,6 +1558,7 @@ static void unmap_area( void *start, size_t size )
+     assert( !((UINT_PTR)start & host_page_mask) );
+     size = ROUND_SIZE( 0, size, host_page_mask );
+     end = (char *)start + size;
++    WINIOS_FORGET_EXEC( start, size );
+ 
+     for (area = find_mem_area( start ); start < end; start = mem_area_base( ++area ))
+     {
+@@ -1739,6 +1759,8 @@ static NTSTATUS get_vprot_flags( DWORD protect, unsigned int *vprot, BOOL image
+ }
+ 
+ 
++#ifndef __WINIOS__
++
+ /***********************************************************************
+  *           mprotect_exec
+  *
+@@ -1760,12 +1782,116 @@ static inline int mprotect_exec( void *base, size_t size, int unix_prot )
+     return mprotect( base, size, unix_prot );
+ }
+ 
++#endif  /* __WINIOS__ */
++
+ 
+ /***********************************************************************
+  *           mprotect_range
+  *
+  * Call mprotect on a page range, applying the protections from the per-page byte.
+  */
++#ifdef __WINIOS__
++
++/***********************************************************************
++ *           winios_host_prot
++ *
++ * Host protection wanted for a host page on iOS. Only native code (ARM64,
++ * ARM64EC, the JIT pool) needs PROT_EXEC; x86-64 code is read as data by the
++ * emulator, so its pages never get PROT_EXEC.
++ */
++static int winios_host_prot( const char *page, BYTE set, BYTE clear, BOOL native )
++{
++    int prot = get_unix_prot( (get_host_page_vprot( page ) & ~clear) | set );
++    if (!native) prot &= ~PROT_EXEC;
++    return prot;
++}
++
++/***********************************************************************
++ *           winios_apply_prot
++ *
++ * Apply a host protection to a run of host pages that are either all primed or
++ * all not primed. Primed pages are r-x and must never be made writable in place:
++ *  - executable, not writable: prime them if needed (contents are preserved);
++ *  - writable: if primed, replace them by writable copies (no longer executable;
++ *    priming them again later is a move-and-copy, done by the host hook);
++ *  - neither: primed pages stay r-x (readable; un-priming would cost a re-prime).
++ * Writable wins over executable: a 16 KB host page that mixes code and writable
++ * data can't run code while it is writable.
++ */
++static BOOL winios_prime_failed;
++
++static int winios_apply_prot( char *addr, size_t size, int prot, BOOL primed )
++{
++    void *alias;
++
++    if ((prot & PROT_EXEC) && (prot & PROT_WRITE))
++    {
++        WARN( "write+exec requested for native code at %p-%p, dropping exec\n", addr, addr + size );
++        prot &= ~PROT_EXEC;
++    }
++    if (prot & PROT_EXEC)
++    {
++        if (primed) return 0;
++        if (!(alias = winios_prime( addr, size, "protection change" )))
++        {
++            winios_prime_failed = TRUE;
++            mprotect( addr, size, prot & ~PROT_EXEC );
++            return -1;
++        }
++        winios_prime_done( addr, size );
++        return 0;
++    }
++    if (primed)
++    {
++        if (!(prot & PROT_WRITE)) return 0;
++        return winios_unprime( addr, size, prot ) ? 0 : -1;
++    }
++    return mprotect( addr, size, prot );
++}
++
++/***********************************************************************
++ *           mprotect_range
++ *
++ * iOS version: apply the protections from the per-page bytes, priming or
++ * un-priming host pages as needed.
++ */
++static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
++{
++    char *addr = ROUND_ADDR( base, host_page_mask );
++    char *end = addr + ROUND_SIZE( base, size, host_page_mask );
++    int ret = 0;
++
++    while (addr < end)
++    {
++        struct file_view *view = find_view( addr, 0 );
++        char *run_end, *limit = addr + host_page_size;
++        BOOL native = FALSE, primed;
++        int prot;
++
++        if (view)
++        {
++            /* host pages are never shared between views */
++            limit = min( end, (char *)ROUND_SIZE( 0, (char *)view->base + view->size, host_page_mask ));
++            if (view->protect & (VPROT_JIT_POOL | VPROT_SYSTEM))
++            {
++                addr = limit;  /* not ours to change */
++                continue;
++            }
++            native = !!(view->protect & VPROT_NATIVE_CODE);
++        }
++        prot = winios_host_prot( addr, set, clear, native );
++        primed = winios_exec_is_primed( addr );
++        for (run_end = addr + host_page_size; run_end < limit; run_end += host_page_size)
++            if (winios_host_prot( run_end, set, clear, native ) != prot ||
++                winios_exec_is_primed( run_end ) != primed) break;
++        if (winios_apply_prot( addr, run_end - addr, prot, primed )) ret = -1;
++        addr = run_end;
++    }
++    return ret;
++}
++
++#else  /* __WINIOS__ */
++
+ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+ {
+     size_t i, count;
+@@ -1790,6 +1916,8 @@ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+     return mprotect_exec( addr, count * host_page_size, prot );
+ }
+ 
++#endif  /* __WINIOS__ */
++
+ 
+ /***********************************************************************
+  *           set_vprot
+@@ -1835,9 +1963,29 @@ static NTSTATUS set_protection( struct file_view *view, void *base, SIZE_T size,
+         if ((view->protect & access) != access) return STATUS_INVALID_PAGE_PROTECTION;
+     }
+ 
++#ifdef __WINIOS__
++    if (view->protect & VPROT_JIT_POOL) return STATUS_ACCESS_DENIED;  /* fixed r-x, see winios_jit_alloc */
++    if ((vprot & VPROT_EXEC) && (view->protect & VPROT_NATIVE_CODE))
++    {
++        char *host_start = ROUND_ADDR( base, host_page_mask );
++        char *host_end = (char *)ROUND_SIZE( 0, (char *)base + size, host_page_mask );
++
++        /* native code can't be writable and executable at the same address on iOS;
++         * fail like Windows' arbitrary code guard does */
++        if (vprot & (VPROT_WRITE | VPROT_WRITECOPY)) return STATUS_DYNAMIC_CODE_BLOCKED;
++        if (!winios_exec_all_primed( host_start, host_end ) && !winios_jit_available())
++            return STATUS_DYNAMIC_CODE_BLOCKED;
++    }
++    if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
++    winios_prime_failed = FALSE;
++    if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED ))
++        return winios_prime_failed ? STATUS_DYNAMIC_CODE_BLOCKED : STATUS_ACCESS_DENIED;
++    return STATUS_SUCCESS;
++#else
+     if (!alloc_pages_vprot( base, size )) return STATUS_NO_MEMORY;
+     if (!set_vprot( view, base, size, vprot | VPROT_COMMITTED )) return STATUS_ACCESS_DENIED;
+     return STATUS_SUCCESS;
++#endif
+ }
+ 
+ 
+@@ -2069,6 +2217,7 @@ static NTSTATUS map_fixed_area( void *base, size_t size, int unix_prot )
+         break;
+     }
+ 
++    WINIOS_FORGET_EXEC( base, end - (char *)base );
+     for (start = base, area = start_area; start < end; start = mem_area_base( ++area ))
+     {
+         size_t size = min( end, (char *)mem_area_end( area )) - start;
+@@ -2232,6 +2381,7 @@ static NTSTATUS map_file_into_view( struct file_view *view, int fd, size_t start
+        and if alignment is correct */
+     if ((!removable || (flags & MAP_SHARED)) && host_addr == map_addr && host_size == map_size)
+     {
++        WINIOS_FORGET_EXEC( host_addr, host_size );
+         if (mmap( host_addr, host_size, prot, flags, fd, offset ) != MAP_FAILED)
+             return STATUS_SUCCESS;
+ 
+@@ -2326,7 +2476,11 @@ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size
+     }
+     else host_end = ROUND_ADDR( base + size, host_page_mask );
+ 
+-    if (host_start < host_end) anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
++    if (host_start < host_end)
++    {
++        WINIOS_FORGET_EXEC( host_start, host_end - host_start );
++        anon_mmap_fixed( host_start, host_end - host_start, PROT_NONE, 0 );
++    }
+     reset_page_vprot( base, size );
+     if (host_start < host_end) kernel_writewatch_register_range( view, host_start, host_end - host_start );
+     return STATUS_SUCCESS;
+@@ -2413,6 +2567,7 @@ static NTSTATUS free_pages_preserve_placeholder( struct file_view *view, char *b
+ 
+     view->protect = VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER;
+     reset_page_vprot( view->base, view->size );
++    WINIOS_FORGET_EXEC( view->base, view->size );
+     anon_mmap_fixed( view->base, ROUND_SIZE( 0, view->size, host_page_mask ), PROT_NONE, 0 );
+     return STATUS_SUCCESS;
+ }
+@@ -2558,6 +2713,103 @@ static NTSTATUS allocate_dos_memory( struct file_view **view, unsigned int vprot
+ }
+ 
+ 
++
++/***********************************************************************
++ *           Image writer (WiniOS)
++ *
++ * While a native PE image is being mapped on iOS, its executable sections are
++ * primed before anything is written to them (fresh pages -> r-x -> debugger),
++ * and their contents are written through the RW alias the host hook returns.
++ * image_wptr() and friends redirect writes that fall into such a range.
++ * Only set while map_image_into_view() runs, with virtual_mutex held.
++ */
++struct image_exec_run
++{
++    char  *start;   /* r-x address, host page aligned */
++    size_t size;    /* host page multiple */
++    char  *alias;   /* RW alias of start */
++};
++
++struct image_writer
++{
++    struct image_exec_run *runs;
++    unsigned int           count;
++};
++
++static struct image_writer *image_writer;
++
++/* the run containing addr, or NULL */
++static struct image_exec_run *image_find_run( const char *addr )
++{
++    unsigned int i;
++
++    if (!image_writer) return NULL;
++    for (i = 0; i < image_writer->count; i++)
++        if (addr >= image_writer->runs[i].start && addr < image_writer->runs[i].start + image_writer->runs[i].size)
++            return &image_writer->runs[i];
++    return NULL;
++}
++
++/* address to use for writing to addr */
++static void *image_wptr( void *addr )
++{
++    struct image_exec_run *run = image_find_run( addr );
++    return run ? run->alias + ((char *)addr - run->start) : addr;
++}
++
++/* size of the part of [addr, addr+size) that is entirely inside or entirely outside a run */
++static size_t image_chunk( const char *addr, size_t size )
++{
++    struct image_exec_run *run = image_find_run( addr );
++    unsigned int i;
++
++    if (run) return min( size, (size_t)(run->start + run->size - addr) );
++    if (image_writer)
++        for (i = 0; i < image_writer->count; i++)
++            if (image_writer->runs[i].start > addr && image_writer->runs[i].start < addr + size)
++                size = image_writer->runs[i].start - addr;
++    return size;
++}
++
++/* whether [addr, addr+size) touches a run (rounded out to host pages) */
++static BOOL image_overlaps_run( const char *addr, size_t size )
++{
++    const char *start = ROUND_ADDR( addr, host_page_mask );
++    const char *end = (const char *)ROUND_SIZE( 0, addr + size, host_page_mask );
++    unsigned int i;
++
++    if (!image_writer) return FALSE;
++    for (i = 0; i < image_writer->count; i++)
++        if (image_writer->runs[i].start < end && image_writer->runs[i].start + image_writer->runs[i].size > start)
++            return TRUE;
++    return FALSE;
++}
++
++/* pread() into the image, through the alias where needed */
++static void image_pread( int fd, char *addr, size_t size, off_t offset )
++{
++    while (size)
++    {
++        size_t chunk = image_chunk( addr, size );
++        pread( fd, image_wptr( addr ), chunk, offset );
++        addr += chunk;
++        offset += chunk;
++        size -= chunk;
++    }
++}
++
++/* memset() in the image, through the alias where needed */
++static void image_memset( char *addr, int c, size_t size )
++{
++    while (size)
++    {
++        size_t chunk = image_chunk( addr, size );
++        memset( image_wptr( addr ), c, chunk );
++        addr += chunk;
++        size -= chunk;
++    }
++}
++
+ /***********************************************************************
+  *           map_pe_header
+  *
+@@ -2571,6 +2823,7 @@ static NTSTATUS map_pe_header( void *ptr, size_t size, size_t map_size, int fd,
+ 
+     if (!*removable && map_size)
+     {
++        WINIOS_FORGET_EXEC( ptr, map_size );
+         if (mmap( ptr, map_size, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, fd, 0 ) != MAP_FAILED)
+         {
+             if (size > map_size) pread( fd, (char *)ptr + map_size, size - map_size, map_size );
+@@ -2732,7 +2985,7 @@ static void apply_arm64x_relocations( char *base, const IMAGE_BASE_RELOCATION *r
+     {
+         const USHORT *rel = (const USHORT *)(reloc + 1);
+         const USHORT *rel_end = (const USHORT *)reloc + reloc->SizeOfBlock / sizeof(USHORT);
+-        char *page = base + reloc->VirtualAddress;
++        char *page = image_wptr( base + reloc->VirtualAddress );
+ 
+         while (rel < rel_end && *rel)
+         {
+@@ -2903,14 +3156,14 @@ static IMAGE_BASE_RELOCATION *process_relocation_block( char *page, IMAGE_BASE_R
+ 
+ 
+ /***********************************************************************
+- *           map_image_into_view
++ *           map_image_into_view_impl
+  *
+  * Map an executable (PE format) image into an existing view.
+  * virtual_mutex must be held by caller.
+  */
+-static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRING *nt_name, int fd,
+-                                     struct pe_image_info *image_info, USHORT machine,
+-                                     int shared_fd, BOOL removable )
++static NTSTATUS map_image_into_view_impl( struct file_view *view, const UNICODE_STRING *nt_name, int fd,
++                                          struct pe_image_info *image_info, USHORT machine,
++                                          int shared_fd, BOOL removable )
+ {
+     IMAGE_DOS_HEADER *dos;
+     IMAGE_NT_HEADERS *nt;
+@@ -2924,6 +3177,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+     char *ptr = view->base;
+     SIZE_T header_size, header_map_size, total_size = view->size;
+     SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
++    ULONG_PTR reloc_addr;
+     INT_PTR delta;
+ 
+     TRACE_(module)( "mapping PE file %s at %p-%p\n", debugstr_us(nt_name), ptr, ptr + total_size );
+@@ -2933,14 +3187,20 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+     fstat( fd, &st );
+     header_size = min( image_info->header_size, st.st_size );
+     header_map_size = min( image_info->header_map_size, ROUND_SIZE( 0, st.st_size, host_page_mask ));
+-    if ((status = map_pe_header( view->base, header_size, header_map_size, fd, &removable )))
++    if (image_overlaps_run( view->base, max( header_size, header_map_size )))
++    {
++        /* the header shares a host page with code: don't map the file over primed pages */
++        if (!header_size) return STATUS_INVALID_IMAGE_FORMAT;
++        image_pread( fd, view->base, header_size, 0 );
++    }
++    else if ((status = map_pe_header( view->base, header_size, header_map_size, fd, &removable )))
+         return status;
+ 
+     status = STATUS_INVALID_IMAGE_FORMAT;  /* generic error */
+     dos = (IMAGE_DOS_HEADER *)ptr;
+     nt = (IMAGE_NT_HEADERS *)(ptr + dos->e_lfanew);
+     header_end = ptr + ROUND_SIZE( 0, header_size, align_mask );
+-    memset( ptr + header_size, 0, header_end - (ptr + header_size) );
++    image_memset( ptr + header_size, 0, header_end - (ptr + header_size) );
+     if ((char *)(nt + 1) > header_end) return status;
+     sec = IMAGE_FIRST_SECTION( nt );
+     if ((char *)(sec + nt->FileHeader.NumberOfSections) > header_end) return status;
+@@ -2962,8 +3222,9 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+         /* in that case Windows simply maps in the whole file */
+ 
+         total_size = min( total_size, ROUND_SIZE( 0, st.st_size, page_mask ));
+-        if (map_file_into_view( view, fd, 0, total_size, 0, VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
+-                                removable ) != STATUS_SUCCESS) goto done;
++        if (image_overlaps_run( ptr, total_size )) image_pread( fd, ptr, total_size, 0 );
++        else if (map_file_into_view( view, fd, 0, total_size, 0, VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
++                                     removable ) != STATUS_SUCCESS) goto done;
+ 
+         /* check that all sections are loaded at the right offset */
+         if (nt->OptionalHeader.FileAlignment != nt->OptionalHeader.SectionAlignment) goto done;
+@@ -3011,6 +3272,9 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+         if ((sec[i].Characteristics & IMAGE_SCN_MEM_SHARED) &&
+             (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE))
+         {
++            if (image_overlaps_run( ptr + sec[i].VirtualAddress, map_size ))
++                WARN_(module)( "%s shared section %.8s shares a host page with code, the code won't run\n",
++                               debugstr_us(nt_name), sec[i].Name );
+             TRACE_(module)( "%s mapping shared section %.8s at %p off %x (%x) size %lx (%lx) flags %x\n",
+                             debugstr_us(nt_name), sec[i].Name, ptr + sec[i].VirtualAddress,
+                             sec[i].PointerToRawData, (int)pos, file_size, map_size,
+@@ -3051,10 +3315,18 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+         end = file_start + file_size;
+         if (sec[i].PointerToRawData >= st.st_size ||
+             end > ((st.st_size + sector_align) & ~sector_align) ||
+-            end < file_start ||
+-            map_file_into_view( view, fd, sec[i].VirtualAddress, file_size, file_start,
+-                                VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
+-                                removable ) != STATUS_SUCCESS)
++            end < file_start)
++        {
++            ERR_(module)( "Could not map %s section %.8s, file probably truncated\n",
++                          debugstr_us(nt_name), sec[i].Name );
++            goto done;
++        }
++        if (image_overlaps_run( ptr + sec[i].VirtualAddress, file_size ))
++            /* code, or data sharing a host page with code: read it in through the alias */
++            image_pread( fd, ptr + sec[i].VirtualAddress, file_size, file_start );
++        else if (map_file_into_view( view, fd, sec[i].VirtualAddress, file_size, file_start,
++                                     VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
++                                     removable ) != STATUS_SUCCESS)
+         {
+             ERR_(module)( "Could not map %s section %.8s, file probably truncated\n",
+                           debugstr_us(nt_name), sec[i].Name );
+@@ -3068,7 +3340,7 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+             TRACE_(module)("clearing %p - %p\n",
+                            ptr + sec[i].VirtualAddress + file_size,
+                            ptr + sec[i].VirtualAddress + end );
+-            memset( ptr + sec[i].VirtualAddress + file_size, 0, end - file_size );
++            image_memset( ptr + sec[i].VirtualAddress + file_size, 0, end - file_size );
+         }
+     }
+ 
+@@ -3095,15 +3367,26 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+ 
+     /* relocate to dynamic base */
+ 
+-    if (image_info->map_addr && (delta = image_info->map_addr - image_info->base))
++    reloc_addr = image_info->map_addr;
++    if (image_writer && image_info->base != (ULONG_PTR)ptr &&
++        !(nt->FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED) &&
++        nt->OptionalHeader.SectionAlignment >= page_size)
++    {
++        /* WiniOS: the code pages can't be written once they are executable, so apply
++         * all relocations here (through the alias) instead of in the PE loader */
++        reloc_addr = (ULONG_PTR)ptr;
++    }
++    if (reloc_addr && (delta = reloc_addr - image_info->base))
+     {
++        IMAGE_NT_HEADERS *nt_w = image_wptr( nt );
++
+         TRACE_(module)( "relocating %s dynamic base %lx -> %lx mapped at %p\n", debugstr_us(nt_name),
+-                        (ULONG_PTR)image_info->base, (ULONG_PTR)image_info->map_addr, ptr );
++                        (ULONG_PTR)image_info->base, (ULONG_PTR)reloc_addr, ptr );
+ 
+         if (nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC)
+-            ((IMAGE_NT_HEADERS64 *)nt)->OptionalHeader.ImageBase = image_info->map_addr;
++            ((IMAGE_NT_HEADERS64 *)nt_w)->OptionalHeader.ImageBase = reloc_addr;
+         else
+-            ((IMAGE_NT_HEADERS32 *)nt)->OptionalHeader.ImageBase = image_info->map_addr;
++            ((IMAGE_NT_HEADERS32 *)nt_w)->OptionalHeader.ImageBase = reloc_addr;
+ 
+         if ((dir = get_data_dir( nt, total_size, IMAGE_DIRECTORY_ENTRY_BASERELOC )))
+         {
+@@ -3111,12 +3394,15 @@ static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRIN
+             IMAGE_BASE_RELOCATION *end = (IMAGE_BASE_RELOCATION *)((char *)rel + dir->Size);
+ 
+             while (rel && rel < end - 1 && rel->SizeOfBlock && rel->VirtualAddress < total_size)
+-                rel = process_relocation_block( ptr + rel->VirtualAddress, rel, delta );
++                rel = process_relocation_block( image_wptr( ptr + rel->VirtualAddress ), rel, delta );
+         }
+     }
+ 
+     /* set the image protections */
+ 
++    /* WiniOS: gaps between sections would otherwise keep the view's initial
++     * write+exec protection, which makes their host pages writable (not executable) */
++    if (image_writer) set_vprot( view, ptr, total_size, VPROT_COMMITTED | VPROT_READ );
+     set_vprot( view, ptr, ROUND_SIZE( 0, header_size, align_mask ), VPROT_COMMITTED | VPROT_READ );
+ 
+     for (i = 0; i < nt->FileHeader.NumberOfSections; i++)
+@@ -3149,6 +3435,163 @@ done:
+ }
+ 
+ 
++#ifdef __WINIOS__
++
++/***********************************************************************
++ *           winios_prime_image
++ *
++ * Prime the host pages of the executable sections of a native image before
++ * anything is written to them, and set up the image writer for their aliases.
++ * The view is freshly mapped, so the pages are untouched and the hook only has
++ * to make them r-x and have the debugger prepare them.
++ */
++static NTSTATUS winios_prime_image( struct file_view *view, const UNICODE_STRING *nt_name, int fd,
++                                    const struct pe_image_info *image_info, struct image_writer *writer )
++{
++    SIZE_T align_mask = max( image_info->alignment - 1, page_mask );
++    char *view_end = (char *)ROUND_SIZE( 0, (char *)view->base + view->size, host_page_mask );
++    const IMAGE_DOS_HEADER *dos;
++    const IMAGE_NT_HEADERS *nt;
++    const IMAGE_SECTION_HEADER *sec;
++    unsigned int i, j, count;
++    size_t header_size = image_info->header_size;
++    char *header;
++    NTSTATUS status = STATUS_SUCCESS;
++
++    writer->runs = NULL;
++    writer->count = 0;
++
++    if (image_info->image_flags & IMAGE_FLAGS_ImageMappedFlat) return STATUS_SUCCESS;  /* primed later */
++    if (header_size < sizeof(*dos)) return STATUS_SUCCESS;  /* invalid; the mapping code fails it */
++    if (!(header = malloc( header_size ))) return STATUS_NO_MEMORY;
++    if (pread( fd, header, header_size, 0 ) != header_size) goto done;
++
++    dos = (const IMAGE_DOS_HEADER *)header;
++    if (dos->e_lfanew < 0 || dos->e_lfanew > header_size - offsetof( IMAGE_NT_HEADERS, OptionalHeader )) goto done;
++    nt = (const IMAGE_NT_HEADERS *)(header + dos->e_lfanew);
++    sec = IMAGE_FIRST_SECTION( nt );
++    count = nt->FileHeader.NumberOfSections;
++    if ((const char *)(sec + count) > header + header_size) goto done;
++
++    if (!(writer->runs = calloc( count + 1, sizeof(*writer->runs) )))
++    {
++        status = STATUS_NO_MEMORY;
++        goto done;
++    }
++
++    /* collect the host page ranges of the executable sections, sorted and merged */
++    for (i = 0; i < count; i++)
++    {
++        SIZE_T map_size;
++        char *start, *end;
++
++        if (!(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) continue;
++        if ((sec[i].Characteristics & IMAGE_SCN_MEM_SHARED) && (sec[i].Characteristics & IMAGE_SCN_MEM_WRITE))
++            continue;
++        if (sec[i].Misc.VirtualSize) map_size = ROUND_SIZE( 0, sec[i].Misc.VirtualSize, align_mask );
++        else map_size = ROUND_SIZE( 0, sec[i].SizeOfRawData, align_mask );
++        if (!map_size || sec[i].VirtualAddress >= view->size) continue;
++
++        start = ROUND_ADDR( (char *)view->base + sec[i].VirtualAddress, host_page_mask );
++        end = (char *)ROUND_SIZE( 0, (char *)view->base + sec[i].VirtualAddress + map_size, host_page_mask );
++        if (end > view_end || end < start) end = view_end;
++
++        for (j = 0; j < writer->count; j++) if (writer->runs[j].start >= start) break;
++        memmove( &writer->runs[j + 1], &writer->runs[j], (writer->count - j) * sizeof(*writer->runs) );
++        writer->runs[j].start = start;
++        writer->runs[j].size = end - start;
++        writer->count++;
++    }
++    for (i = j = 0; i < writer->count; i++)
++    {
++        if (j && writer->runs[j - 1].start + writer->runs[j - 1].size >= writer->runs[i].start)
++        {
++            char *end = max( writer->runs[j - 1].start + writer->runs[j - 1].size,
++                             writer->runs[i].start + writer->runs[i].size );
++            writer->runs[j - 1].size = end - writer->runs[j - 1].start;
++        }
++        else writer->runs[j++] = writer->runs[i];
++    }
++    writer->count = j;
++
++    if (writer->count && !winios_jit_available())
++    {
++        winios_log( WINIOS_LOG_ERROR, "can't load %s: native code needs JIT (debugger attached, not detached)",
++                    debugstr_us(nt_name) );
++        status = STATUS_DYNAMIC_CODE_BLOCKED;
++        goto done;
++    }
++
++    for (i = 0; i < writer->count; i++)
++    {
++        struct image_exec_run *run = &writer->runs[i];
++
++        if (!(run->alias = winios_prime( run->start, run->size, "image" )))
++        {
++            winios_log( WINIOS_LOG_ERROR, "can't load %s: code at %p-%p can't be made executable",
++                        debugstr_us(nt_name), run->start, run->start + run->size );
++            while (i--) winios_prime_done( writer->runs[i].start, writer->runs[i].size );
++            writer->count = 0;
++            status = STATUS_DYNAMIC_CODE_BLOCKED;
++            goto done;
++        }
++    }
++    TRACE_(module)( "%s: %u code run(s) primed\n", debugstr_us(nt_name), writer->count );
++
++done:
++    free( header );
++    if (status)
++    {
++        free( writer->runs );
++        writer->runs = NULL;
++        writer->count = 0;
++    }
++    return status;
++}
++
++
++/***********************************************************************
++ *           winios_finish_image
++ */
++static void winios_finish_image( struct image_writer *writer )
++{
++    unsigned int i;
++
++    for (i = 0; i < writer->count; i++) winios_prime_done( writer->runs[i].start, writer->runs[i].size );
++    free( writer->runs );
++}
++
++#endif  /* __WINIOS__ */
++
++
++/***********************************************************************
++ *           map_image_into_view
++ *
++ * Map an executable (PE format) image into an existing view.
++ * virtual_mutex must be held by caller.
++ */
++static NTSTATUS map_image_into_view( struct file_view *view, const UNICODE_STRING *nt_name, int fd,
++                                     struct pe_image_info *image_info, USHORT machine,
++                                     int shared_fd, BOOL removable )
++{
++#ifdef __WINIOS__
++    if (view->protect & VPROT_NATIVE_CODE)
++    {
++        struct image_writer writer;
++        NTSTATUS status;
++
++        if ((status = winios_prime_image( view, nt_name, fd, image_info, &writer ))) return status;
++        image_writer = &writer;
++        status = map_image_into_view_impl( view, nt_name, fd, image_info, machine, shared_fd, removable );
++        image_writer = NULL;
++        winios_finish_image( &writer );
++        return status;
++    }
++#endif
++    return map_image_into_view_impl( view, nt_name, fd, image_info, machine, shared_fd, removable );
++}
++
++
+ /***********************************************************************
+  *             free_pe_mapping_info
+  */
+@@ -3223,6 +3666,16 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
+ 
+     limit_low = max( limit_low, (ULONG_PTR)address_space_start );  /* make sure the DOS area remains free */
+     if (!limit_high) limit_high = (ULONG_PTR)user_space_limit;
++#ifdef __WINIOS__
++    /* ARM64, ARM64EC and ARM64X images contain native code: their code pages are
++     * primed, which only works below 64 GB. Pure x86-64 images are emulated. */
++    if (image_info->machine == IMAGE_FILE_MACHINE_ARM64 || image_info->is_hybrid)
++    {
++        vprot |= VPROT_NATIVE_CODE;
++        limit_high = min( limit_high, WINIOS_JIT_LIMIT - 1 );
++        if (limit_low >= limit_high) return STATUS_CONFLICTING_ADDRESSES;
++    }
++#endif
+ 
+     /* first try the specified base */
+ 
+@@ -5052,6 +5505,9 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+     sigset_t sigset;
+     SIZE_T size = *size_ptr;
+     NTSTATUS status = STATUS_SUCCESS;
++#ifdef __WINIOS__
++    BOOL native;
++#endif
+ 
+     /* Round parameters to a page boundary */
+ 
+@@ -5105,6 +5561,19 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+     if (type & MEM_RESERVE_PLACEHOLDER && (protect != PAGE_NOACCESS)) return STATUS_INVALID_PARAMETER;
+     if (!arm64ec_view && (attributes & MEM_EXTENDED_PARAMETER_EC_CODE)) return STATUS_INVALID_PARAMETER;
+ 
++#ifdef __WINIOS__
++    /* Native code (ARM64 process, or ARM64EC code in an x64 process) needs primed host
++     * pages; x86-64 code is only read by the emulator and needs no host exec. */
++    native = (attributes & MEM_EXTENDED_PARAMETER_EC_CODE) || !is_arm64ec();
++    if (native && !get_vprot_flags( protect, &vprot, FALSE ) && (vprot & VPROT_EXEC))
++    {
++        if (vprot & VPROT_WRITE) return STATUS_DYNAMIC_CODE_BLOCKED;  /* W^X */
++        if ((type & MEM_COMMIT) && !winios_jit_available()) return STATUS_DYNAMIC_CODE_BLOCKED;
++        /* the debugger can only prepare memory below 64 GB */
++        if (!limit_high || limit_high > WINIOS_JIT_LIMIT - 1) limit_high = WINIOS_JIT_LIMIT - 1;
++    }
++#endif
++
+     /* Reserve the memory */
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+@@ -5117,6 +5586,9 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+             if (type & MEM_WRITE_WATCH) vprot |= VPROT_WRITEWATCH;
+             if (type & MEM_RESERVE_PLACEHOLDER) vprot |= VPROT_PLACEHOLDER | VPROT_FREE_PLACEHOLDER;
+             if (protect & PAGE_NOCACHE) vprot |= SEC_NOCACHE;
++#ifdef __WINIOS__
++            if (native) vprot |= VPROT_NATIVE_CODE;
++#endif
+ 
+             if (vprot & VPROT_WRITECOPY) status = STATUS_INVALID_PAGE_PROTECTION;
+             else if (is_dos_memory) status = allocate_dos_memory( &view, vprot );
+@@ -5126,7 +5598,16 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+             if (status == STATUS_SUCCESS)
+             {
+                 base = view->base;
++#ifdef __WINIOS__
++                winios_prime_failed = FALSE;
++                if ((vprot & VPROT_EXEC) && mprotect_range( base, size, 0, 0 ) && winios_prime_failed)
++                {
++                    delete_view( view );
++                    status = STATUS_DYNAMIC_CODE_BLOCKED;
++                }
++#else
+                 if (vprot & VPROT_EXEC || needs_force_exec( base )) mprotect_range( base, size, 0, 0 );
++#endif
+             }
+         }
+     }
+@@ -5140,16 +5621,25 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+         if (!(view = find_view( base, size ))) status = STATUS_NOT_MAPPED_VIEW;
+         else if (view->protect & SEC_FILE) status = STATUS_ALREADY_COMMITTED;
+         else if (view->protect & VPROT_FREE_PLACEHOLDER) status = STATUS_CONFLICTING_ADDRESSES;
+-        else if (!(status = set_protection( view, base, size, protect )) && (view->protect & SEC_RESERVE))
++#ifdef __WINIOS__
++        else if (view->protect & VPROT_JIT_POOL) status = STATUS_ACCESS_DENIED;
++#endif
++        else
+         {
+-            SERVER_START_REQ( add_mapping_committed_range )
++#ifdef __WINIOS__
++            if (native && is_view_valloc( view )) view->protect |= VPROT_NATIVE_CODE;
++#endif
++            if (!(status = set_protection( view, base, size, protect )) && (view->protect & SEC_RESERVE))
+             {
+-                req->base   = wine_server_client_ptr( view->base );
+-                req->offset = (char *)base - (char *)view->base;
+-                req->size   = size;
+-                wine_server_call( req );
++                SERVER_START_REQ( add_mapping_committed_range )
++                {
++                    req->base   = wine_server_client_ptr( view->base );
++                    req->offset = (char *)base - (char *)view->base;
++                    req->size   = size;
++                    wine_server_call( req );
++                }
++                SERVER_END_REQ;
+             }
+-            SERVER_END_REQ;
+         }
+     }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

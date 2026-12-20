@@ -1,0 +1,98 @@
+From eef073af2e54dfecf013547dd9a913122a823e13 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 14:56:10 +1100
+Subject: [PATCH 09/16] ntdll: Get the TEB from the TSD slot in PE-side
+ assembly on WiniOS.
+
+KiUserCallbackDispatcher, KiUserExceptionDispatcher/RtlRaiseException,
+DbgUiRemoteBreakin and arm64x_check_call read the PEB through x18;
+use __ASM_GET_TEB() instead. RtlCaptureContext still stores x18 into
+context->X18, which nothing relies on.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/ntdll/signal_arm64.c   |  9 ++++++---
+ dlls/ntdll/signal_arm64ec.c | 12 ++++++++----
+ 2 files changed, 14 insertions(+), 7 deletions(-)
+
+diff --git a/dlls/ntdll/signal_arm64.c b/dlls/ntdll/signal_arm64.c
+index e560718..597db7d 100644
+--- a/dlls/ntdll/signal_arm64.c
++++ b/dlls/ntdll/signal_arm64.c
+@@ -363,7 +363,8 @@ __ASM_GLOBAL_FUNC( KiUserCallbackDispatcher,
+                    ".seh_handler user_callback_handler, @except\n\t"
+                    "ldr x0, [sp]\n\t"             /* args */
+                    "ldp w1, w2, [sp, #0x08]\n\t"  /* len, id */
+-                   "ldr x3, [x18, 0x60]\n\t"      /* peb */
++                   __ASM_GET_TEB("x3")
++                   "ldr x3, [" __ASM_TEB("x3") ", 0x60]\n\t"      /* peb */
+                    "ldr x3, [x3, 0x58]\n\t"       /* peb->KernelCallbackTable */
+                    "ldr x15, [x3, x2, lsl #3]\n\t"
+                    "blr x15\n\t"
+@@ -764,7 +765,8 @@ __ASM_GLOBAL_FUNC( RtlRaiseException,
+                    "ldr w2, [x1]\n\t"            /* context->ContextFlags */
+                    "orr w2, w2, #0x20000000\n\t" /* CONTEXT_UNWOUND_TO_CALL */
+                    "str w2, [x1]\n\t"
+-                   "ldr x3, [x18, #0x60]\n\t"    /* peb */
++                   __ASM_GET_TEB("x3")
++                   "ldr x3, [" __ASM_TEB("x3") ", #0x60]\n\t"    /* peb */
+                    "ldrb w2, [x3, #2]\n\t"       /* peb->BeingDebugged */
+                    "cbnz w2, 1f\n\t"
+                    "bl dispatch_exception\n"
+@@ -868,7 +870,8 @@ __ASM_GLOBAL_FUNC( DbgUiRemoteBreakin,
+                    ".seh_save_fplr_x 16\n\t"
+                    ".seh_endprologue\n\t"
+                    ".seh_handler DbgUiRemoteBreakin_handler, @except\n\t"
+-                   "ldr x0, [x18, #0x60]\n\t"       /* NtCurrentTeb()->Peb */
++                   __ASM_GET_TEB("x0")
++                   "ldr x0, [" __ASM_TEB("x0") ", #0x60]\n\t"       /* NtCurrentTeb()->Peb */
+                    "ldrb w0, [x0, 0x02]\n\t"        /* peb->BeingDebugged */
+                    "cbz w0, 1f\n\t"
+                    "bl DbgBreakPoint\n"
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index bde0a44..b82b183 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -1426,7 +1426,8 @@ __ASM_GLOBAL_FUNC( "#KiUserCallbackDispatcher",
+                    ".seh_handler user_callback_handler, @except\n\t"
+                    "ldr x0, [sp]\n\t"             /* args */
+                    "ldp w1, w2, [sp, #0x08]\n\t"  /* len, id */
+-                   "ldr x3, [x18, 0x60]\n\t"      /* peb */
++                   __ASM_GET_TEB("x3")
++                   "ldr x3, [" __ASM_TEB("x3") ", 0x60]\n\t"      /* peb */
+                    "ldr x3, [x3, 0x58]\n\t"       /* peb->KernelCallbackTable */
+                    "ldr x15, [x3, x2, lsl #3]\n\t"
+                    "blr x15\n\t"
+@@ -1955,7 +1956,8 @@ static void __attribute__((naked)) arm64x_check_call(void)
+     asm( ".seh_proc \"#arm64x_check_call\"\n\t"
+          ".seh_endprologue\n\t"
+          /* check for EC code */
+-         "ldr x16, [x18, #0x60]\n\t"        /* peb */
++         __ASM_GET_TEB("x16")
++         "ldr x16, [" __ASM_TEB("x16") ", #0x60]\n\t"        /* peb */
+          "lsr x17, x11, #18\n\t"            /* dest / page_size / 64 */
+          "ldr x16, [x16, #0x368]\n\t"       /* peb->EcCodeBitMap */
+          "lsr x9, x11, #12\n\t"             /* dest / page_size */
+@@ -2115,7 +2117,8 @@ void __attribute((naked)) RtlRaiseException( EXCEPTION_RECORD *rec )
+          "add x1, sp, #0x20\n\t"       /* context pointer */
+          "ldr x2, [x1, #0xf8]\n\t"     /* ctx->Rip */
+          "str x2, [x0, #0x10]\n\t"     /* rec->ExceptionAddress */
+-         "ldr x3, [x18, #0x60]\n\t"    /* peb */
++         __ASM_GET_TEB("x3")
++         "ldr x3, [" __ASM_TEB("x3") ", #0x60]\n\t"    /* peb */
+          "ldrb w2, [x3, #2]\n\t"       /* peb->BeingDebugged */
+          "cbnz w2, 1f\n\t"
+          "bl \"#dispatch_exception\"\n"
+@@ -2219,7 +2222,8 @@ void __attribute__((naked)) DbgUiRemoteBreakin( void *arg )
+          ".seh_save_fplr_x 16\n\t"
+          ".seh_endprologue\n\t"
+          ".seh_handler DbgUiRemoteBreakin_handler, @except\n\t"
+-         "ldr x0, [x18, #0x60]\n\t"  /* NtCurrentTeb()->Peb */
++         __ASM_GET_TEB("x0")
++         "ldr x0, [" __ASM_TEB("x0") ", #0x60]\n\t"  /* NtCurrentTeb()->Peb */
+          "ldrb w0, [x0, 0x02]\n\t"   /* peb->BeingDebugged */
+          "cbz w0, 1f\n\t"
+          "bl \"#DbgBreakPoint\"\n"
+-- 
+2.54.0 (Apple Git-157)
+

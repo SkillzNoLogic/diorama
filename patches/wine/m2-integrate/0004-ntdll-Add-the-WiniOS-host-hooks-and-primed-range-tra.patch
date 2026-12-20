@@ -1,0 +1,473 @@
+From 01c0f2f49cfc00633b404a8abec9288aafbbcf8d Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 15:36:06 +1100
+Subject: [PATCH 4/6] ntdll: Add the WiniOS host hooks and primed range
+ tracking.
+
+ntdll.so now exports __wine_winios_set_host_hooks(), which the iOS app
+calls before __wine_main() to hand over the functions that make memory
+executable (wine/winios_host.h). The table is validated, copied and
+frozen when virtual_init() runs.
+
+unix/winios.c also keeps the sorted list of host page ranges that ntdll
+had primed (made r-x and prepared by the debugger), with helpers to
+prime a range through the hooks (contents are preserved) and to turn
+primed pages back into ordinary writable pages with the same contents.
+A small logging helper forwards WiniOS events to the app.
+
+Nothing uses the helpers yet.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/ntdll/Makefile.in         |   1 +
+ dlls/ntdll/unix/unix_private.h |  15 ++
+ dlls/ntdll/unix/virtual.c      |   4 +-
+ dlls/ntdll/unix/winios.c       | 369 +++++++++++++++++++++++++++++++++
+ 4 files changed, 388 insertions(+), 1 deletion(-)
+ create mode 100644 dlls/ntdll/unix/winios.c
+
+diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
+index 74ccea8..876176d 100644
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -69,6 +69,7 @@ SOURCES = \
+ 	unix/tape.c \
+ 	unix/thread.c \
+ 	unix/virtual.c \
++	unix/winios.c \
+ 	unwind.c \
+ 	version.c \
+ 	wcstring.c
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index d45dc17..30a6e65 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -308,6 +308,21 @@ extern NTSTATUS system_time_precise( void *args );
+ extern void *anon_mmap_fixed( void *start, size_t size, int prot, int flags );
+ extern void *anon_mmap_alloc( size_t size, int prot );
+ extern void virtual_init(void);
++
++/* winios.c: WiniOS host hooks and primed (debugger-prepared) executable ranges */
++struct winios_host_hooks;
++extern void winios_log( int level, const char *format, ... ) __WINE_PRINTF_ATTR(2,3);
++extern void winios_init( UINT_PTR page_size );
++extern const struct winios_host_hooks *winios_get_hooks(void);
++extern BOOL winios_jit_available(void);
++extern BOOL winios_exec_is_primed( const void *addr );
++extern BOOL winios_exec_any_primed( const void *start, const void *end );
++extern BOOL winios_exec_all_primed( const void *start, const void *end );
++extern void winios_exec_add( void *start, void *end );
++extern void winios_exec_remove( void *start, void *end );
++extern void *winios_prime( void *addr, size_t size, const char *what );
++extern void winios_prime_done( void *addr, size_t size );
++extern BOOL winios_unprime( void *addr, size_t size, int unix_prot );
+ extern ULONG_PTR get_system_affinity_mask(void);
+ extern UINT_PTR get_host_page_size(void);
+ extern void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 08029ab..61ccfcb 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -103,6 +103,7 @@
+ #include "unix_private.h"
+ #include "wine/debug.h"
+ #include "wine/winios.h"
++#include "wine/winios_host.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(virtual);
+ WINE_DECLARE_DEBUG_CHANNEL(module);
+@@ -3521,6 +3522,7 @@ void virtual_init(void)
+     host_page_mask = host_page_size - 1;
+     TRACE( "host page size: %uk\n", (UINT)host_page_size / 1024 );
+ #endif
++    winios_init( host_page_size );
+     host_addr_space_limit = get_host_addr_space_limit();
+     TRACE( "host addr space limit: %p\n", host_addr_space_limit );
+ 
+@@ -3564,7 +3566,7 @@ void virtual_init(void)
+         }
+         set_mem_area_state( user_shared_data, granularity_mask + 1, AREA_RESERVED );
+     }
+-    TRACE( "KUSER_SHARED_DATA at %p\n", user_shared_data );
++    winios_log( WINIOS_LOG_INFO, "KUSER_SHARED_DATA at %p", user_shared_data );
+ #endif
+ 
+ #ifdef _WIN64
+diff --git a/dlls/ntdll/unix/winios.c b/dlls/ntdll/unix/winios.c
+new file mode 100644
+index 0000000..e9a98ff
+--- /dev/null
++++ b/dlls/ntdll/unix/winios.c
+@@ -0,0 +1,369 @@
++/*
++ * WiniOS: executable memory through the app's host hooks
++ *
++ * Copyright 2026 WiniOS project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * On iOS a page can only execute if it was never touched, was made r-x, and
++ * was then written once by an attached debugger ("primed"). The app does the
++ * debugger part (struct winios_host_hooks, wine/winios_host.h); this file keeps
++ * the hook table and the list of host page ranges ntdll has primed, and has the
++ * helpers virtual.c uses to prime ranges and to turn them back into ordinary
++ * writable memory. The policy itself (which memory gets primed) is in virtual.c.
++ *
++ * All functions except __wine_winios_set_host_hooks() and winios_log() must be
++ * called with virtual_mutex held.
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <errno.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winnt.h"
++#include "winternl.h"
++#include "unix_private.h"
++#include "wine/winios_host.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(virtual);
++
++static struct winios_host_hooks host_hooks;
++static BOOL host_hooks_set;
++static BOOL wine_started;
++
++/* sorted, non-overlapping, non-adjacent [start, end) ranges of primed host pages */
++struct exec_range
++{
++    char *start;
++    char *end;
++};
++static struct exec_range *exec_ranges;
++static unsigned int exec_count, exec_capacity;
++
++
++/***********************************************************************
++ *           __wine_winios_set_host_hooks   (ntdll.so)
++ *
++ * Called by the app after dlopen() and before __wine_main().
++ */
++DECLSPEC_EXPORT int __wine_winios_set_host_hooks( const struct winios_host_hooks *hooks )
++{
++    size_t size;
++
++    if (wine_started) return -2;
++    if (!hooks || hooks->size < sizeof(struct winios_host_hooks)) return -1;
++    if (hooks->version != WINIOS_HOST_HOOKS_VERSION) return -1;
++    if (!hooks->jit_make_executable_at || !hooks->jit_release_alias || !hooks->jit_flush) return -1;
++    if (hooks->jit_alloc && !hooks->jit_free) return -1;
++
++    size = min( hooks->size, sizeof(host_hooks) );
++    memset( &host_hooks, 0, sizeof(host_hooks) );
++    memcpy( &host_hooks, hooks, size );
++    host_hooks.size = size;
++    host_hooks_set = TRUE;
++    return 0;
++}
++
++
++/***********************************************************************
++ *           winios_log
++ */
++void winios_log( int level, const char *format, ... )
++{
++    char buffer[1024];
++    va_list args;
++
++    va_start( args, format );
++    vsnprintf( buffer, sizeof(buffer), format, args );
++    va_end( args );
++
++    if (host_hooks_set && host_hooks.log) host_hooks.log( level, buffer );
++    else fprintf( stderr, "winios: %s\n", buffer );
++}
++
++
++/***********************************************************************
++ *           winios_hook_error
++ *
++ * Detail text for the last failed hook call.
++ */
++static const char *winios_hook_error(void)
++{
++    const char *err = host_hooks.jit_error ? host_hooks.jit_error() : NULL;
++    return err && *err ? err : "no detail";
++}
++
++
++/***********************************************************************
++ *           winios_init
++ *
++ * Called from virtual_init(); after this the hook table is frozen.
++ */
++void winios_init( UINT_PTR page_size )
++{
++    wine_started = TRUE;
++    if (!host_hooks_set)
++    {
++#ifdef __WINIOS__
++        winios_log( WINIOS_LOG_ERROR, "no host hooks set: native code can't be made executable "
++                    "(call __wine_winios_set_host_hooks before __wine_main)" );
++#endif
++        return;
++    }
++    if (host_hooks.host_page_size && host_hooks.host_page_size() != page_size)
++        winios_log( WINIOS_LOG_ERROR, "host page size mismatch: app says %zu, sysconf says %zu",
++                    host_hooks.host_page_size(), (size_t)page_size );
++    winios_log( WINIOS_LOG_INFO, "host hooks v%u: jit_alloc %s, jit_available %s",
++                host_hooks.version, host_hooks.jit_alloc ? "yes" : "no",
++                host_hooks.jit_available ? (host_hooks.jit_available() ? "yes" : "no now") : "assumed" );
++}
++
++
++/***********************************************************************
++ *           winios_get_hooks
++ *
++ * The app's hook table, or NULL if none was set.
++ */
++const struct winios_host_hooks *winios_get_hooks(void)
++{
++    return host_hooks_set ? &host_hooks : NULL;
++}
++
++
++/***********************************************************************
++ *           winios_jit_available
++ *
++ * Whether ranges can be primed right now.
++ */
++BOOL winios_jit_available(void)
++{
++    if (!host_hooks_set) return FALSE;
++    return !host_hooks.jit_available || host_hooks.jit_available();
++}
++
++
++/* index of the first range that ends after addr */
++static unsigned int find_exec_range( const char *addr )
++{
++    unsigned int min = 0, max = exec_count;
++
++    while (min < max)
++    {
++        unsigned int pos = (min + max) / 2;
++        if (exec_ranges[pos].end <= addr) min = pos + 1;
++        else max = pos;
++    }
++    return min;
++}
++
++
++/***********************************************************************
++ *           winios_exec_is_primed
++ */
++BOOL winios_exec_is_primed( const void *addr )
++{
++    unsigned int pos = find_exec_range( addr );
++    return pos < exec_count && exec_ranges[pos].start <= (const char *)addr;
++}
++
++
++/***********************************************************************
++ *           winios_exec_any_primed
++ *
++ * Whether any byte of [start, end) is primed.
++ */
++BOOL winios_exec_any_primed( const void *start, const void *end )
++{
++    unsigned int pos = find_exec_range( start );
++    return pos < exec_count && exec_ranges[pos].start < (const char *)end;
++}
++
++
++/***********************************************************************
++ *           winios_exec_all_primed
++ *
++ * Whether all of [start, end) is primed.
++ */
++BOOL winios_exec_all_primed( const void *start, const void *end )
++{
++    unsigned int pos = find_exec_range( start );
++    return pos < exec_count && exec_ranges[pos].start <= (const char *)start &&
++           exec_ranges[pos].end >= (const char *)end;
++}
++
++
++/***********************************************************************
++ *           winios_exec_remove
++ *
++ * Forget that [start, end) is primed (the pages were replaced or unmapped).
++ */
++void winios_exec_remove( void *start_ptr, void *end_ptr )
++{
++    char *start = start_ptr, *end = end_ptr;
++    unsigned int pos = find_exec_range( start ), last;
++
++    if (start >= end) return;
++    if (pos >= exec_count || exec_ranges[pos].start >= end) return;
++
++    if (exec_ranges[pos].start < start && exec_ranges[pos].end > end)
++    {
++        /* split one range in two */
++        struct exec_range tail = { end, exec_ranges[pos].end };
++        exec_ranges[pos].end = start;
++        winios_exec_add( tail.start, tail.end );
++        return;
++    }
++    if (exec_ranges[pos].start < start)  /* cut the tail of the first range */
++    {
++        exec_ranges[pos].end = start;
++        pos++;
++    }
++    for (last = pos; last < exec_count && exec_ranges[last].end <= end; last++) ;
++    if (last < exec_count && exec_ranges[last].start < end) exec_ranges[last].start = end;
++    memmove( &exec_ranges[pos], &exec_ranges[last], (exec_count - last) * sizeof(*exec_ranges) );
++    exec_count -= last - pos;
++}
++
++
++/***********************************************************************
++ *           winios_exec_add
++ *
++ * Record that [start, end) is primed.
++ */
++void winios_exec_add( void *start_ptr, void *end_ptr )
++{
++    char *start = start_ptr, *end = end_ptr;
++    unsigned int pos, last;
++
++    if (start >= end) return;
++
++    /* first range that touches or follows start */
++    for (pos = find_exec_range( start ); pos && exec_ranges[pos - 1].end == start; pos--) ;
++    for (last = pos; last < exec_count && exec_ranges[last].start <= end; last++)
++    {
++        if (exec_ranges[last].start < start) start = exec_ranges[last].start;
++        if (exec_ranges[last].end > end) end = exec_ranges[last].end;
++    }
++    if (last == pos)  /* insert */
++    {
++        if (exec_count == exec_capacity)
++        {
++            unsigned int new_capacity = max( 64, exec_capacity * 2 );
++            struct exec_range *new_ranges = realloc( exec_ranges, new_capacity * sizeof(*new_ranges) );
++            if (!new_ranges)
++            {
++                ERR( "out of memory for the primed range list\n" );
++                return;
++            }
++            exec_ranges = new_ranges;
++            exec_capacity = new_capacity;
++        }
++        memmove( &exec_ranges[pos + 1], &exec_ranges[pos], (exec_count - pos) * sizeof(*exec_ranges) );
++        exec_count++;
++    }
++    else  /* merge ranges pos..last-1 into pos */
++    {
++        memmove( &exec_ranges[pos + 1], &exec_ranges[last], (exec_count - last) * sizeof(*exec_ranges) );
++        exec_count -= last - pos - 1;
++    }
++    exec_ranges[pos].start = start;
++    exec_ranges[pos].end = end;
++}
++
++
++/***********************************************************************
++ *           winios_prime
++ *
++ * Make [addr, addr+size) executable in place, preserving its contents.
++ * Returns an RW alias that must be passed to winios_prime_done(), or NULL.
++ */
++void *winios_prime( void *addr, size_t size, const char *what )
++{
++    void *alias;
++
++    if (!host_hooks_set)
++    {
++        winios_log( WINIOS_LOG_ERROR, "can't make %p-%p executable (%s): no host hooks",
++                    addr, (char *)addr + size, what );
++        return NULL;
++    }
++    /* the hook reads the current contents; make sure they are readable */
++    mprotect( addr, size, PROT_READ );
++    if (!(alias = host_hooks.jit_make_executable_at( addr, size )))
++    {
++        winios_log( WINIOS_LOG_ERROR, "can't make %p-%p executable (%s): %s",
++                    addr, (char *)addr + size, what, winios_hook_error() );
++        return NULL;
++    }
++    TRACE( "primed %p-%p (%s), alias %p\n", addr, (char *)addr + size, what, alias );
++    winios_exec_add( addr, (char *)addr + size );
++    return alias;
++}
++
++
++/***********************************************************************
++ *           winios_prime_done
++ *
++ * Flush the range primed by winios_prime() and drop its alias.
++ */
++void winios_prime_done( void *addr, size_t size )
++{
++    host_hooks.jit_flush( addr, size );
++    if (!host_hooks.jit_release_alias( addr ))
++        winios_log( WINIOS_LOG_WARN, "can't release the alias of %p: %s", addr, winios_hook_error() );
++}
++
++
++/***********************************************************************
++ *           winios_unprime
++ *
++ * Replace primed pages by ordinary anonymous pages with the same contents and
++ * the given protection. The pages are no longer executable afterwards.
++ */
++BOOL winios_unprime( void *addr, size_t size, int unix_prot )
++{
++    void *copy = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
++
++    if (copy == MAP_FAILED) return FALSE;
++    memcpy( copy, addr, size );  /* primed pages are r-x, so readable */
++    if (anon_mmap_fixed( addr, size, PROT_READ | PROT_WRITE, 0 ) != addr)
++    {
++        winios_log( WINIOS_LOG_ERROR, "can't replace %p-%p: %s", addr, (char *)addr + size, strerror(errno) );
++        munmap( copy, size );
++        return FALSE;
++    }
++    memcpy( addr, copy, size );
++    munmap( copy, size );
++    if (unix_prot != (PROT_READ | PROT_WRITE)) mprotect( addr, size, unix_prot );
++    winios_exec_remove( addr, (char *)addr + size );
++    TRACE( "unprimed %p-%p\n", addr, (char *)addr + size );
++    return TRUE;
++}
+-- 
+2.54.0 (Apple Git-157)
+

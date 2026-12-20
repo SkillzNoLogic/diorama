@@ -1,0 +1,52 @@
+From 81aed1f7da3eee5e78831e5fc158a5f041d10650 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 14:51:26 +1100
+Subject: [PATCH 03/16] ntdll: Skip the Mac main-thread run loop setup on iOS.
+
+On iOS the app owns the main thread and calls __wine_main on a secondary
+thread. MPTaskIsPreemptive and CFNotificationCenterGetDistributedCenter
+do not exist in the iOS SDK.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/loader.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index b981480..348aa7f 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1901,6 +1901,12 @@ static void apple_main_thread(void)
+     CFRunLoopSourceContext source_context = { 0 };
+     CFRunLoopSourceRef source;
+ 
++#ifdef __WINIOS__
++    /* On iOS the app (UIKit) owns the main thread and calls __wine_main on a
++     * secondary thread; Multiprocessing Services and the distributed
++     * notification center don't exist there. */
++    return;
++#endif
+     if (!pthread_main_np()) return;
+ 
+ #pragma clang diagnostic push
+@@ -1908,13 +1914,17 @@ static void apple_main_thread(void)
+     /* Multi-processing Services can get confused about the main thread if the
+      * first time it's used is on a secondary thread.  Use it here to make sure
+      * that doesn't happen. */
++#ifndef __WINIOS__
+     MPTaskIsPreemptive(MPCurrentTaskID());
++#endif
+ #pragma clang diagnostic pop
+ 
+     /* Give ourselves the best chance of having the distributed notification
+      * center scheduled on this thread's run loop.  In theory, it's scheduled
+      * in the first thread to ask for it. */
++#ifndef __WINIOS__
+     CFNotificationCenterGetDistributedCenter();
++#endif
+ 
+     /* We use this run loop source for two purposes.  First, a run loop exits
+      * if it has no more sources scheduled.  So, we need at least one source
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,356 @@
+From 997c9a39630d862622bfc2fb1ea2bd5462c7e996 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 15:07:42 +1100
+Subject: [PATCH 2/4] [WINIOS] Read the TEB through TPIDRRO_EL0 instead of x18
+
+iOS zeroes x18 on every kernel entry, so the Windows ARM64EC convention
+"x18 = TEB" cannot be used. The WiniOS Wine port stores each thread's TEB in
+pthread TSD slot WINIOS_TEB_TSD_SLOT and Windows code reads it through
+TPIDRRO_EL0 (WiniOS shared/winios_teb.h).
+
+- CMake option WINIOS (default OFF: the stock DLL is unchanged): defines WINIOS,
+  BOX64_JIT_DUALMAP and WINIOS_TEB_TSD_SLOT, and puts wine/winios/include in
+  front of the llvm-mingw headers.
+- wine/winios/include/winnt.h wraps llvm-mingw's winnt.h: its x18-based
+  NtCurrentTeb/GetCurrentFiber/GetFiberData are renamed away and replaced by
+  winios_current_teb() based ones. llvm-mingw itself is not modified.
+- box64ec_layout.h: ldr_teb asm macro (plain ldr [x18] without WINIOS); the 16
+  TEB loads in module.S and arm64_next_ec.S use it.
+- The JIT no longer reloads x18 before C calls under WINIOS; xTEB is poisoned
+  so no emitted code can use x18, and WINIOS requires the Box64EC register map
+  (the Linux map keeps guest R8 in x18).
+
+Result: llvm-objdump -d of the WiniOS box64ec.dll has 0 x18 operands (53 in the
+stock build).
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/dynarec/arm64/arm64_mapping.h        |  9 +++++
+ src/dynarec/arm64/arm64_next_ec.S        | 10 ++---
+ src/dynarec/arm64/dynarec_arm64_helper.c |  6 ++-
+ src/include/box64ec_layout.h             | 19 ++++++++++
+ wine/box64ec/CMakeLists.txt              | 19 ++++++++++
+ wine/box64ec/module.S                    | 22 +++++------
+ wine/winios/include/winnt.h              | 48 ++++++++++++++++++++++++
+ 7 files changed, 115 insertions(+), 18 deletions(-)
+ create mode 100644 wine/winios/include/winnt.h
+
+diff --git a/src/dynarec/arm64/arm64_mapping.h b/src/dynarec/arm64/arm64_mapping.h
+index 788d45f..046b56b 100644
+--- a/src/dynarec/arm64/arm64_mapping.h
++++ b/src/dynarec/arm64/arm64_mapping.h
+@@ -136,7 +136,16 @@ p0-p3 are used to pass scalable predicate arguments to a subroutine and to retur
+ #endif
+ #endif
+ // the Windows platform register, reloaded with the TEB after C calls
++#if defined(WINIOS)
++// iOS zeroes x18 on every kernel entry: WiniOS code reads the TEB through TPIDRRO_EL0,
++// the JIT must neither reload nor use x18 (any use of xTEB is a compile error)
++#if !defined(BOX64EC)
++#error "WiniOS needs the Box64EC register map: the Linux map keeps guest R8 in x18"
++#endif
++#define xTEB    WINIOS_x18_is_not_the_TEB
++#else
+ #define xTEB    18
++#endif
+ 
+ // 32bits version
+ #define wEAX    xRAX
+diff --git a/src/dynarec/arm64/arm64_next_ec.S b/src/dynarec/arm64/arm64_next_ec.S
+index ad7c399..af19127 100644
+--- a/src/dynarec/arm64/arm64_next_ec.S
++++ b/src/dynarec/arm64/arm64_next_ec.S
+@@ -134,7 +134,7 @@ arm64_ec_fast_forward:
+     ldr     x2, [x2, :lo12:Box64EC_EcCodeBitmapLimit]
+     cmp     x1, x2
+     b.hs    arm64_ec_native_exit_direct
+-    ldr     x2, [x18, #0x60]             /* PEB */
++    ldr_teb  x2, 0x60             /* PEB */
+     cbz     x2, arm64_ec_native_exit_direct
+     ldr     x2, [x2, #0x368]             /* EcCodeBitMap */
+     cbz     x2, arm64_ec_native_exit_direct
+@@ -143,7 +143,7 @@ arm64_ec_fast_forward:
+     lsr     x3, x1, #12
+     lsr     x2, x2, x3
+     tbnz    x2, #0, arm64_ec_native_exit_direct
+-    ldr     x1, [x18, #0x1788]
++    ldr_teb  x1, 0x1788
+     cbz     x1, arm64_ec_native_exit_direct
+     /* room for callbacks nested below this frame */
+     ldr     x2, [x1, #0x10]              /* EmulatorStackLimit */
+@@ -216,7 +216,7 @@ arm64_ec_fast_forward_stack_switch:
+ 
+ /* RetToEntryThunk matched the record: x9 = guest return RIP, x12 = record */
+ arm64_ec_fast_resume:
+-    ldr     x6, [x18, #0x1788]
++    ldr_teb  x6, 0x1788
+     ldr     x6, [x6, #0x30]              /* EmulatorData[EC_DATA_EMU] */
+     stp     x8,  x0,  [x6, (8 *  0)]     /* RAX, RCX */
+     stp     x1,  x27, [x6, (8 *  2)]     /* RDX, RBX */
+@@ -263,7 +263,7 @@ arm64_ec_fast_resume_stable:
+     mov     x6,  x0
+ 2:
+     /* cross-process code changes queued during the call, as in EnterX64 */
+-    ldr     x1,  [x18, #0x60]            /* PEB */
++    ldr_teb  x1,  0x60            /* PEB */
+     ldr     x1,  [x1, #BOX64EC_PEB_CHPEV2_INFO_OFFSET]
+     cbz     x1,  4f
+     ldr     x1,  [x1, #BOX64EC_CHPEV2_WORK_LIST_OFFSET]
+@@ -276,7 +276,7 @@ arm64_ec_fast_resume_stable:
+ 4:
+     ldr     x7,  [x19]                   /* guest flags */
+     mov     w7,  w7
+-    ldr     x16, [x18, #0x1788]
++    ldr_teb  x16, 0x1788
+     mov     w17, #1
+     strb    w17, [x16]                   /* InSimulation = 1 */
+ 
+diff --git a/src/dynarec/arm64/dynarec_arm64_helper.c b/src/dynarec/arm64/dynarec_arm64_helper.c
+index a0de91e..3e38dd3 100644
+--- a/src/dynarec/arm64/dynarec_arm64_helper.c
++++ b/src/dynarec/arm64/dynarec_arm64_helper.c
+@@ -666,7 +666,8 @@ void call_c(dynarec_arm_t* dyn, int ninst, arm64_consts_t fnc, int reg, int ret,
+         for(int i=0; i<dyn->n.fpu_scratch; ++i)
+             VSTR128_S9_preindex(SCRATCH0+i, xSP, -16);
+     }
+-    #ifdef _WIN32
++    #if defined(_WIN32) && !defined(WINIOS)
++    // WiniOS: C code reads the TEB through TPIDRRO_EL0, x18 is zeroed by iOS anyway
+     LDRx_U12(xTEB, xEmu, offsetof(x64emu_t, win64_teb));
+     #endif
+     TABLE64C(reg, fnc);
+@@ -739,7 +740,8 @@ void call_d(dynarec_arm_t* dyn, int ninst, arm64_consts_t fnc, int ret, int arg1
+     STRx_U12(xFlags, xEmu, offsetof(x64emu_t, eflags));
+     fpu_pushcache(dyn, ninst, x87pc, 0);
+ 
+-    #ifdef _WIN32
++    #if defined(_WIN32) && !defined(WINIOS)
++    // WiniOS: C code reads the TEB through TPIDRRO_EL0, x18 is zeroed by iOS anyway
+     LDRx_U12(xTEB, xEmu, offsetof(x64emu_t, win64_teb));
+     #endif
+     if(arg1!=-1)
+diff --git a/src/include/box64ec_layout.h b/src/include/box64ec_layout.h
+index a964ce3..6e0a70b 100644
+--- a/src/include/box64ec_layout.h
++++ b/src/include/box64ec_layout.h
+@@ -38,4 +38,23 @@
+     ((BOX64EC_FAST_RECORD_TAG_HIGH << 16) | BOX64EC_FAST_RECORD_TAG_LOW)
+ #define BOX64EC_FAST_RECORD_CALLRET        1
+ 
++#ifdef __ASSEMBLER__
++/* ldr_teb xD, off: xD = *(TEB + off). Windows keeps the TEB in x18; iOS zeroes x18 on
++ * every kernel entry, so WiniOS reads it from a pthread TSD slot through TPIDRRO_EL0
++ * (WiniOS shared/winios_teb.h, winios_current_teb()). Uses only xD. */
++.macro ldr_teb reg, off
++#ifdef WINIOS
++#ifndef WINIOS_TEB_TSD_SLOT
++#error "WINIOS_TEB_TSD_SLOT must be defined (see shared/winios_teb.h)"
++#endif
++    mrs     \reg, tpidrro_el0
++    and     \reg, \reg, #~7
++    ldr     \reg, [\reg, #(WINIOS_TEB_TSD_SLOT * 8)]
++    ldr     \reg, [\reg, #\off]
++#else
++    ldr     \reg, [x18, #\off]
++#endif
++.endm
++#endif
++
+ #endif
+diff --git a/wine/box64ec/CMakeLists.txt b/wine/box64ec/CMakeLists.txt
+index 2911bbf..9545ddc 100644
+--- a/wine/box64ec/CMakeLists.txt
++++ b/wine/box64ec/CMakeLists.txt
+@@ -11,6 +11,21 @@ if(NOT INTERPRETER)
+     message(FATAL_ERROR "Build Box64EC from the parent project with -DARM64EC=ON")
+ endif()
+ 
++# WiniOS (iOS): W^X dual-mapped dynarec memory from ntdll's __wine_winios_jit_alloc,
++# and the TEB read through TPIDRRO_EL0 instead of x18 (WiniOS docs/m2/box64ec-port.md).
++# OFF builds the stock RWX/x18 DLL (Windows on Arm, Hangover).
++option(WINIOS "Build Box64EC for WiniOS (dual-mapped JIT, no x18)" OFF)
++set(WINIOS_SHARED_DIR "" CACHE PATH "WiniOS shared/ directory (winios_teb.h)")
++set(WINIOS_TEB_TSD_SLOT "" CACHE STRING "pthread TSD slot holding the TEB (shared/winios_teb.h)")
++if(WINIOS)
++    if(NOT EXISTS "${WINIOS_SHARED_DIR}/winios_teb.h" OR WINIOS_TEB_TSD_SLOT STREQUAL "")
++        message(FATAL_ERROR "WINIOS=ON needs WINIOS_SHARED_DIR (with winios_teb.h) and WINIOS_TEB_TSD_SLOT")
++    endif()
++    set(BOX64EC_WINIOS_DEFINITIONS WINIOS BOX64_JIT_DUALMAP WINIOS_TEB_TSD_SLOT=${WINIOS_TEB_TSD_SLOT})
++    # in front of llvm-mingw's headers: wraps winnt.h so NtCurrentTeb() does not read x18
++    set(BOX64EC_WINIOS_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/../winios/include" "${WINIOS_SHARED_DIR}")
++endif()
++
+ add_library(box64ec_interpreter STATIC ${INTERPRETER})
+ 
+ if(WOA)
+@@ -103,6 +118,10 @@ if(DYNAREC_PASS)
+ endif()
+ 
+ foreach(target ${BOX64EC_TARGETS})
++    if(WINIOS)
++        target_include_directories(${target} BEFORE PRIVATE ${BOX64EC_WINIOS_INCLUDES})
++        target_compile_definitions(${target} PRIVATE ${BOX64EC_WINIOS_DEFINITIONS})
++    endif()
+     target_include_directories(${target} PRIVATE
+         "${CMAKE_CURRENT_SOURCE_DIR}"
+         "${BOX64_ROOT}/src/include"
+diff --git a/wine/box64ec/module.S b/wine/box64ec/module.S
+index 6fad588..9413e26 100644
+--- a/wine/box64ec/module.S
++++ b/wine/box64ec/module.S
+@@ -61,7 +61,7 @@
+ /* Shared enter path. x9 = RIP. SP = guest stack (LR already pushed).  */
+ /* ------------------------------------------------------------------ */
+ enter_jit:
+-    ldr     x17, [x18, #0x1788]          /* TEB->ChpeV2CpuAreaInfo */
++    ldr_teb  x17, 0x1788          /* TEB->ChpeV2CpuAreaInfo */
+     /* On nested ExitToX64, do not snapshot emu SP into Context Sp/Fp. */
+     ldrb    w16, [x17]                   /* InSimulation */
+     mov     w7, w16                      /* preserve pre-entry state for trace */
+@@ -255,7 +255,7 @@ enter_jit_frame:
+     cmp     w6, #1
+     b.ne    .Lenter_slow
+     cbnz    w5, .Lenter_slow
+-    ldr     x0, [x18, #0x1788]           /* ChpeV2CpuAreaInfo */
++    ldr_teb  x0, 0x1788           /* ChpeV2CpuAreaInfo */
+     ldr     x1, [x0, #0x30]              /* EmulatorData[EC_DATA_EMU] */
+     ldr     x2, [x0, #0x38]              /* EmulatorData[EC_DATA_THR] */
+     cbz     x1, .Lenter_slow
+@@ -320,7 +320,7 @@ enter_jit_frame:
+     str     d15, [x17, #0xf0]
+ 
+     /* cross-process code changes queued, as in arm64_ec_fast_resume */
+-    ldr     x0, [x18, #0x60]             /* PEB */
++    ldr_teb  x0, 0x60             /* PEB */
+     ldr     x0, [x0, #BOX64EC_PEB_CHPEV2_INFO_OFFSET]
+     cbz     x0, 5f
+     ldr     x0, [x0, #BOX64EC_CHPEV2_WORK_LIST_OFFSET]
+@@ -485,7 +485,7 @@ enter_jit_frame:
+     str     x15, [sp, #0x78]
+ 
+     /* Restore guest state onto live EC buddies */
+-    ldr     x17, [x18, #0x1788]
++    ldr_teb  x17, 0x1788
+     ldr     x16, [x17, #0x18]
+     /* Still on emu stack - safe for C (must clear BEFORE guest SP restore:
+      * guest SP is typically 8-mod-16 → DATATYPE_MISALIGNMENT on AAPCS64). */
+@@ -563,7 +563,7 @@ DispatchJump:
+     ldr     x16, [x16, :lo12:Box64EC_EcCodeBitmapLimit]
+     cmp     x9, x16
+     b.hs    .Ldispatch_x64               /* outside the EC bitmap */
+-    ldr     x16, [x18, #0x60]            /* TEB->PEB */
++    ldr_teb  x16, 0x60            /* TEB->PEB */
+     ldr     x16, [x16, #0x368]           /* PEB->EcCodeBitMap */
+     cbz     x16, .Ldispatch_x64           /* no bitmap → treat as x64 */
+     lsr     x17, x9, #18
+@@ -616,7 +616,7 @@ RetToEntryThunk:
+ 
+ #ifdef DYNAREC
+     /* return of a fast native call: resume the live activation (x12, x15-x17 free) */
+-    ldr     x17, [x18, #0x1788]
++    ldr_teb  x17, 0x1788
+     ldr     x17, [x17, #0x30]            /* EmulatorData[EC_DATA_EMU] */
+     cbz     x17, .Lret_normal
+     ldr     x12, [x17, #BOX64EC_EMU_CALLRET_SP_OFFSET]
+@@ -640,7 +640,7 @@ RetToEntryThunk:
+     ldr     x16, [x16, :lo12:Box64EC_EcCodeBitmapLimit]
+     cmp     x9, x16
+     b.hs    enter_jit                     /* outside the EC bitmap */
+-    ldr     x16, [x18, #0x60]            /* TEB->PEB */
++    ldr_teb  x16, 0x60            /* TEB->PEB */
+     ldr     x16, [x16, #0x368]           /* PEB->EcCodeBitMap */
+     cbz     x16, enter_jit               /* no bitmap → treat as x64 */
+     lsr     x17, x9, #18
+@@ -668,7 +668,7 @@ RetToEntryThunk:
+     /* BeginSimulation - KiUserEmulationDispatcher resume (ContextAmd64 filled) */
+     .globl BeginSimulation
+ BeginSimulation:
+-    ldr     x17, [x18, #0x1788]
++    ldr_teb  x17, 0x1788
+     mov     w16, #1
+     strb    w16, [x17]
+     ldr     x16, [x17, #0x8]             /* EmulatorStackBase */
+@@ -690,7 +690,7 @@ BeginSimulation:
+     mov     x16, x0
+     mov     x15, x1
+     mov     x12, x2
+-    ldr     x17, [x18, #0x1788]
++    ldr_teb  x17, 0x1788
+     cbz     x16, .Lbegin_finish_invalid
+     /* Keep the ContextAmd64 restore tail free of calls.  Wine can resume an
+      * interrupted ARM64EC call boundary with the guest SP, so a saved x16 on
+@@ -726,7 +726,7 @@ BeginSimulation:
+ 4:
+     mov     sp, x17
+ 2:
+-    ldr     x17, [x18, #0x1788]
++    ldr_teb  x17, 0x1788
+     strb    wzr, [x17]
+ 
+     cbz     x15, 3f
+@@ -758,7 +758,7 @@ ExitFunctionEC:
+     msr     fpcr, x17
+ .Lexit_fpcr_clear:
+ 
+-    ldr     x17, [x18, #0x1788]
++    ldr_teb  x17, 0x1788
+     strb    wzr, [x17]                   /* InSimulation = 0 */
+ 
+     /* Cooperative suspend: Wine may set the doorbell around exit.
+diff --git a/wine/winios/include/winnt.h b/wine/winios/include/winnt.h
+new file mode 100644
+index 0000000..fb7dedf
+--- /dev/null
++++ b/wine/winios/include/winnt.h
+@@ -0,0 +1,48 @@
++// SPDX-License-Identifier: MIT
++/*
++ * WiniOS: winnt.h wrapper that makes NtCurrentTeb() not use x18.
++ *
++ * iOS zeroes x18 on every kernel entry, so the Windows ARM64/ARM64EC convention
++ * "x18 = TEB" cannot be used (WiniOS docs/spikes/M2-x18-results.md). The WiniOS Wine
++ * port keeps each thread's TEB in a pthread TSD slot instead, read through
++ * TPIDRRO_EL0: winios_current_teb() in WiniOS shared/winios_teb.h.
++ *
++ * This directory is put in front of the llvm-mingw headers (-I, CMake option WINIOS,
++ * set by WiniOS scripts/build-box64-ios.sh), so llvm-mingw itself is not modified.
++ * mingw's x18-based inline functions are renamed away while winnt.h is parsed and
++ * replaced by TPIDRRO_EL0-based ones afterwards; renamed functions are FORCEINLINE
++ * (gnu_inline extern), so no code is emitted for them unless called, and nothing
++ * calls them.
++ */
++#ifndef WINIOS_WINNT_WRAPPER_H
++#define WINIOS_WINNT_WRAPPER_H
++
++#define NtCurrentTeb __winios_x18_NtCurrentTeb
++#define GetCurrentFiber __winios_x18_GetCurrentFiber
++#define GetFiberData __winios_x18_GetFiberData
++#define __mingw_current_teb __winios_x18_mingw_current_teb
++#include_next <winnt.h>
++#undef NtCurrentTeb
++#undef GetCurrentFiber
++#undef GetFiberData
++#undef __mingw_current_teb
++
++#include "winios_teb.h"
++
++#if !defined(__WIDL__)
++struct _TEB;
++static __inline__ __attribute__((__always_inline__)) struct _TEB* NtCurrentTeb(void)
++{
++    return (struct _TEB*)winios_current_teb();
++}
++static __inline__ __attribute__((__always_inline__)) PVOID GetCurrentFiber(void)
++{
++    return ((PNT_TIB)NtCurrentTeb())->FiberData;
++}
++static __inline__ __attribute__((__always_inline__)) PVOID GetFiberData(void)
++{
++    return *(void**)GetCurrentFiber();
++}
++#endif
++
++#endif /* WINIOS_WINNT_WRAPPER_H */
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,256 @@
+From 19bd03ee7a0fec9583d153de3a88a0b7a28daa02 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 14:56:10 +1100
+Subject: [PATCH 10/16] ntdll: Store the TEB in the TSD slot and stop relying
+ on x18 on iOS.
+
+- The custom x18 ABI (os_set_custom_x18_abi_enabled, macOS 26.4+) is not
+  available on iOS; only use it when USE_CUSTOM_X18_ABI (macOS).
+- signal_init_process() checks that WINIOS_TEB_TSD_SLOT is still a slot
+  libpthread refuses to hand out, and each thread stores its TEB in the
+  slot before running PE code (init_syscall_frame). Both abort with a
+  clear message if the slot is not usable.
+- __wine_syscall_dispatcher and __wine_unix_call_dispatcher get the TEB
+  from the TSD slot; call_user_mode_callback uses its teb argument rather
+  than x18 (an interrupt between 'mov x18' and its use would zero it).
+- x18 is still set to the TEB when entering PE code, as a courtesy, but
+  nothing relies on it.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/signal_arm64.c | 104 ++++++++++++++++++++++++++++-----
+ 1 file changed, 89 insertions(+), 15 deletions(-)
+
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index ae8b13f..7d869c9 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -27,6 +27,7 @@
+ #include "config.h"
+ 
+ #include <assert.h>
++#include <errno.h>
+ #include <pthread.h>
+ #include <signal.h>
+ #include <stdlib.h>
+@@ -53,6 +54,12 @@
+ #ifdef __APPLE__
+ # include <os/arch/arm64.h>
+ #endif
++#if defined(__APPLE__) && !defined(__WINIOS__)
++/* macOS: os_set_custom_x18_abi_enabled() makes the kernel preserve x18 for PE code.
++ * Not available on iOS, where x18 is zeroed on every kernel entry and PE code finds
++ * its TEB through TSD slot WINIOS_TEB_TSD_SLOT instead (see winnt.h). */
++# define USE_CUSTOM_X18_ABI
++#endif
+ 
+ #include "ntstatus.h"
+ #include "windef.h"
+@@ -308,12 +315,66 @@ static void restore_fpu( const CONTEXT *context, ucontext_t *sigcontext )
+ #endif
+ }
+ 
++#ifdef __WINIOS__
++extern int pthread_key_init_np( int key, void (*destructor)(void *) );
++
++static inline void **winios_tsd_base(void)
++{
++    ULONG_PTR tsd;
++    __asm__ __volatile__( "mrs %0, tpidrro_el0" : "=r" (tsd) );
++    return (void **)(tsd & ~(ULONG_PTR)7);  /* low bits may hold the CPU number */
++}
++
++/***********************************************************************
++ *           winios_set_teb
++ *
++ * Store the thread's TEB where PE code looks for it (NtCurrentTeb() in winnt.h):
++ * pthread TSD slot WINIOS_TEB_TSD_SLOT, since iOS doesn't preserve x18.
++ */
++static void winios_set_teb( TEB *teb )
++{
++    void **tsd = winios_tsd_base();
++    void *prev = tsd[WINIOS_TEB_TSD_SLOT];
++
++    if (prev && prev != teb)
++    {
++        fprintf( stderr, "wine: TSD slot %u already holds %p on this thread, can't store the TEB there\n",
++                 WINIOS_TEB_TSD_SLOT, prev );
++        abort();
++    }
++    tsd[WINIOS_TEB_TSD_SLOT] = teb;
++    if (pthread_getspecific( WINIOS_TEB_TSD_SLOT ) != teb)
++    {
++        fprintf( stderr, "wine: TPIDRRO_EL0 is not the pthread TSD base, can't store the TEB\n" );
++        abort();
++    }
++}
++
++/***********************************************************************
++ *           winios_check_teb_slot
++ *
++ * Check once per process that the TEB slot is still one that libpthread never hands
++ * out. Slot 6 is in libsyscall's reserved range 0-9 ("reserved for Windows/WINE
++ * compatibility" in xnu libsyscall/os/tsd.h), so pthread_key_init_np() must refuse it.
++ */
++static void winios_check_teb_slot(void)
++{
++    if (pthread_key_init_np( WINIOS_TEB_TSD_SLOT, NULL ) != EINVAL)
++    {
++        fprintf( stderr, "wine: TSD slot %u is not reserved by libpthread on this OS version; "
++                 "the TEB can't be stored there\n", WINIOS_TEB_TSD_SLOT );
++        abort();
++    }
++}
++#endif
++
++
+ /***********************************************************************
+  *           init_handler
+  */
+ static inline struct thread_data *init_handler( ucontext_t *sigcontext )
+ {
+-#ifdef __APPLE__
++#ifdef USE_CUSTOM_X18_ABI
+     /* If enabled, disable the custom x18 ABI and set the low bit of uc_link for later reference. */
+     if (os_custom_x18_abi_enabled())
+     {
+@@ -330,7 +391,7 @@ static inline struct thread_data *init_handler( ucontext_t *sigcontext )
+  */
+ static inline void leave_handler( struct thread_data *data, ucontext_t *sigcontext )
+ {
+-#ifdef __APPLE__
++#ifdef USE_CUSTOM_X18_ABI
+     if (!is_inside_signal_stack( data, (void *)SP_sig(sigcontext )) &&
+         !is_inside_syscall( data, SP_sig(sigcontext )))
+     {
+@@ -998,7 +1059,7 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
+                    "stp d12, d13, [x29, #0x80]\n\t"
+                    "stp d14, d15, [x29, #0x90]\n\t"
+                    "stp x1, x2, [x29, #0xa0]\n\t" /* ret_ptr, ret_len */
+-#ifdef __APPLE__
++#ifdef USE_CUSTOM_X18_ABI
+                    "mov x20, x0\n\t"
+                    "mov x21, x3\n\t"
+                    "mov x22, x4\n\t"
+@@ -1012,21 +1073,21 @@ __ASM_GLOBAL_FUNC( call_user_mode_callback,
+                    "mrs x1, fpcr\n\t"
+                    "mrs x2, fpsr\n\t"
+                    "bfi x1, x2, #0, #32\n\t"
+-                   "ldr x2, [x18]\n\t"            /* teb->Tib.ExceptionList */
++                   "ldr x2, [" __ASM_TEB("x4") "]\n\t"            /* teb->Tib.ExceptionList */
+                    "stp x1, x2, [x29, #0xb0]\n\t"
+ 
+-                   "ldr x7, [x18, #0x378]\n\t"    /* thread_data->syscall_frame */
++                   "ldr x7, [" __ASM_TEB("x4") ", #0x378]\n\t"    /* thread_data->syscall_frame */
+                    "sub x1, sp, #0x330\n\t"       /* sizeof(struct syscall_frame) */
+-                   "str x1, [x18, #0x378]\n\t"    /* thread_data->syscall_frame */
++                   "str x1, [" __ASM_TEB("x4") ", #0x378]\n\t"    /* thread_data->syscall_frame */
+                    "add x8, x29, #0xd0\n\t"
+                    "stp x7, x8, [x1, #0x110]\n\t" /* frame->prev_frame,syscall_cfa */
+-                   "ldr w11, [x18, #0x380]\n\t"   /* thread_data->syscall_trace */
++                   "ldr w11, [" __ASM_TEB("x4") ", #0x380]\n\t"   /* thread_data->syscall_trace */
+                    "cbnz x11, 2f\n\t"
+                    /* switch to user stack */
+                    "1:mov sp, x0\n\t"             /* user_sp */
+                    __ASM_LOCAL_LABEL("call_user_mode_callback_user_stack") ":\n\t"
+                    "br x3\n"
+-                   "2:\tmov x19, x18\n\t"         /* teb */
++                   "2:\tmov x19, " __ASM_TEB("x4") "\n\t"         /* teb */
+                    "mov x20, x0\n\t"              /* user_sp */
+                    "mov x21, x3\n\t"              /* func */
+                    "mov sp, x1\n\t"
+@@ -1692,6 +1753,10 @@ void signal_init_process( TEB *teb )
+ 
+     alloc_syscall_frame( sizeof(struct syscall_frame) );
+     signal_alloc_thread( teb );
++#ifdef __WINIOS__
++    winios_check_teb_slot();
++    winios_set_teb( teb );
++#endif
+ 
+     sig_act.sa_mask = server_block_set;
+     sig_act.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
+@@ -1728,7 +1793,7 @@ void signal_init_process( TEB *teb )
+  */
+ void syscall_dispatcher_return_slowpath(void)
+ {
+-#ifdef __APPLE__
++#ifdef USE_CUSTOM_X18_ABI
+     os_set_custom_x18_abi_enabled( false );
+ #endif
+     raise( SIGUSR2 );
+@@ -1745,6 +1810,9 @@ void init_syscall_frame( LPTHREAD_START_ROUTINE entry, void *arg, TEB *teb )
+     I386_CONTEXT *i386_context;
+     ARM_CONTEXT *arm_context;
+ 
++#ifdef __WINIOS__
++    winios_set_teb( teb );
++#endif
+     context.X0  = (DWORD64)entry;
+     context.X1  = (DWORD64)arg;
+     context.X18 = (DWORD64)teb;
+@@ -1845,7 +1913,8 @@ __ASM_GLOBAL_FUNC( signal_start_thread,
+  */
+ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+                    "hint 34\n\t" /* bti c */
+-                   "ldr x10, [x18, #0x378]\n\t" /* thread_data->syscall_frame */
++                   __ASM_GET_TEB("x10")
++                   "ldr x10, [" __ASM_TEB("x10") ", #0x378]\n\t" /* thread_data->syscall_frame */
+                    "stp x18, x19, [x10, #0x90]\n\t"
+                    "stp x20, x21, [x10, #0xa0]\n\t"
+                    "stp x22, x23, [x10, #0xb0]\n\t"
+@@ -1895,9 +1964,13 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+                    __ASM_CFI(".cfi_offset 28, -0x68\n\t")
+                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_kernel_stack") ":\n\t"
+                    "mov x22, sp\n\t"
++#ifdef __WINIOS__
++                   __ASM_GET_TEB("x24")
++#else
+                    "mov x24, x18\n\t"
++#endif
+                    __ASM_CFI_CFA_IS_AT2(x22, 0x98, 0x02) /* frame->syscall_cfa */
+-#ifdef __APPLE__
++#ifdef USE_CUSTOM_X18_ABI
+                    "stp x0, x1, [sp, #-0x50]!\n\t"
+                    "stp x2, x3, [sp, #0x10]\n\t"
+                    "stp x4, x5, [sp, #0x20]\n\t"
+@@ -1937,7 +2010,7 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+                    "mov sp, x22\n"
+                    __ASM_CFI_CFA_IS_AT2(sp, 0x98, 0x02) /* frame->syscall_cfa */
+                    __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") ":\n\t"
+-#ifdef __APPLE__
++#ifdef USE_CUSTOM_X18_ABI
+                    "mov x21, x0\n\t"
+                    "mov x0, #1\n\t"
+                    "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
+@@ -2037,7 +2110,8 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher_return,
+  */
+ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
+                    "hint 34\n\t" /* bti c */
+-                   "ldr x10, [x18, #0x378]\n\t" /* thread_data->syscall_frame */
++                   __ASM_GET_TEB("x10")
++                   "ldr x10, [" __ASM_TEB("x10") ", #0x378]\n\t" /* thread_data->syscall_frame */
+                    "stp x18, x19, [x10, #0x90]\n\t"
+                    "stp x20, x21, [x10, #0xa0]\n\t"
+                    "stp x22, x23, [x10, #0xb0]\n\t"
+@@ -2073,7 +2147,7 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
+                    __ASM_CFI_CFA_IS_AT2(x19, 0x98, 0x02) /* frame->syscall_cfa */
+                    "ldr x16, [x0, x1, lsl 3]\n\t"
+                    "mov x0, x2\n\t"             /* args */
+-#ifdef __APPLE__
++#ifdef USE_CUSTOM_X18_ABI
+                    "mov x20, x0\n\t"
+                    "mov x21, x16\n\t"
+                    "mov x0, xzr\n\t"
+@@ -2085,7 +2159,7 @@ __ASM_GLOBAL_FUNC( __wine_unix_call_dispatcher,
+                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
+                    "cbnz w16, " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") "\n\t"
+                    __ASM_CFI_CFA_IS_AT2(sp, 0x98, 0x02) /* frame->syscall_cfa */
+-#ifdef __APPLE__
++#ifdef USE_CUSTOM_X18_ABI
+                    "mov x20, x0\n\t"
+                    "mov x0, #1\n\t"
+                    "bl " __ASM_NAME("os_set_custom_x18_abi_enabled") "\n\t"
+-- 
+2.54.0 (Apple Git-157)
+

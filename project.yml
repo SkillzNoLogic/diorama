@@ -1,0 +1,70 @@
+name: WiniOS
+options:
+  bundleIdPrefix: dev.winios
+  deploymentTarget:
+    iOS: "27.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "0.1.0"
+    CURRENT_PROJECT_VERSION: "1"
+targets:
+  WiniOS:
+    type: application
+    platform: iOS
+    sources:
+      - path: App
+      # In-process wineserver test harness (scripts/build-inproc-device-test.sh), run with -inproc.
+      - path: build/inproc-device/libinproc_test.dylib
+        optional: true
+        buildPhase:
+          copyFiles:
+            destination: frameworks
+        attributes: [CodeSignOnCopy]
+      - path: build/inproc-device/nls/l_intl.nls
+        optional: true
+        buildPhase:
+          copyFiles:
+            destination: resources
+            subpath: nls
+    postBuildScripts:
+      # Wine runtime staged by scripts/stage-wine-runtime.sh (build/wine-runtime/). A script
+      # rather than file references so the app still builds when nothing is staged, and so
+      # the unix modules can be signed where ntdll needs them. Bundle layout = an installed
+      # Wine under WiniOS.app/wine/, because ntdll.so finds the PE DLLs and NLS files
+      # relative to its own path (lib/wine/aarch64-unix -> lib/wine/aarch64-windows,
+      # ../../share/wine/nls). The server library goes to Frameworks/.
+      - name: Bundle Wine runtime
+        basedOnDependencyAnalysis: false
+        script: |
+          set -e
+          RT="$SRCROOT/build/wine-runtime"
+          APP="$TARGET_BUILD_DIR/$WRAPPER_NAME"
+          rm -rf "$APP/wine" "$APP/Frameworks/libwineserver_inproc.dylib"
+          if [ ! -f "$RT/wine/lib/wine/aarch64-unix/ntdll.so" ]; then
+            echo "note: no staged Wine runtime (scripts/stage-wine-runtime.sh); building without it"
+            exit 0
+          fi
+          mkdir -p "$APP/Frameworks"
+          cp -R "$RT/wine" "$APP/wine"
+          [ -d "$RT/tests" ] && cp -R "$RT/tests" "$APP/wine/tests"
+          [ -d "$RT/prefix-template" ] && cp -R "$RT/prefix-template" "$APP/wine/prefix-template"
+          cp "$RT/Frameworks/libwineserver_inproc.dylib" "$APP/Frameworks/"
+          if [ "$CODE_SIGNING_ALLOWED" = YES ] && [ -n "$EXPANDED_CODE_SIGN_IDENTITY" ]; then
+            find "$APP/wine" -name '*.so' -type f -print0 | while IFS= read -r -d '' f; do
+              codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none "$f"
+            done
+            codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none \
+              "$APP/Frameworks/libwineserver_inproc.dylib"
+          fi
+          echo "bundled Wine runtime: $(du -sh "$APP/wine" | cut -f1)"
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: dev.winios.app
+        INFOPLIST_FILE: App/Resources/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/Resources/WiniOS.entitlements
+        SWIFT_OBJC_BRIDGING_HEADER: App/Runtime/WiniOS-Bridging-Header.h
+        TARGETED_DEVICE_FAMILY: "1,2"
+        GENERATE_INFOPLIST_FILE: NO
+        ENABLE_USER_SCRIPT_SANDBOXING: NO   # "Bundle Wine runtime" reads build/wine-runtime

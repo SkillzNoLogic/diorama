@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Lets a debugger (StikDebug etc.) attach, which is what unlocks JIT on sideloaded apps. -->
+	<key>get-task-allow</key>
+	<true/>
+	<!-- Wine + a translator + a Windows app need far more RAM / address space than the defaults.
+	     Whether these survive signing depends on the Apple ID / certificate Sideloadly signs with. -->
+	<key>com.apple.developer.kernel.increased-memory-limit</key>
+	<true/>
+	<key>com.apple.developer.kernel.extended-virtual-addressing</key>
+	<true/>
+</dict>
+</plist>

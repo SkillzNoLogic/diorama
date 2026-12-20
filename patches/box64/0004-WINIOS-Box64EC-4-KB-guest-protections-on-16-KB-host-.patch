@@ -1,0 +1,295 @@
+From 841d66ab8822656df95b55094814a248adda407f Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 15:07:55 +1100
+Subject: [PATCH 4/4] [WINIOS] Box64EC: 4 KB guest protections on 16 KB host
+ pages
+
+With box64_pagesize now the real host page size, Box64's existing mixed-page
+logic (memprot_guest, PROT_NEVERCLEAN_MIXED) becomes active in Box64EC. Wine
+keeps 4 KB Windows protections and applies their union per host page, so:
+
+- set_guest_protection (Notify hooks) records the 4 KB guest protection in
+  memprot_guest and the host-page union in memprot (updateGuestPageProtection,
+  as my_mprotect does on Linux); drop_blocks forgets only whole host pages
+  (freeGuestPageRange).
+- Write-protecting/unprotecting a host page holding guest code goes through each
+  4 KB page's own guest protection (dbHostMprotect_locked), so neighbours keep
+  their Windows protection (guard and no-access pages stay so).
+- Guest pages Box64EC was never told about are looked up in Wine
+  (Box64EC_QueryGuestProtection) before protecting a host page.
+
+A host page whose other 4 KB pages are writable cannot be write-protected: its
+blocks are marked NEVERCLEAN|MIXED and hash-checked on every run instead.
+With 4 KB host pages nothing changes.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/custommem.c               | 128 ++++++++++++++++++++++++++++++++--
+ src/include/custommem.h       |   4 ++
+ wine/box64ec/box64ec_memory.c |  25 ++++++-
+ 3 files changed, 149 insertions(+), 8 deletions(-)
+
+diff --git a/src/custommem.c b/src/custommem.c
+index de0176f..a1360ab 100644
+--- a/src/custommem.c
++++ b/src/custommem.c
+@@ -1451,6 +1451,70 @@ static int alignGuestPageRange(uintptr_t* addr, size_t size, uintptr_t* end)
+     return *end > *addr;
+ }
+ 
++#ifdef BOX64EC
++// Box64EC on host pages larger than the 4 KB guest pages (WiniOS: 16 KB). Wine keeps the
++// 4 KB Windows protections and applies their union to each host page. So the host page
++// protection Box64 wants is set through each 4 KB page's own guest protection (without
++// write when write-protecting), never one value over the whole host page: neighbours keep
++// their protection, guard and no-access pages stay so. Unknown pages are left alone.
++uint32_t Box64EC_QueryGuestProtection(uintptr_t page);
++static int dbHostMprotect_locked(uintptr_t addr, size_t len, uint32_t prot)
++{
++    if (box64_pagesize <= X86_PAGE_SIZE || !memprot_guest)
++        return mprotect((void*)addr, len, prot);
++    int ret = 0;
++    uintptr_t end = addr + len;
++    uintptr_t run = addr;
++    uint32_t run_prot = 0;
++    for (uintptr_t page = addr; ; page += X86_PAGE_SIZE) {
++        uint32_t p = 0;  // 0: leave this page as it is
++        if (page < end) {
++            uint32_t g;
++            uintptr_t gend;
++            if (rb_get_end(memprot_guest, page, &g, &gend)) {
++                p = g & ~PROT_CUSTOM;
++                if (!(prot & PROT_WRITE))
++                    p &= ~PROT_WRITE;
++            }
++        }
++        if (page >= end || p != run_prot) {
++            if (run_prot && page > run && mprotect((void*)run, page - run, run_prot))
++                ret = -1;
++            run = page;
++            run_prot = p;
++        }
++        if (page >= end)
++            break;
++    }
++    return ret;
++}
++
++// Learn the guest protection of the 4 KB pages sharing host pages with [addr, end) that
++// Box64EC was never told about (mapped before it started, or by Wine itself), from Wine
++static void fillGuestProtection(uintptr_t addr, uintptr_t end)
++{
++    if (box64_pagesize <= X86_PAGE_SIZE || !memprot_guest)
++        return;
++    for (uintptr_t page = ALIGN_DOWN(addr); page < ALIGN(end); page += X86_PAGE_SIZE) {
++        uint32_t g;
++        uintptr_t gend;
++        LOCK_PROT_READ();
++        int known = rb_get_end(memprot_guest, page, &g, &gend);
++        UNLOCK_PROT_READ();
++        if (known)
++            continue;
++        uint32_t prot = Box64EC_QueryGuestProtection(page);
++        LOCK_PROT();
++        if (!rb_get_end(memprot_guest, page, &g, &gend))
++            rb_set(memprot_guest, page, page + X86_PAGE_SIZE, prot);
++        UNLOCK_PROT();
++    }
++}
++#else
++#define dbHostMprotect_locked(A, L, P) mprotect((void*)(A), L, P)
++#define fillGuestProtection(A, E)
++#endif
++
+ #ifdef DYNAREC
+ typedef struct mmaplist_s {
+     blocklist_t**   chunks;
+@@ -2355,7 +2419,7 @@ static int imposeWriteProtection_locked(uintptr_t cur, uintptr_t bend, uint32_t
+     for (uintptr_t hostpage = hostpage_start; hostpage < hostpage_end; hostpage += box64_pagesize)
+         if (hostPageHasExternalWrite_locked(hostpage, cur, bend))
+             return 0;
+-    return !mprotect((void*)hostpage_start, hostpage_end - hostpage_start, prot & ~PROT_WRITE);
++    return !dbHostMprotect_locked(hostpage_start, hostpage_end - hostpage_start, prot & ~PROT_WRITE);
+ }
+ 
+ static void liftWriteProtection_locked(uintptr_t cur, uintptr_t bend, uint32_t prot)
+@@ -2366,7 +2430,7 @@ static void liftWriteProtection_locked(uintptr_t cur, uintptr_t bend, uint32_t p
+     }
+     uintptr_t hostpage_start = ALIGN_DOWN(cur);
+     uintptr_t hostpage_end = ALIGN(bend);
+-    if (mprotect((void*)hostpage_start, hostpage_end - hostpage_start, prot))
++    if (dbHostMprotect_locked(hostpage_start, hostpage_end - hostpage_start, prot))
+         return;
+     if (hostpage_start == cur && hostpage_end == bend)
+         return;
+@@ -2424,11 +2488,11 @@ static int applyDBHostPageProtection_locked(uintptr_t cur, uintptr_t bend, uint3
+         prot = base_prot | PROT_DYNAREC_R | PROT_NEVERCLEAN | PROT_NEVERCLEAN_MIXED;
+     } else if (base_prot & PROT_WRITE) {
+         if (!(dyn & PROT_DYNAREC) || (dyn & PROT_NEVERCLEAN_MIXED))
+-            mprotect((void*)hostpage_start, hostpage_end - hostpage_start, base_prot & ~PROT_WRITE);
++            dbHostMprotect_locked(hostpage_start, hostpage_end - hostpage_start, base_prot & ~PROT_WRITE);
+         prot = base_prot | PROT_DYNAREC;
+     } else {
+         if (!(dyn & PROT_DYNAREC_R) || (dyn & PROT_NEVERCLEAN_MIXED))
+-            mprotect((void*)hostpage_start, hostpage_end - hostpage_start, base_prot);
++            dbHostMprotect_locked(hostpage_start, hostpage_end - hostpage_start, base_prot);
+         prot = base_prot | PROT_DYNAREC_R;
+     }
+ 
+@@ -2449,6 +2513,7 @@ void protectDBJumpTable(uintptr_t addr, size_t size, void* jump, void* ref)
+ {
+     dynarec_log(LOG_DEBUG, "protectDBJumpTable %p -> %p\n", (void*)addr, (void*)(addr+size-1));
+ 
++    fillGuestProtection(addr, addr + size);
+     uintptr_t cur = ALIGN_DOWN(addr);
+     uintptr_t end = ALIGN(addr+size);
+     int rebuild = 0;
+@@ -2477,6 +2542,7 @@ void protectDB(uintptr_t addr, uintptr_t size)
+ {
+     dynarec_log(LOG_DEBUG, "protectDB %p -> %p\n", (void*)addr, (void*)(addr+size-1));
+ 
++    fillGuestProtection(addr, addr + size);
+     uintptr_t cur = ALIGN_DOWN(addr);
+     uintptr_t end = ALIGN(addr+size);
+ 
+@@ -2916,7 +2982,7 @@ void refreshProtection(uintptr_t addr)
+     uint32_t prot;
+     uintptr_t bend;
+     if (rb_get_end(memprot, addr, &prot, &bend)) {
+-        int ret = mprotect((void*)ALIGN_DOWN(addr), box64_pagesize, prot&~PROT_CUSTOM);
++        int ret = dbHostMprotect_locked(ALIGN_DOWN(addr), box64_pagesize, prot&~PROT_CUSTOM);
+         #ifdef DYNAREC
+         if (box64_pagesize > X86_PAGE_SIZE && (prot & PROT_WRITE))
+             flagUnprotectedNeighbours_locked(addr);
+@@ -3051,6 +3117,58 @@ void freeGuestProtection(uintptr_t addr, size_t size)
+     UNLOCK_PROT();
+ }
+ 
++#ifdef BOX64EC
++// A 4 KB guest protection change reported by Wine (Notify hooks). As my_mprotect on Linux:
++// memprot follows the host pages (union of their guest pages, which is what Wine applies),
++// memprot_guest keeps the 4 KB guest protections that decide whether a host page holding
++// guest code can be write-protected or its blocks must be hash-checked instead.
++void updateGuestPageProtection(uintptr_t addr, size_t size, uint32_t prot)
++{
++    uintptr_t end;
++    if (box64_pagesize <= X86_PAGE_SIZE || !memprot_guest) {
++        updateProtection(addr, size, prot);
++        return;
++    }
++    if (!alignGuestPageRange(&addr, size, &end))
++        return;
++    LOCK_PROT();
++    rb_set(memprot_guest, addr, end, prot & ~PROT_CUSTOM);
++    UNLOCK_PROT();
++    fillGuestProtection(addr, end);
++    for (uintptr_t hostpage = ALIGN_DOWN(addr); hostpage < end; hostpage += box64_pagesize) {
++        uint32_t host_prot = 0;
++        LOCK_PROT_READ();
++        for (uintptr_t page = hostpage; page < hostpage + box64_pagesize; page += X86_PAGE_SIZE) {
++            uint32_t g;
++            uintptr_t gend;
++            if (rb_get_end(memprot_guest, page, &g, &gend))
++                host_prot |= g;
++        }
++        UNLOCK_PROT_READ();
++        updateProtection(hostpage, box64_pagesize, host_prot);
++    }
++    setGuestProtection(addr, end - addr, prot, 0);
++}
++
++// Forget a released guest range: whole host pages entirely, else only the 4 KB pages
++// (the host page's other guest pages keep their state)
++void freeGuestPageRange(uintptr_t addr, size_t size)
++{
++    uintptr_t end;
++    if (box64_pagesize <= X86_PAGE_SIZE || !memprot_guest) {
++        freeProtection(addr, size);
++        return;
++    }
++    if (!alignGuestPageRange(&addr, size, &end))
++        return;
++    freeGuestProtection(addr, end - addr);
++    uintptr_t host_start = ALIGN(addr);
++    uintptr_t host_end = ALIGN_DOWN(end);
++    if (host_end > host_start)
++        freeProtection(host_start, host_end - host_start);
++}
++#endif
++
+ int isGuestRangeFakelyProtected(uintptr_t addr, size_t size, uint32_t prot)
+ {
+     if(box64_pagesize <= X86_PAGE_SIZE || !memprot_guest || !size) return 1;
+diff --git a/src/include/custommem.h b/src/include/custommem.h
+index 2d7c412..dd94c48 100644
+--- a/src/include/custommem.h
++++ b/src/include/custommem.h
+@@ -137,6 +137,10 @@ void freeProtection(uintptr_t addr, size_t size);
+ void setGuestProtection(uintptr_t addr, size_t size, uint32_t prot, int new_mapping);
+ void freeGuestProtection(uintptr_t addr, size_t size);
+ int isGuestRangeFakelyProtected(uintptr_t addr, size_t size, uint32_t prot);
++#ifdef BOX64EC
++void updateGuestPageProtection(uintptr_t addr, size_t size, uint32_t prot);
++void freeGuestPageRange(uintptr_t addr, size_t size);
++#endif
+ void refreshProtection(uintptr_t addr);
+ void updateDBHostProtectionForGuestRange(uintptr_t addr, size_t size);
+ uint32_t getProtection(uintptr_t addr);
+diff --git a/wine/box64ec/box64ec_memory.c b/wine/box64ec/box64ec_memory.c
+index 9d969ef..ead9f5a 100644
+--- a/wine/box64ec/box64ec_memory.c
++++ b/wine/box64ec/box64ec_memory.c
+@@ -105,7 +105,8 @@ static void drop_blocks(uintptr_t address, size_t size)
+     forget_native_targets(start, length);
+     cleanDBFromAddressRange(start, length, 1);
+ #endif
+-    freeProtection(start, length);
++    // with host pages larger than 4 KB, only whole host pages lose their protection record
++    freeGuestPageRange(start, length);
+ }
+ 
+ void WINAPI NotifyMemoryFree(void* address, SIZE_T size, ULONG type, BOOL is_post, NTSTATUS status)
+@@ -129,7 +130,7 @@ static int user_range(const void* address, SIZE_T size)
+ }
+ #endif
+ 
+-static void set_guest_protection(void* address, SIZE_T size, ULONG protection)
++static uint32_t win_to_prot(ULONG protection)
+ {
+     uint32_t prot = 0;
+ 
+@@ -143,12 +144,30 @@ static void set_guest_protection(void* address, SIZE_T size, ULONG protection)
+             case PAGE_EXECUTE_READWRITE:
+             case PAGE_EXECUTE_WRITECOPY: prot = PROT_READ | PROT_WRITE | PROT_EXEC; break;
+         }
++    return prot;
++}
++
++// The 4 KB protection Wine has for a page Box64EC was never told about (custommem.c, host pages > 4 KB)
++uint32_t Box64EC_QueryGuestProtection(uintptr_t page)
++{
++    MEMORY_BASIC_INFORMATION info;
++
++    if (NtQueryVirtualMemory(NtCurrentProcess(), (void*)page, MemoryBasicInformation, &info, sizeof(info), NULL) ||
++        info.State != MEM_COMMIT)
++        return 0;
++    return win_to_prot(info.Protect);
++}
++
++static void set_guest_protection(void* address, SIZE_T size, ULONG protection)
++{
++    uint32_t prot = win_to_prot(protection);
+ #ifdef DYNAREC
+     // the blocks of a no-access range are freed, which takes mutex_dyndump: do it before updateProtection takes mutex_prot
+     if (!prot)
+         drop_blocks((uintptr_t)address, size);
+ #endif
+-    updateProtection((uintptr_t)address, size, prot);
++    // 4 KB guest protection; on larger host pages also the host page union (custommem.c)
++    updateGuestPageProtection((uintptr_t)address, size, prot);
+ }
+ 
+ void WINAPI NotifyMemoryProtect(void* address, SIZE_T size, ULONG protection, BOOL is_post, NTSTATUS status)
+-- 
+2.54.0 (Apple Git-157)
+

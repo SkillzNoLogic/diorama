@@ -1,0 +1,894 @@
+From f1c871fae34d8e427be36ed16d5456f9863e39f9 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 15:06:19 +1100
+Subject: [PATCH 3/8] server: Add an in-process mode that runs the server as a
+ thread.
+
+iOS doesn't allow spawning processes, so the server has to run inside
+the client process. Add wineserver_thread_start() (server/inproc.c,
+public header server/wineserver_inproc.h), which initializes the server
+and runs its main loop on a new pthread, and returns a socket connected
+to the server as a new process, ready to be passed to ntdll through
+WINESERVERSOCKET. wineserver_inproc_new_client() creates further
+client sockets and wineserver_thread_stop() flushes the registry and
+stops the thread; both go through a control pipe that the main loop
+polls, so that only the server thread ever touches server state.
+
+In in-process mode (the inproc_server flag):
+- no fork/setsid daemonization, no lock file and no master socket;
+- the server and config dirs are only opened, never chdir()ed to, and
+  the server dir lives in <prefix>/.wineserver instead of /tmp;
+- init_signals() installs no handler (they would replace ntdll's);
+  instead the server thread blocks all asynchronous signals;
+- exit() and fatal_error() go through server_exit(), which reports
+  the status to an optional callback and ends the server thread, or
+  aborts with a message for a fatal error without a callback;
+- the nls directory can be passed explicitly, since it can't be
+  derived from the executable path.
+
+main() is split into init_server() + main_loop(), and is left out
+when building with -DWINESERVER_LIBRARY. The standalone wineserver
+is functionally unchanged.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ server/Makefile.in         |   3 +-
+ server/inproc.c            | 434 +++++++++++++++++++++++++++++++++++++
+ server/mach.c              |   6 +
+ server/main.c              |  36 ++-
+ server/request.c           |  62 ++++--
+ server/request.h           |   7 +
+ server/signal.c            |  11 +-
+ server/unicode.c           |   3 +-
+ server/wineserver_inproc.h |  81 +++++++
+ 9 files changed, 605 insertions(+), 38 deletions(-)
+ create mode 100644 server/inproc.c
+ create mode 100644 server/wineserver_inproc.h
+
+diff --git a/server/Makefile.in b/server/Makefile.in
+index 0dd5395..9707c83 100644
+--- a/server/Makefile.in
++++ b/server/Makefile.in
+@@ -18,6 +18,7 @@ SOURCES = \
+ 	file.c \
+ 	handle.c \
+ 	hook.c \
++	inproc.c \
+ 	inproc_sync.c \
+ 	mach.c \
+ 	mailslot.c \
+@@ -52,6 +53,6 @@ SOURCES = \
+ 	winstation.c
+ 
+ UNIX_CFLAGS = $(INOTIFY_CFLAGS)
+-UNIX_LIBS   = $(LDEXECFLAGS) $(RT_LIBS) $(INOTIFY_LIBS) $(PROCSTAT_LIBS)
++UNIX_LIBS   = $(LDEXECFLAGS) $(RT_LIBS) $(INOTIFY_LIBS) $(PROCSTAT_LIBS) $(PTHREAD_LIBS)
+ 
+ unicode_EXTRADEFS = -DBINDIR="\"${bindir}\"" -DDATADIR="\"${datadir}\""
+diff --git a/server/inproc.c b/server/inproc.c
+new file mode 100644
+index 0000000..9e569a0
+--- /dev/null
++++ b/server/inproc.c
+@@ -0,0 +1,434 @@
++/*
++ * In-process server: run the Wine server as a thread of the client process
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * Threading model: everything in the server (all of its global state) is only ever
++ * touched by the server thread. Other threads talk to it through a control pipe that
++ * the main loop polls like any other fd; the only data shared with them are the few
++ * statics below, protected by inproc_mutex and the pipe handshakes.
++ */
++
++#include "config.h"
++
++#include <errno.h>
++#include <fcntl.h>
++#include <poll.h>
++#include <pthread.h>
++#include <signal.h>
++#include <stdarg.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <sys/socket.h>
++#include <unistd.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winternl.h"
++
++#include "file.h"
++#include "process.h"
++#include "thread.h"
++#include "request.h"
++#include "wineserver_inproc.h"
++
++#define INPROC_API __attribute__((visibility("default")))
++
++int inproc_server;                    /* running as a thread of the client process */
++const char *inproc_config_dir;        /* prefix dir given to wineserver_thread_start() */
++const char *inproc_nls_dir;           /* nls dir given to wineserver_thread_start() */
++
++#ifdef USE_MACH
++extern mach_port_t get_server_mach_port(void);
++#endif
++
++enum inproc_cmd_type { INPROC_CMD_NEW_CLIENT, INPROC_CMD_STOP };
++
++struct inproc_cmd
++{
++    int type;   /* enum inproc_cmd_type */
++    int fd;     /* server end of the client socketpair for INPROC_CMD_NEW_CLIENT */
++};
++
++struct inproc_control
++{
++    struct object obj;  /* object header */
++    struct fd    *fd;   /* read end of the control pipe */
++};
++
++static pthread_mutex_t inproc_mutex = PTHREAD_MUTEX_INITIALIZER;
++static pthread_t server_thread;          /* as returned by pthread_create() */
++static pthread_t server_thread_self;     /* as seen by the thread itself */
++static int server_started;            /* wineserver_thread_start() was called */
++static volatile int server_running;   /* server thread is in its main loop */
++static int server_joined;
++static int server_exit_status;
++static int start_pipe[2] = { -1, -1 };  /* server -> starter: startup status */
++static int ctl_pipe[2] = { -1, -1 };    /* commands -> server */
++static int ack_pipe[2] = { -1, -1 };    /* server -> command issuer: result */
++static wineserver_exit_callback exit_callback;
++static void *exit_context;
++
++static void inproc_control_dump( struct object *obj, int verbose );
++static void inproc_control_destroy( struct object *obj );
++static void inproc_control_poll_event( struct fd *fd, int event );
++
++static const struct object_ops inproc_control_ops =
++{
++    .size    = sizeof(struct inproc_control),
++    .type    = &no_type,
++    .dump    = inproc_control_dump,
++    .destroy = inproc_control_destroy,
++};
++
++static const struct fd_ops inproc_control_fd_ops =
++{
++    .poll_event = inproc_control_poll_event,
++};
++
++static void inproc_control_dump( struct object *obj, int verbose )
++{
++    struct inproc_control *control = (struct inproc_control *)obj;
++    fprintf( stderr, "In-process server control fd=%p\n", control->fd );
++}
++
++static void inproc_control_destroy( struct object *obj )
++{
++    struct inproc_control *control = (struct inproc_control *)obj;
++    if (control->fd) release_object( control->fd );
++}
++
++static int write_full( int fd, const void *buf, size_t size )
++{
++    const char *ptr = buf;
++    ssize_t ret;
++
++    while (size)
++    {
++        if ((ret = write( fd, ptr, size )) == -1)
++        {
++            if (errno == EINTR) continue;
++            return -1;
++        }
++        ptr += ret;
++        size -= ret;
++    }
++    return 0;
++}
++
++static int read_full( int fd, void *buf, size_t size )
++{
++    char *ptr = buf;
++    ssize_t ret;
++
++    while (size)
++    {
++        if ((ret = read( fd, ptr, size )) == -1)
++        {
++            if (errno == EINTR) continue;
++            return -1;
++        }
++        if (!ret) return -1;  /* other end closed */
++        ptr += ret;
++        size -= ret;
++    }
++    return 0;
++}
++
++/* create a new process for the server end of a client socketpair; runs on the server thread */
++static int inproc_add_client( int fd )
++{
++    struct process *process;
++    struct thread *thread;
++
++    fcntl( fd, F_SETFL, O_NONBLOCK );
++    /* same as accepting a connection on the master socket */
++    if (!(process = create_process( fd, NULL, 0, NULL, NULL, NULL, 0, NULL ))) return -1;
++    /* the initial thread reference is owned by the thread itself, as in master_socket_poll_event() */
++    if ((thread = create_thread( -1, process, NULL ))) add_process_thread( process, thread );
++    release_object( process );
++    return thread ? 0 : -1;
++}
++
++static void inproc_control_poll_event( struct fd *fd, int event )
++{
++    struct inproc_cmd cmd;
++    int status;
++
++    if (event & (POLLERR | POLLHUP)) fatal_error( "error on in-process control pipe\n" );
++    if (!(event & POLLIN)) return;
++    if (read_full( get_unix_fd( fd ), &cmd, sizeof(cmd) )) fatal_error( "in-process control pipe read failed\n" );
++
++    switch (cmd.type)
++    {
++    case INPROC_CMD_NEW_CLIENT:
++        status = inproc_add_client( cmd.fd );
++        write_full( ack_pipe[1], &status, sizeof(status) );
++        break;
++    case INPROC_CMD_STOP:
++        if (debug_level) fprintf( stderr, "wineserver: stop requested\n" );
++        flush_registry();
++        server_exit( 0, NULL );  /* the stopper gets the status from pthread_join() */
++    default:
++        fprintf( stderr, "wineserver: unknown in-process command %d\n", cmd.type );
++        status = -1;
++        write_full( ack_pipe[1], &status, sizeof(status) );
++        break;
++    }
++}
++
++/* terminate the server; replaces exit() in the server code */
++void server_exit( int status, const char *message )
++{
++    if (!inproc_server) exit( status );
++
++    if (!pthread_equal( pthread_self(), server_thread_self ))
++    {
++        fprintf( stderr, "wineserver: exit(%d) requested outside of the server thread: %s\n",
++                 status, message ? message : "" );
++        abort();
++    }
++
++    server_exit_status = status;
++    if (!server_running)  /* still starting up: report the error to wineserver_thread_start() */
++    {
++        if (!status) status = -1;
++        write_full( start_pipe[1], &status, sizeof(status) );
++        close( start_pipe[1] );
++        start_pipe[1] = -1;
++        if (exit_callback) exit_callback( status, message, exit_context );
++        pthread_exit( NULL );
++    }
++
++    server_running = 0;
++    /* fail pending and future commands instead of blocking their issuer */
++    close( ack_pipe[1] );
++    ack_pipe[1] = -1;
++
++    if (debug_level) fprintf( stderr, "wineserver: server thread exiting with status %d\n", status );
++    if (exit_callback) exit_callback( status, message, exit_context );
++    else if (status)
++    {
++        /* the Wine client can't do anything without its server */
++        fprintf( stderr, "wineserver: in-process server failed (status %d%s%s), aborting\n",
++                 status, message ? ": " : "", message ? message : "" );
++        abort();
++    }
++    pthread_exit( NULL );
++}
++
++static void *server_thread_proc( void *arg )
++{
++    struct inproc_control *control;
++    int status = 0;
++
++    server_thread_self = pthread_self();
++#ifdef __APPLE__
++    pthread_setname_np( "wineserver" );
++#endif
++
++    init_server();  /* errors end up in server_exit() */
++
++    if (!(control = alloc_object( &inproc_control_ops )) ||
++        !(control->fd = create_anonymous_fd( &inproc_control_fd_ops, ctl_pipe[0], &control->obj, 0 )))
++        fatal_error( "out of memory\n" );
++    set_fd_events( control->fd, POLLIN );
++    make_object_permanent( &control->obj );  /* keeps the main loop alive */
++
++    server_running = 1;
++    write_full( start_pipe[1], &status, sizeof(status) );
++    close( start_pipe[1] );
++    start_pipe[1] = -1;
++
++    main_loop();
++    server_exit( 0, NULL );  /* not reached: the control fd is always active */
++}
++
++/* send a command to the server thread; returns 0 on success, -1 if it couldn't be sent,
++ * -2 if it was sent but no answer came back (the server died) */
++static int send_command( const struct inproc_cmd *cmd, int *status )
++{
++    if (!server_running) return -1;
++    if (write_full( ctl_pipe[1], cmd, sizeof(*cmd) )) return -1;
++    if (status && read_full( ack_pipe[0], status, sizeof(*status) )) return -2;
++    return 0;
++}
++
++INPROC_API int wineserver_inproc_new_client( int *client_fd_out )
++{
++    struct inproc_cmd cmd = { .type = INPROC_CMD_NEW_CLIENT };
++    int fds[2], ret, status = -1;
++
++    if (socketpair( AF_UNIX, SOCK_STREAM, 0, fds ) == -1) return -1;
++    fcntl( fds[0], F_SETFD, FD_CLOEXEC );
++    fcntl( fds[1], F_SETFD, FD_CLOEXEC );
++#ifdef SO_NOSIGPIPE
++    {
++        int one = 1;
++        setsockopt( fds[1], SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one) );
++    }
++#endif
++    cmd.fd = fds[1];
++
++    pthread_mutex_lock( &inproc_mutex );
++    ret = send_command( &cmd, &status );
++    pthread_mutex_unlock( &inproc_mutex );
++    if (ret)
++    {
++        close( fds[0] );
++        if (ret == -1) close( fds[1] );  /* the server never got it */
++        errno = ESRCH;
++        return -1;
++    }
++
++    if (status)  /* create_process() closes the fd on failure */
++    {
++        close( fds[0] );
++        errno = ENOMEM;
++        return -1;
++    }
++    *client_fd_out = fds[0];
++    return 0;
++}
++
++INPROC_API unsigned int wineserver_inproc_mach_port( void )
++{
++#ifdef USE_MACH
++    if (server_running) return get_server_mach_port();
++#endif
++    return 0;
++}
++
++INPROC_API int wineserver_inproc_setenv( int client_fd )
++{
++    char buffer[32];
++
++    if (setenv( "WINEINPROCSERVER", "1", 1 )) return -1;
++    snprintf( buffer, sizeof(buffer), "%d", client_fd );
++    if (setenv( "WINESERVERSOCKET", buffer, 1 )) return -1;
++    snprintf( buffer, sizeof(buffer), "%u", wineserver_inproc_mach_port() );
++    if (setenv( "WINESERVERMACHPORT", buffer, 1 )) return -1;
++    return 0;
++}
++
++INPROC_API int wineserver_thread_start( int *client_fd_out, const char *prefix_dir,
++                                        const struct wineserver_inproc_options *options )
++{
++    pthread_attr_t attr;
++    sigset_t block, old;
++    int status = -1, err;
++
++    pthread_mutex_lock( &inproc_mutex );
++    if (server_started)
++    {
++        pthread_mutex_unlock( &inproc_mutex );
++        fprintf( stderr, "wineserver: the in-process server can only be started once\n" );
++        errno = EBUSY;
++        return -1;
++    }
++    server_started = 1;
++
++    inproc_server = 1;
++    server_argv0 = "wineserver (in-process)";
++    master_socket_timeout = TIMEOUT_INFINITE;
++    if (prefix_dir && !(inproc_config_dir = strdup( prefix_dir ))) goto failed;
++    if (options && options->size >= sizeof(*options))
++    {
++        /* the server resolves relative names against its own dir, so make it absolute */
++        if (options->nls_dir && !(inproc_nls_dir = realpath( options->nls_dir, NULL ))) goto failed;
++        debug_level = options->debug_level;
++        if (options->idle_timeout > 0)
++            master_socket_timeout = (timeout_t)options->idle_timeout * -TICKS_PER_SEC;
++        exit_callback = options->on_exit;
++        exit_context = options->context;
++    }
++
++    if (pipe( start_pipe ) == -1 || pipe( ctl_pipe ) == -1 || pipe( ack_pipe ) == -1) goto failed;
++    fcntl( start_pipe[0], F_SETFD, FD_CLOEXEC );
++    fcntl( start_pipe[1], F_SETFD, FD_CLOEXEC );
++    fcntl( ctl_pipe[0], F_SETFD, FD_CLOEXEC );
++    fcntl( ctl_pipe[1], F_SETFD, FD_CLOEXEC );
++    fcntl( ack_pipe[0], F_SETFD, FD_CLOEXEC );
++    fcntl( ack_pipe[1], F_SETFD, FD_CLOEXEC );
++
++    /* The server thread must never run the client's (ntdll's) signal handlers, which expect
++     * a Wine thread, so block all asynchronous signals in it; the new thread inherits this
++     * mask. SIGPIPE stays blocked too, so writes to a dead client return EPIPE without
++     * depending on the process-wide SIGPIPE disposition. */
++    sigfillset( &block );
++    sigdelset( &block, SIGSEGV );
++    sigdelset( &block, SIGBUS );
++    sigdelset( &block, SIGILL );
++    sigdelset( &block, SIGFPE );
++    sigdelset( &block, SIGTRAP );
++    sigdelset( &block, SIGABRT );
++    sigdelset( &block, SIGSYS );
++    pthread_sigmask( SIG_BLOCK, &block, &old );
++
++    pthread_attr_init( &attr );
++    pthread_attr_setstacksize( &attr, 8 * 1024 * 1024 );
++    err = pthread_create( &server_thread, &attr, server_thread_proc, NULL );
++    pthread_attr_destroy( &attr );
++    pthread_sigmask( SIG_SETMASK, &old, NULL );
++    if (err)
++    {
++        errno = err;
++        goto failed;
++    }
++
++    if (read_full( start_pipe[0], &status, sizeof(status) )) status = -1;
++    close( start_pipe[0] );
++    start_pipe[0] = -1;
++    if (status)
++    {
++        pthread_join( server_thread, NULL );
++        server_joined = 1;
++        pthread_mutex_unlock( &inproc_mutex );
++        fprintf( stderr, "wineserver: in-process server failed to start (status %d)\n", status );
++        errno = EIO;
++        return -1;
++    }
++    pthread_mutex_unlock( &inproc_mutex );
++
++    if (debug_level) fprintf( stderr, "wineserver: in-process server running\n" );
++    if (client_fd_out) return wineserver_inproc_new_client( client_fd_out );
++    return 0;
++
++failed:
++    pthread_mutex_unlock( &inproc_mutex );
++    fprintf( stderr, "wineserver: failed to start the in-process server: %s\n", strerror( errno ));
++    return -1;
++}
++
++INPROC_API int wineserver_thread_stop( void )
++{
++    struct inproc_cmd cmd = { .type = INPROC_CMD_STOP };
++
++    pthread_mutex_lock( &inproc_mutex );
++    if (!server_started || server_joined)
++    {
++        pthread_mutex_unlock( &inproc_mutex );
++        return -1;
++    }
++    if (server_running) send_command( &cmd, NULL );
++    pthread_join( server_thread, NULL );
++    server_joined = 1;
++    pthread_mutex_unlock( &inproc_mutex );
++    return server_exit_status;
++}
+diff --git a/server/mach.c b/server/mach.c
+index 0e349ab..cce180b 100644
+--- a/server/mach.c
++++ b/server/mach.c
+@@ -108,6 +108,12 @@ void init_tracing_mechanism(void)
+     mach_port_deallocate( mach_task_self(), bp );
+ }
+ 
++/* return the receive port of the server, for clients in the same task */
++mach_port_t get_server_mach_port(void)
++{
++    return server_mach_port;
++}
++
+ static struct inflight_port *find_inflight_port( struct thread *thread, mach_port_t client )
+ {
+     struct inflight_port *it, *ports = thread->inflight_ports;
+diff --git a/server/main.c b/server/main.c
+index 46419a0..c4e9d51 100644
+--- a/server/main.c
++++ b/server/main.c
+@@ -47,6 +47,8 @@ int foreground = 0;
+ timeout_t master_socket_timeout = 3 * -TICKS_PER_SEC;  /* master socket timeout, default is 3 seconds */
+ const char *server_argv0;
+ 
++#ifndef WINESERVER_LIBRARY  /* the library build has no command line */
++
+ /* parse-line args */
+ 
+ static void usage( FILE *fh )
+@@ -218,6 +220,8 @@ static void sigterm_handler( int signum )
+     exit(1);  /* make sure atexit functions get called */
+ }
+ 
++#endif  /* WINESERVER_LIBRARY */
++
+ static void init_limits(void)
+ {
+ #ifdef RLIMIT_NOFILE
+@@ -241,6 +245,25 @@ static void init_limits(void)
+ #endif
+ }
+ 
++/* initialize the server state; shared by main() and the in-process server (inproc.c) */
++void init_server(void)
++{
++    init_limits();
++
++    sock_init();
++    open_master_socket();
++
++    if (debug_level) fprintf( stderr, "wineserver: starting (pid=%ld)\n", (long) getpid() );
++    set_current_time();
++    init_signals();
++    init_memory();
++    init_directories( load_intl_file() );
++    init_threading();
++    init_registry();
++}
++
++#ifndef WINESERVER_LIBRARY  /* the library build provides wineserver_thread_start() instead */
++
+ int main( int argc, char *argv[] )
+ {
+     setvbuf( stderr, NULL, _IOLBF, 0 );
+@@ -254,18 +277,9 @@ int main( int argc, char *argv[] )
+     signal( SIGQUIT, sigterm_handler );
+     signal( SIGTERM, sigterm_handler );
+     signal( SIGABRT, sigterm_handler );
+-    init_limits();
+ 
+-    sock_init();
+-    open_master_socket();
+-
+-    if (debug_level) fprintf( stderr, "wineserver: starting (pid=%ld)\n", (long) getpid() );
+-    set_current_time();
+-    init_signals();
+-    init_memory();
+-    init_directories( load_intl_file() );
+-    init_threading();
+-    init_registry();
++    init_server();
+     main_loop();
+     return 0;
+ }
++#endif
+diff --git a/server/request.c b/server/request.c
+index 5135ed5..92e98e4 100644
+--- a/server/request.c
++++ b/server/request.c
+@@ -120,13 +120,14 @@ void fatal_protocol_error( struct thread *thread, const char *err, ... )
+ /* die on a fatal error */
+ void fatal_error( const char *err, ... )
+ {
++    char buffer[1024];
+     va_list args;
+ 
+     va_start( args, err );
+-    fprintf( stderr, "wineserver: " );
+-    vfprintf( stderr, err, args );
++    vsnprintf( buffer, sizeof(buffer), err, args );
+     va_end( args );
+-    exit(1);
++    fprintf( stderr, "wineserver: %s", buffer );
++    server_exit( 1, buffer );
+ }
+ 
+ /* allocate the reply data */
+@@ -573,10 +574,10 @@ static void create_dir( const char *name, struct stat *st )
+     if (st->st_mode & 077) fatal_error( "%s must not be accessible by other users\n", name );
+ }
+ 
+-/* create the server directory and chdir to it */
++/* create the server directory and open it; the standalone server also chdirs to it */
+ static char *create_server_dir( int force )
+ {
+-    const char *prefix = getenv( "WINEPREFIX" );
++    const char *prefix = inproc_config_dir ? inproc_config_dir : getenv( "WINEPREFIX" );
+     char *p, *config_dir, *base_dir;
+     struct stat st, st2;
+ 
+@@ -606,13 +607,14 @@ static char *create_server_dir( int force )
+         strcpy( p, "/.wine" );
+     }
+ 
+-    if (chdir( config_dir ) == -1)
++    /* the directories are only opened, not made the current directory, so that a server
++     * running as a thread doesn't change the cwd of its host process */
++    if ((config_dir_fd = open( config_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1)
+     {
+-        if (errno != ENOENT || force) fatal_error( "chdir to %s: %s\n", config_dir, strerror( errno ));
++        if (errno != ENOENT || force) fatal_error( "open %s: %s\n", config_dir, strerror( errno ));
++        free( config_dir );
+         return NULL;
+     }
+-    if ((config_dir_fd = open( ".", O_RDONLY )) == -1)
+-        fatal_error( "open %s: %s\n", config_dir, strerror( errno ));
+     if (fstat( config_dir_fd, &st ) == -1)
+         fatal_error( "stat %s: %s\n", config_dir, strerror( errno ));
+     if (st.st_uid != getuid())
+@@ -620,13 +622,18 @@ static char *create_server_dir( int force )
+ 
+     /* create the base directory if needed */
+ 
+-#ifdef __ANDROID__  /* there's no /tmp dir on Android */
++#ifndef __ANDROID__  /* there's no /tmp dir on Android */
++    if (!inproc_server)
++    {
++        if (asprintf( &base_dir, "/tmp/.wine-%u", getuid() ) == -1)
++            fatal_error( "out of memory\n" );
++    }
++    else
++#endif
++    /* the in-process server keeps its files inside the prefix, like on Android
++     * (an iOS app can't write to /tmp) */
+     if (asprintf( &base_dir, "%s/.wineserver", config_dir ) == -1)
+         fatal_error( "out of memory\n" );
+-#else
+-    if (asprintf( &base_dir, "/tmp/.wine-%u", getuid() ) == -1)
+-        fatal_error( "out of memory\n" );
+-#endif
+     create_dir( base_dir, &st2 );
+ 
+     /* now create the server directory */
+@@ -637,14 +644,16 @@ static char *create_server_dir( int force )
+ 
+     create_dir( server_dir, &st );
+ 
+-    if (chdir( server_dir ) == -1)
+-        fatal_error( "chdir %s: %s\n", server_dir, strerror( errno ));
+-    if ((server_dir_fd = open( ".", O_RDONLY )) == -1)
++    if ((server_dir_fd = open( server_dir, O_RDONLY | O_DIRECTORY | O_CLOEXEC )) == -1)
+         fatal_error( "open %s: %s\n", server_dir, strerror( errno ));
+     if (fstat( server_dir_fd, &st2 ) == -1)
+         fatal_error( "stat %s: %s\n", server_dir, strerror( errno ));
+     if (st.st_dev != st2.st_dev || st.st_ino != st2.st_ino)
+-        fatal_error( "chdir did not end up in %s\n", server_dir );
++        fatal_error( "open did not end up in %s\n", server_dir );
++
++    /* the standalone server uses relative names for its lock and socket files */
++    if (!inproc_server && fchdir( server_dir_fd ) == -1)
++        fatal_error( "chdir %s: %s\n", server_dir, strerror( errno ));
+ 
+     free( base_dir );
+     free( config_dir );
+@@ -782,7 +791,7 @@ static void acquire_lock(void)
+             if (fcntl( fd, F_GETLK, &fl ) == -1) break;
+             /* fall through */
+         case EAGAIN:
+-            exit(2); /* we didn't get the lock, exit with special status */
++            server_exit( 2, NULL ); /* we didn't get the lock, exit with special status */
+         default:
+             fatal_error( "fcntl %s/%s: %s\n", server_dir, server_lock_name, strerror( errno ));
+         }
+@@ -803,7 +812,7 @@ static void acquire_lock(void)
+         {
+             if (got_lock)
+                 fatal_error( "couldn't bind to the socket even though we hold the lock\n" );
+-            exit(2); /* we didn't get the lock, exit with special status */
++            server_exit( 2, NULL ); /* we didn't get the lock, exit with special status */
+         }
+         fatal_error( "bind: %s\n", strerror( errno ));
+     }
+@@ -828,6 +837,15 @@ void open_master_socket(void)
+     assert( sizeof(union generic_request) == sizeof(struct request_max_size) );
+     assert( sizeof(union generic_reply) == sizeof(struct request_max_size) );
+ 
++    if (inproc_server)
++    {
++        /* running as a thread inside the client process: no fork, no lock file and no
++         * master socket; clients are handed socketpairs by wineserver_inproc_new_client() */
++        server_dir = create_server_dir( 1 );
++        init_tracing_mechanism();
++        return;
++    }
++
+     /* make sure the stdio fds are open */
+     fd = open( "/dev/null", O_RDWR );
+     while (fd >= 0 && fd <= 2) fd = dup( fd );
+@@ -890,9 +908,9 @@ static void close_socket_timeout( void *arg )
+     if (debug_level) fprintf( stderr, "wineserver: exiting (pid=%ld)\n", (long) getpid() );
+ 
+ #ifdef DEBUG_OBJECTS
+-    close_objects();  /* shut down everything properly */
++    if (!inproc_server) close_objects();  /* shut down everything properly */
+ #endif
+-    exit( 0 );
++    server_exit( 0, NULL );
+ }
+ 
+ /* close the master socket and stop waiting for new clients */
+diff --git a/server/request.h b/server/request.h
+index 253d49f..07e59d5 100644
+--- a/server/request.h
++++ b/server/request.h
+@@ -62,6 +62,13 @@ extern int kill_lock_owner( int sig );
+ extern char *server_dir;
+ extern int server_dir_fd, config_dir_fd;
+ 
++/* in-process server support (inproc.c) */
++extern int inproc_server;
++extern const char *inproc_config_dir;
++extern const char *inproc_nls_dir;
++extern void server_exit( int status, const char *message ) __attribute__((noreturn));
++extern void init_server(void);
++
+ extern void trace_request(void);
+ extern void trace_reply( enum request req, const union generic_reply *reply );
+ 
+diff --git a/server/signal.c b/server/signal.c
+index 0b38e23..a07429d 100644
+--- a/server/signal.c
++++ b/server/signal.c
+@@ -160,7 +160,7 @@ static void sighup_callback(void)
+ static void sigterm_callback(void)
+ {
+     flush_registry();
+-    exit(1);
++    server_exit( 1, NULL );
+ }
+ 
+ /* SIGINT callback */
+@@ -248,6 +248,12 @@ void init_signals(void)
+     struct sigaction action;
+     sigset_t blocked_sigset;
+ 
++    /* the in-process server shares signal dispositions with ntdll, so it must not install
++     * any handler; its thread blocks asynchronous signals instead (see inproc.c). None of
++     * the handlers is needed there: SIGCHLD is unused with Mach, SIGIO is Linux-only,
++     * SIGINT/SIGTERM/SIGHUP/SIGQUIT are replaced by wineserver_thread_stop(). */
++    if (inproc_server) return;
++
+     if (!(handler_sighup  = create_handler( sighup_callback ))) goto error;
+     if (!(handler_sigterm = create_handler( sigterm_callback ))) goto error;
+     if (!(handler_sigint  = create_handler( sigint_callback ))) goto error;
+@@ -297,6 +303,5 @@ void init_signals(void)
+     return;
+ 
+ error:
+-    fprintf( stderr, "failed to initialize signal handlers\n" );
+-    exit(1);
++    fatal_error( "failed to initialize signal handlers\n" );
+ }
+diff --git a/server/unicode.c b/server/unicode.c
+index fb28837..0093900 100644
+--- a/server/unicode.c
++++ b/server/unicode.c
+@@ -338,7 +338,8 @@ struct fd *load_intl_file(void)
+     int unix_fd;
+     mode_t mode = 0600;
+ 
+-    nls_dirs[0] = get_nls_dir();
++    /* the in-process server can't derive the nls dir from its executable path */
++    nls_dirs[0] = inproc_nls_dir ? strdup( inproc_nls_dir ) : get_nls_dir();
+     for (i = 0; i < ARRAY_SIZE( nls_dirs ); i++)
+     {
+         if (!nls_dirs[i]) continue;
+diff --git a/server/wineserver_inproc.h b/server/wineserver_inproc.h
+new file mode 100644
+index 0000000..f0caffb
+--- /dev/null
++++ b/server/wineserver_inproc.h
+@@ -0,0 +1,81 @@
++/*
++ * In-process wineserver API
++ *
++ * Runs the Wine server as a thread inside the client process, for platforms
++ * that can't spawn the standalone wineserver (iOS forbids fork/exec/posix_spawn).
++ *
++ * This header has no Wine dependencies so that the host application can use it.
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_SERVER_INPROC_H
++#define __WINE_SERVER_INPROC_H
++
++#ifdef __cplusplus
++extern "C" {
++#endif
++
++/* Called on the server thread when the server stops.
++ * status 0: clean stop (wineserver_thread_stop() or idle timeout);
++ * non-zero: fatal error, message describes it (may be NULL).
++ * If no callback is set, a fatal error after startup aborts the process with a
++ * message on stderr, since the Wine client can't continue without its server. */
++typedef void (*wineserver_exit_callback)( int status, const char *message, void *context );
++
++struct wineserver_inproc_options
++{
++    unsigned int size;              /* sizeof(struct wineserver_inproc_options) */
++    const char  *nls_dir;           /* directory containing l_intl.nls (NULL: standard locations) */
++    int          debug_level;       /* like wineserver -d<n>; traces go to stderr */
++    int          idle_timeout;      /* seconds to keep running after the last process exits;
++                                       0 (default) = persistent, run until wineserver_thread_stop() */
++    wineserver_exit_callback on_exit;
++    void        *context;           /* passed to on_exit */
++};
++
++/* Initialize the server and start its main loop on a new thread.
++ * prefix_dir: the Wine prefix (absolute path, must exist); NULL means $WINEPREFIX or ~/.wine.
++ *             Server-private files go in <prefix_dir>/.wineserver/.
++ * options:    may be NULL for defaults.
++ * On success returns 0 and stores in *client_fd_out a socket connected to the server as a
++ * new (not yet initialized) process: hand it to ntdll with wineserver_inproc_setenv().
++ * On failure returns -1 (errno set, message on stderr).
++ * The server can only be started once per process. */
++extern int wineserver_thread_start( int *client_fd_out, const char *prefix_dir,
++                                    const struct wineserver_inproc_options *options );
++
++/* Create another client connection, i.e. a new Windows process slot.
++ * Returns 0 and the client end in *client_fd_out, or -1 on failure. */
++extern int wineserver_inproc_new_client( int *client_fd_out );
++
++/* Set the environment variables that make ntdll use the in-process server:
++ * WINEINPROCSERVER=1, WINESERVERSOCKET=<client_fd> and WINESERVERMACHPORT=<server port>.
++ * Call before __wine_main(). Returns 0 or -1. */
++extern int wineserver_inproc_setenv( int client_fd );
++
++/* Name of the server's Mach receive port in this task (0 if unavailable). */
++extern unsigned int wineserver_inproc_mach_port( void );
++
++/* Flush the registry to disk, stop the server thread and wait for it to exit.
++ * Client connections are not closed; only use this when no Wine thread is running
++ * anymore (or right before the process exits). Returns the server exit status. */
++extern int wineserver_thread_stop( void );
++
++#ifdef __cplusplus
++}
++#endif
++
++#endif  /* __WINE_SERVER_INPROC_H */
+-- 
+2.54.0 (Apple Git-157)
+

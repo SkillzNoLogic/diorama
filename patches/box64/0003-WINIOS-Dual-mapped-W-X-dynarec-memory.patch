@@ -1,0 +1,854 @@
+From df0b6c2e3f4d206a2aef52375b2f0c3878861bf8 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 15:07:55 +1100
+Subject: [PATCH 3/4] [WINIOS] Dual-mapped (W^X) dynarec memory
+
+On iOS code memory can only be executed at an r-x address and written through
+a separate rw alias of the same pages (rw = rx + constant delta); a page that
+was ever writable can never become executable. With BOX64_JIT_DUALMAP (set by
+the WINIOS CMake option), Box64EC gets its dynarec chunks from the WiniOS ntdll
+export __wine_winios_jit_alloc(size, &rx, &rw) (contract in
+wine/include/wine/winios.h, also added to wine/ntdll.def), resolved at
+ProcessInit; without it the RWX NtAllocateVirtualMemoryEx(EC_CODE) path is kept.
+
+Conventions (src/include/jitmem.h: JITRW()/JITRX(), identity without the switch):
+- RX is canonical for code and code addresses: dynablock block/jmpnext/
+  actual_block, jump table entries, rbt_dynmem keys, exception PCs, unwind
+  tables, ClearCache.
+- Every store into a chunk goes through RW; in-chunk data (blocklist_t,
+  blockmark_t, dynablock_t, instsize, arch, callrets, table64, relocs) is
+  referenced by RW pointers, so dynablock_t* are RW pointers.
+- Emission is PC-relative, so blocks are emitted at RW and run at RX.
+
+Converted: AllocDynarecMap/FreeDynarecMap/FindDynablockFromNativeAddress/
+DelMmaplist (allocator runs on the RW view, returns RX), CreateEmptyBlock,
+alloc_block/emit_block/fill_block_metadata, create_updateflags, CreateJmpNext
+callers, the CALLRET UDF/NOP patch loops (dynablock.c, dynarec_native.c,
+box64ec_exception.c, signals.c), the LRCPC in-place patch, RegisterDynarecUnwind
+(tables written at RW, described at RX), perfmap/gdbjit addresses. DynaCache is
+refused under the switch (it maps files RWX).
+
+Box64EC_InitHostMemory also sets box64_pagesize from the host
+(BOX64_HOST_PAGESIZE env, else __wine_winios_host_page_size(), else 4096)
+instead of the hard-coded 4096.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/custommem.c                             |  56 ++++++++---
+ src/dynarec/arm64/dynarec_arm64_functions.c |   6 +-
+ src/dynarec/arm64/updateflags_arm64.c       |  14 +--
+ src/dynarec/dynablock.c                     |   6 +-
+ src/dynarec/dynarec_native.c                |  37 ++++---
+ src/include/custommem.h                     |   1 +
+ src/include/jitmem.h                        |  36 +++++++
+ src/include/os.h                            |   8 +-
+ src/libtools/signals.c                      |   2 +-
+ src/os/os_wine.c                            | 106 ++++++++++++++++++--
+ wine/box64ec/box64ec_exception.c            |   5 +-
+ wine/box64ec/box64ec_init.c                 |  14 ++-
+ wine/box64ec/box64ec_private.h              |   4 +
+ wine/include/wine/winios.h                  |  50 +++++++++
+ wine/ntdll.def                              |   6 +-
+ 15 files changed, 296 insertions(+), 55 deletions(-)
+ create mode 100644 src/include/jitmem.h
+ create mode 100644 wine/include/wine/winios.h
+
+diff --git a/src/custommem.c b/src/custommem.c
+index aff30c4..de0176f 100644
+--- a/src/custommem.c
++++ b/src/custommem.c
+@@ -1612,6 +1612,9 @@ int MmaplistAddBlock_internal(mmaplist_t* list, void* map, void* orig, size_t si
+ int MmaplistAddBlock(mmaplist_t* list, int fd, off_t offset, void* orig, size_t size, intptr_t delta_map, uintptr_t mapping_start)
+ {
+     if(!list) return -1;
++    #ifdef BOX64_JIT_DUALMAP
++    return -1;  // DynaCache maps its files RWX, no W^X variant yet
++    #endif
+     void* map = MAP_FAILED;
+     #ifdef BOX32
+     if(box64_is32bits)
+@@ -1629,6 +1632,9 @@ int MmaplistAddBlock(mmaplist_t* list, int fd, off_t offset, void* orig, size_t
+ int MmaplistAddCompressedBlock(mmaplist_t* list, int type, void* src, size_t src_size, void* orig, size_t size, intptr_t delta_map, uintptr_t mapping_start)
+ {
+     if(!list) return -1;
++    #ifdef BOX64_JIT_DUALMAP
++    return -1;  // DynaCache maps its files RWX, no W^X variant yet
++    #endif
+     void* map = MAP_FAILED;
+     #ifdef BOX32
+     if(box64_is32bits)
+@@ -1664,18 +1670,24 @@ void DelMmaplist(mmaplist_t* list)
+     if(!list) return;
+     for(int i=0; i<list->size; ++i)
+         if(list->chunks[i]->size) {
+-            cleanDBFromAddressRange((uintptr_t)list->chunks[i]->block, list->chunks[i]->size, 1);
+-            DeferFreeDynablockClearRange(list->chunks[i]->block, list->chunks[i]->size);
+-            rb_unset(rbt_dynmem, (uintptr_t)list->chunks[i]->block, (uintptr_t)list->chunks[i]->block+list->chunks[i]->size);
++            // chunks[i] and its block/first are RW pointers (see jitmem.h), the native range is RX
++            void* rx_block = JITRX(list->chunks[i]->block);
++            cleanDBFromAddressRange((uintptr_t)rx_block, list->chunks[i]->size, 1);
++            DeferFreeDynablockClearRange(list->chunks[i]->block, list->chunks[i]->size);   // dynablock_t* are RW
++            rb_unset(rbt_dynmem, (uintptr_t)rx_block, (uintptr_t)rx_block+list->chunks[i]->size);
+             // the blocklist_t "chunk" structure is port of the memory map, so grab info before freing the memory
+             // also need to include back the blocklist_t that is excluded from the blocklist tracking
+-            void* addr = list->chunks[i]->block - sizeof(blocklist_t);
++            void* addr = rx_block - sizeof(blocklist_t);
+             size_t size = list->chunks[i]->size + sizeof(blocklist_t);
+             #ifdef BOX64EC
+             UnregisterDynarecUnwind(list->chunks[i]->unwind_table);
+             #endif
+             int isReserved = box64_is32bits && (uintptr_t)addr>0xffffffffLL;
++            #if defined(BOX64EC) || defined(BOX64_JIT_DUALMAP)
++            InternalMunmapDynarec(addr, size);
++            #else
+             InternalMunmap(addr, size);
++            #endif
+             // check if memory should be protected and alloced for box32
+             if(isReserved) {
+                 //rereserve and mark as reserved
+@@ -1695,8 +1707,9 @@ dynablock_t* FindDynablockFromNativeAddress(void* p)
+ 
+     uintptr_t addr = (uintptr_t)p;
+ 
+-    blocklist_t* bl = (blocklist_t*)rb_get_64(rbt_dynmem, addr);
++    blocklist_t* bl = (blocklist_t*)rb_get_64(rbt_dynmem, addr);   // keyed on RX, bl is RW
+     if(bl) {
++        addr = (uintptr_t)JITRW(addr);  // the marks are walked through the RW view
+         // browse the map allocation as a fallback
+         blockmark_t* sub = (blockmark_t*)bl->block;
+         while((uintptr_t)sub<addr) {
+@@ -1742,7 +1755,7 @@ uintptr_t AllocDynarecMap(uintptr_t x64_addr, size_t size, int is_new)
+                 if(rsize==list->chunks[i]->maxfree)
+                     list->chunks[i]->maxfree = getMaxFreeBlock(list->chunks[i]->block, list->chunks[i]->size, list->chunks[i]->first);
+                 //rb_set_64(list->chunks[i].tree, (uintptr_t)ret, (uintptr_t)ret+size, (uintptr_t)ret);
+-                return (uintptr_t)ret;
++                return (uintptr_t)JITRX(ret);
+             }
+         }
+     }
+@@ -1761,6 +1774,7 @@ uintptr_t AllocDynarecMap(uintptr_t x64_addr, size_t size, int is_new)
+     // allign sz with pagesize
+     allocsize = ALIGN(allocsize);
+     void* p=MAP_FAILED;
++    void* rw=MAP_FAILED;    // writable view of p (== p unless BOX64_JIT_DUALMAP)
+     #ifdef BOX32
+     if(box64_is32bits)
+         p = box32_dynarec_mmap(allocsize, -1, 0);
+@@ -1775,13 +1789,15 @@ uintptr_t AllocDynarecMap(uintptr_t x64_addr, size_t size, int is_new)
+         else printf_log(LOG_INFO, "Failed to allocated a dynarec memory block with HugeTLB (%s)\n", strerror(errno));
+     }
+     #endif
+-    #ifdef BOX64EC
++    #if defined(BOX64EC) || defined(BOX64_JIT_DUALMAP)
+     if(p==MAP_FAILED)
+-        p = InternalMmapDynarec(allocsize);
++        p = InternalMmapDynarec(allocsize, &rw);
+     #else
+     if(p==MAP_FAILED)
+         p = InternalMmap(NULL, allocsize, PROT_READ | PROT_WRITE | PROT_EXEC, MAP_ANONYMOUS | MAP_PRIVATE, -1, 0);
+     #endif
++    if(p!=MAP_FAILED && rw==MAP_FAILED)
++        rw = p;
+     if(p==MAP_FAILED) {
+         dynarec_log(LOG_INFO, "Cannot create dynamic map of %zu bytes (%s)\n", allocsize, strerror(errno));
+         return 0;
+@@ -1796,11 +1812,20 @@ uintptr_t AllocDynarecMap(uintptr_t x64_addr, size_t size, int is_new)
+     if(box64env.dynarec_log>LOG_INFO || box64env.dynarec_dump)
+         dynarec_log(LOG_NONE, "Custommem: allocation %p-%p for Dynarec %p->chunk[%d]\n", p, p+allocsize, list, i);
+ #endif
++    #ifdef BOX64_JIT_DUALMAP
++    setProtection_box((uintptr_t)p, allocsize, PROT_READ | PROT_EXEC);
++    if(rw!=p)
++        setProtection_box((uintptr_t)rw, allocsize, PROT_READ | PROT_WRITE);
++    #else
+     setProtection_box((uintptr_t)p, allocsize, PROT_READ | PROT_WRITE | PROT_EXEC);
+-    list->chunks[i] = p;
++    #endif
++    // the allocator works on the RW view: chunks[i], block, first and the marks are RW,
++    // rbt_dynmem is keyed on the RX (native) range, AllocDynarecMap returns RX
++    void* rx = p;
++    list->chunks[i] = rw;
+     ++list->size;
+-    rb_set_64(rbt_dynmem, (uintptr_t)p, (uintptr_t)p+allocsize, (uintptr_t)list->chunks[i]);
+-    p = p + sizeof(blocklist_t);    // adjust pointer and size, to exclude blocklist_t itself
++    rb_set_64(rbt_dynmem, (uintptr_t)rx, (uintptr_t)rx+allocsize, (uintptr_t)list->chunks[i]);
++    p = rw + sizeof(blocklist_t);    // adjust pointer and size, to exclude blocklist_t itself
+     allocsize-=sizeof(blocklist_t);
+     list->chunks[i]->block = p;
+     list->chunks[i]->first = p;
+@@ -1815,7 +1840,7 @@ uintptr_t AllocDynarecMap(uintptr_t x64_addr, size_t size, int is_new)
+     n->prev.x32 = m->next.x32;
+     #ifdef BOX64EC
+     list->chunks[i]->unwind_table = NULL;
+-    if(!RegisterDynarecUnwind(list->chunks[i], allocsize + sizeof(blocklist_t), &list->chunks[i]->unwind, &list->chunks[i]->unwind_table))
++    if(!RegisterDynarecUnwind(rx, allocsize + sizeof(blocklist_t), &list->chunks[i]->unwind, &list->chunks[i]->unwind_table))
+         printf_log(LOG_NONE, "Cannot register unwind info for the dynarec chunk %p, exceptions cannot be unwound through its blocks\n", (void*)list->chunks[i]);
+     #endif
+     // alloc 1st block
+@@ -1824,7 +1849,7 @@ uintptr_t AllocDynarecMap(uintptr_t x64_addr, size_t size, int is_new)
+     if(list->chunks[i]->maxfree)
+         list->chunks[i]->first = getNextFreeBlock(m);
+     //rb_set_64(list->chunks[i].tree, (uintptr_t)ret, (uintptr_t)ret+size, (uintptr_t)ret);
+-    return (uintptr_t)ret;
++    return (uintptr_t)JITRX(ret);
+ }
+ 
+ void FreeDynarecMap(uintptr_t addr)
+@@ -1833,10 +1858,10 @@ void FreeDynarecMap(uintptr_t addr)
+         return;
+ 
+ 
+-    blocklist_t* bl = (blocklist_t*)rb_get_64(rbt_dynmem, addr);
++    blocklist_t* bl = (blocklist_t*)rb_get_64(rbt_dynmem, addr);   // addr is RX, bl is RW
+ 
+     if(bl) {
+-        void* sub = (void*)(addr-sizeof(blockmark_t));
++        void* sub = (void*)((uintptr_t)JITRW(addr)-sizeof(blockmark_t));
+         size_t newfree = freeBlock(bl->block, bl->size, sub, &bl->first);
+         if(bl->maxfree < newfree)
+             bl->maxfree = newfree;
+@@ -2269,6 +2294,7 @@ uintptr_t getJumpAddress64(uintptr_t addr)
+     #endif
+ }
+ 
++
+ static void setGuestDynProtection_locked(uintptr_t addr, size_t size)
+ {
+     uintptr_t end;
+diff --git a/src/dynarec/arm64/dynarec_arm64_functions.c b/src/dynarec/arm64/dynarec_arm64_functions.c
+index 1786180..f01874b 100644
+--- a/src/dynarec/arm64/dynarec_arm64_functions.c
++++ b/src/dynarec/arm64/dynarec_arm64_functions.c
+@@ -890,7 +890,7 @@ void inst_name_pass3(dynarec_native_t* dyn, int ninst, const char* name, rex_t r
+         printf_x64_instruction(dyn, rex.is32bits ? my_context->dec32 : my_context->dec, &dyn->insts[ninst].x64, name);
+         dynarec_log(LOG_NONE, "%s%p: %d emitted opcodes, inst=%d, %s%s\n",
+             (dyn->need_dump > 1) ? "\e[32m" : "",
+-            (void*)(dyn->native_start + dyn->insts[ninst].address), dyn->insts[ninst].size / 4, ninst, buf, (dyn->need_dump > 1) ? "\e[m" : "");
++            JITRX(dyn->native_start + dyn->insts[ninst].address), dyn->insts[ninst].size / 4, ninst, buf, (dyn->need_dump > 1) ? "\e[m" : "");
+     }
+     if (BOX64ENV(dynarec_gdbjit)) {
+ #ifdef _WIN32
+@@ -909,10 +909,10 @@ void inst_name_pass3(dynarec_native_t* dyn, int ninst, const char* name, rex_t r
+             x64disas_add_register_mapping_annotations(buf2, inst_name, register_mappings, sizeof(register_mappings) / sizeof(register_mappings[0]));
+             inst_name = buf2;
+         }
+-        dyn->gdbjit_block = GdbJITBlockAddLine(dyn->gdbjit_block, (dyn->native_start + dyn->insts[ninst].address), inst_name);
++        dyn->gdbjit_block = GdbJITBlockAddLine(dyn->gdbjit_block, (uintptr_t)JITRX(dyn->native_start + dyn->insts[ninst].address), inst_name);
+     }
+     if (BOX64ENV(dynarec_perf_map) && (BOX64ENV(dynarec_perf_map_fd) != -1) && dyn->insts[ninst].size) {
+-        writePerfMap(dyn->insts[ninst].x64.addr, dyn->native_start + dyn->insts[ninst].address, dyn->insts[ninst].size, name);
++        writePerfMap(dyn->insts[ninst].x64.addr, (uintptr_t)JITRX(dyn->native_start + dyn->insts[ninst].address), dyn->insts[ninst].size, name);
+     }
+     if(length>sizeof(buf)) printf_log(LOG_NONE, "Warning: buf to small in inst_name_pass3 (%d vs %zd)\n", length, sizeof(buf));
+ }
+diff --git a/src/dynarec/arm64/updateflags_arm64.c b/src/dynarec/arm64/updateflags_arm64.c
+index bef439c..12468f9 100644
+--- a/src/dynarec/arm64/updateflags_arm64.c
++++ b/src/dynarec/arm64/updateflags_arm64.c
+@@ -61,8 +61,9 @@ void* create_updateflags()
+     size_t native_size = (helper.native_size+7)&~7;   // round the size...
+     size_t sz = sizeof(void*) + native_size + helper.table64size*sizeof(uint64_t) + 4*sizeof(void*) +  0  +  0  +  0  + sizeof(dynablock_t) + 0;
+     //           dynablock_t*     block (arm insts)            table64               jmpnext code instsize arch callrets     dynablock      relocs
+-    void* actual_p = (void*)AllocDynarecMap((uintptr_t)&dummy_code, sz, 1);   // arbitrary address
+-    void* p = (void*)(((uintptr_t)actual_p) + sizeof(void*));
++    void* actual_p = (void*)AllocDynarecMap((uintptr_t)&dummy_code, sz, 1);   // arbitrary address, RX
++    // everything below is written through the RW view (jitmem.h), only block/jmpnext/actual_block are RX
++    void* p = (void*)(((uintptr_t)JITRW(actual_p)) + sizeof(void*));
+     void* tablestart = p + native_size;
+     void* next = tablestart + helper.table64size*sizeof(uint64_t);
+     void* instsize = next + 4*sizeof(void*);
+@@ -81,13 +82,14 @@ void* create_updateflags()
+     block->isize = 0;
+     block->actual_block = actual_p;
+     helper.relocs = relocs;
++    void* actual_w = JITRW(actual_p);
+     block->relocs = relocs;
+     block->table64size = helper.table64size;
+     helper.native_start = (uintptr_t)p;
+     helper.tablestart = (uintptr_t)tablestart;
+     helper.jmp_next = (uintptr_t)next+sizeof(void*);
+     helper.instsize = (instsize_t*)instsize;
+-    *(dynablock_t**)actual_p = block;
++    *(dynablock_t**)actual_w = block;
+     helper.table64cap = helper.table64size;
+     helper.table64 = (uint64_t*)helper.tablestart;
+     helper.callrets = (callret_t*)callrets;
+@@ -109,8 +111,8 @@ void* create_updateflags()
+     helper.predecessor = NULL;
+     block->size = sz;
+     block->isize = helper.size;
+-    block->block = p;
+-    block->jmpnext = next+sizeof(void*);
++    block->block = JITRX(p);
++    block->jmpnext = JITRX(next+sizeof(void*));
+     block->always_test = helper.always_test;
+     block->dirty = block->always_test;
+     block->is32bits = 0;
+@@ -122,7 +124,7 @@ void* create_updateflags()
+     block->native_size = native_size;
+     *(dynablock_t**)next = block;
+     *(void**)(next+3*sizeof(void*)) = NULL;
+-    CreateJmpNext(block->jmpnext, next+3*sizeof(void*));
++    CreateJmpNext(next+sizeof(void*), next+3*sizeof(void*));
+     ClearCache(block->jmpnext, 4*sizeof(void*));
+     block->x64_size = 0;
+     // all done...
+diff --git a/src/dynarec/dynablock.c b/src/dynarec/dynablock.c
+index a00e185..c1643af 100644
+--- a/src/dynarec/dynablock.c
++++ b/src/dynarec/dynablock.c
+@@ -113,7 +113,7 @@ dynablock_t* InvalidDynablock(dynablock_t* db, int need_lock)
+         if(db->callret_size) {
+             // mark all callrets to UDF
+             for(int i=0; i<db->callret_size; ++i)
+-                *(uint32_t*)(db->block+db->callrets[i].offs) = ARCH_UDF;
++                *(uint32_t*)JITRW(db->block + db->callrets[i].offs) = ARCH_UDF;
+             ClearCache(db->block, db->size);
+         }
+         #endif
+@@ -306,7 +306,7 @@ void MarkDynablock(dynablock_t* db)
+             if(db->callret_size) {
+                 // mark all callrets to UDF
+                 for(int i=0; i<db->callret_size; ++i)
+-                    *(uint32_t*)(db->block+db->callrets[i].offs) = ARCH_UDF;
++                    *(uint32_t*)JITRW(db->block + db->callrets[i].offs) = ARCH_UDF;
+                 ClearCache(db->block, db->size);
+             }
+         #endif
+@@ -616,7 +616,7 @@ static dynablock_t* DBGetBlock_impl(x64emu_t* emu, uintptr_t addr, int create, i
+                     if(db->callret_size) {
+                         // mark all callrets to UDF
+                         for(int i=0; i<db->callret_size; ++i)
+-                            *(uint32_t*)(db->block+db->callrets[i].offs) = ARCH_NOP;
++                            *(uint32_t*)JITRW(db->block + db->callrets[i].offs) = ARCH_NOP;
+                         ClearCache(db->block, db->size);
+                     }
+                     #endif
+diff --git a/src/dynarec/dynarec_native.c b/src/dynarec/dynarec_native.c
+index 9b3fc7e..cd8a6b8 100644
+--- a/src/dynarec/dynarec_native.c
++++ b/src/dynarec/dynarec_native.c
+@@ -526,14 +526,16 @@ int interblock_flags_needed(dynarec_native_t* dyn, uintptr_t addr, int is32bits)
+ 
+ dynablock_t* CreateEmptyBlock(uintptr_t addr, int is32bits, int is_new) {
+     size_t sz = JMPNEXT_SIZE + sizeof(dynablock_t);
+-    void* actual_p = (void*)AllocDynarecMap(addr, sz, is_new);
++    void* actual_p = (void*)AllocDynarecMap(addr, sz, is_new);  // RX
+     void* p = actual_p + sizeof(void*);
+     if(actual_p==NULL) {
+         dynarec_log(LOG_INFO, "AllocDynarecMap(%p, %zu) failed, canceling block\n", (void*)addr, sz);
+         CancelBlock64(0);
+         return NULL;
+     }
+-    dynablock_t* block = (dynablock_t*)(actual_p+JMPNEXT_SIZE);
++    void* actual_w = JITRW(actual_p);   // all stores go through the RW view
++    void* w = actual_w + sizeof(void*);
++    dynablock_t* block = (dynablock_t*)(actual_w+JMPNEXT_SIZE);
+     memset(block, 0, sizeof(dynablock_t));
+     // fill the block
+     block->x64_addr = (void*)addr;
+@@ -545,9 +547,9 @@ dynablock_t* CreateEmptyBlock(uintptr_t addr, int is32bits, int is_new) {
+     block->block = p;
+     block->jmpnext = p;
+     block->is32bits = is32bits;
+-    *(dynablock_t**)actual_p = block;
+-    *(void**)(p+JMPNEXT_SIZE-2*sizeof(void*)) = native_epilog;
+-    CreateJmpNext(block->jmpnext, p+JMPNEXT_SIZE-2*sizeof(void*));
++    *(dynablock_t**)actual_w = block;
++    *(void**)(w+JMPNEXT_SIZE-2*sizeof(void*)) = native_epilog;
++    CreateJmpNext(w, w+JMPNEXT_SIZE-2*sizeof(void*));   // PC-relative: emitted at RW, runs at RX
+     // all done...
+     ClearCache(actual_p+sizeof(void*), JMPNEXT_SIZE-sizeof(void*));   // need to clear the cache before execution...
+     return block;
+@@ -600,17 +602,19 @@ static block_layout_t get_dynablock_layout(dynarec_native_t* dyn, size_t native_
+ 
+ static dynablock_t* alloc_block(dynarec_native_t* dyn, const block_layout_t* layout, uintptr_t entry, int is_new)
+ {
+-    uint8_t* buffer = (uint8_t*)AllocDynarecMap(entry, layout->total, is_new);
+-    if(!buffer) {
++    uint8_t* buffer_rx = (uint8_t*)AllocDynarecMap(entry, layout->total, is_new);
++    if(!buffer_rx) {
+         dynarec_log(LOG_INFO, "AllocDynarecMap(%p, %zu) failed, canceling block\n", (void*)dyn->start, layout->total);
+         return NULL;
+     }
++    // block metadata and code are written through the RW view, see jitmem.h
++    uint8_t* buffer = (uint8_t*)JITRW(buffer_rx);
+ 
+     dynablock_t* block = (dynablock_t*)(buffer + layout->dynablock);
+     memset(block, 0, sizeof(*block));
+     block->x64_addr = (void*)dyn->start;
+     block->x64_readaddr = dyn->start;
+-    block->actual_block = buffer;
++    block->actual_block = buffer_rx;
+     block->prefixsize = dyn->prefixsize;
+     block->table64 = buffer + layout->table64;
+     block->table64size = dyn->table64size;
+@@ -654,13 +658,14 @@ static void* emit_block(dynarec_native_t* dyn, const block_layout_t* layout, uin
+ static void fill_block_metadata(dynarec_native_t* dyn, dynablock_t* block, const block_layout_t* layout,
+                                 void* arch, uintptr_t end, int is32bits)
+ {
+-    uint8_t* buffer = block->actual_block;
+-    uint8_t* next = buffer + layout->jmpnext;
++    uint8_t* buffer_rx = block->actual_block;
++    uint8_t* buffer = (uint8_t*)JITRW(buffer_rx);
++    uint8_t* next = buffer + layout->jmpnext;   // RW
+     block->instsize = (instsize_t*)(buffer + layout->instsize);
+     block->size = layout->total;
+     block->isize = dyn->size;
+-    block->block = buffer + sizeof(void*);
+-    block->jmpnext = next + sizeof(void*);
++    block->block = buffer_rx + sizeof(void*);
++    block->jmpnext = buffer_rx + layout->jmpnext + sizeof(void*);
+ #ifdef ARCH_CRC_INLINE
+     block->always_test = 0;
+     block->autocrc = dyn->always_test ? 1 : 0;
+@@ -679,7 +684,7 @@ static void fill_block_metadata(dynarec_native_t* dyn, dynablock_t* block, const
+     *(dynablock_t**)next = block;
+     void** next_target = (void**)(next + JMPNEXT_SIZE - sizeof(void*));
+     *next_target = native_next;
+-    CreateJmpNext(block->jmpnext, next_target);
++    CreateJmpNext(next + sizeof(void*), next_target);
+     ClearCache(block->jmpnext, JMPNEXT_SIZE - sizeof(void*));
+     block->x64_size = end - dyn->start;
+ #ifdef GDBJIT
+@@ -1029,7 +1034,7 @@ static dynablock_t* fill_block64(dynarec_workspace_t* workspace, uintptr_t addr,
+                 continue;
+             }
+             helper.dynablock = block;
+-            uint8_t* buffer = block->actual_block;
++            uint8_t* buffer = block->actual_block;  // RX
+             void* entry = buffer + sizeof(void*);
+             insts_rsize = layout.arch - layout.instsize;
+             if(dyn->need_dump && dyn->need_dump != 3) {
+@@ -1050,7 +1055,7 @@ static dynablock_t* fill_block64(dynarec_workspace_t* workspace, uintptr_t addr,
+             size_t oldnativesize = helper.native_size;
+             oldinstsize = helper.insts_size;
+             int oldsize = helper.size;
+-            void* arch = emit_block(&helper, &layout, buffer, altjump?1:0, is32bits, inst_max);
++            void* arch = emit_block(&helper, &layout, JITRW(buffer), altjump?1:0, is32bits, inst_max);   // emitted at RW, runs at RX
+             if(helper.abort) {
+                 if(dyn->need_dump || BOX64ENV(dynarec_log)) dynarec_log(LOG_NONE, "Abort dynablock on pass3\n");
+                 state = BUILD_ABORT_NULL;
+@@ -1119,7 +1124,7 @@ static dynablock_t* fill_block64(dynarec_workspace_t* workspace, uintptr_t addr,
+         // mark callrets to trigger SIGILL to check clean state
+         if(block->callret_size) {
+             for(int i=0; i<block->callret_size; ++i)
+-                *(uint32_t*)(block->block+block->callrets[i].offs) = ARCH_UDF;
++                *(uint32_t*)JITRW(block->block+block->callrets[i].offs) = ARCH_UDF;
+             ClearCache(block->block, block->size);
+         }
+         #endif
+diff --git a/src/include/custommem.h b/src/include/custommem.h
+index 42ba394..2d7c412 100644
+--- a/src/include/custommem.h
++++ b/src/include/custommem.h
+@@ -3,6 +3,7 @@
+ #define __CUSTOM_MEM__H_
+ #include <unistd.h>
+ #include <stdint.h>
++#include "jitmem.h"
+ 
+ typedef struct box64context_s box64context_t;
+ 
+diff --git a/src/include/jitmem.h b/src/include/jitmem.h
+new file mode 100644
+index 0000000..e80b2b9
+--- /dev/null
++++ b/src/include/jitmem.h
+@@ -0,0 +1,36 @@
++// SPDX-License-Identifier: MIT
++#ifndef __JITMEM_H_
++#define __JITMEM_H_
++#include <stdint.h>
++
++/*
++ * Dynarec code memory, single (RWX) or dual (W^X) mapped.
++ *
++ * With BOX64_JIT_DUALMAP (WiniOS/iOS), each dynarec chunk is mapped twice: an
++ * executable, never writable view (RX) and a writable, never executable alias
++ * (RW) of the same physical pages, at a constant distance:  rw = rx + delta.
++ *
++ * Rules (see docs in WiniOS: docs/m2/box64ec-port.md):
++ *  - RX is canonical for anything that is code or a code address: dynablock_t
++ *    block/jmpnext/actual_block, the jump table, rbt_dynmem keys, PCs from
++ *    exceptions, unwind tables, icache maintenance (ClearCache).
++ *  - Every store into a chunk goes through the RW alias (JITRW). Data structures
++ *    living inside the chunks (blocklist_t, blockmark_t, dynablock_t, instsize,
++ *    arch, callrets, table64, relocs) are referenced by their RW address, so
++ *    dynablock_t* pointers are RW pointers. Reading through RX is fine too
++ *    (the RX view is readable), e.g. the dynablock_t* stored before the code.
++ *  - Emitted code is position independent (relative branches, ADR, literal
++ *    loads), so it is emitted at the RW address and runs at the RX address.
++ *
++ * Without BOX64_JIT_DUALMAP both macros are the identity and delta is 0.
++ */
++#ifdef BOX64_JIT_DUALMAP
++extern intptr_t box64_jit_rw_delta;    // rw - rx, the same for every chunk
++#define JITRW(p) ((void*)((uintptr_t)(p) + (uintptr_t)box64_jit_rw_delta))
++#define JITRX(p) ((void*)((uintptr_t)(p) - (uintptr_t)box64_jit_rw_delta))
++#else
++#define JITRW(p) ((void*)(p))
++#define JITRX(p) ((void*)(p))
++#endif
++
++#endif //__JITMEM_H_
+diff --git a/src/include/os.h b/src/include/os.h
+index 18fc4d4..2f4c9cd 100644
+--- a/src/include/os.h
++++ b/src/include/os.h
+@@ -43,13 +43,19 @@ void Box64WineUpdateProcessorInformation(struct _SYSTEM_CPU_INFORMATION* info,
+ #endif
+ 
+ void* InternalMmap(void* addr, unsigned long length, int prot, int flags, int fd, ssize_t offset);
++#if defined(BOX64EC) || defined(BOX64_JIT_DUALMAP)
++// Dynarec chunk: returns the executable (RX) address or MAP_FAILED. With
++// BOX64_JIT_DUALMAP *rw receives the writable alias, else *rw = the same address.
++void* InternalMmapDynarec(size_t length, void** rw);
++int InternalMunmapDynarec(void* rx, size_t length);
++#endif
+ #ifdef BOX64EC
+-void* InternalMmapDynarec(size_t length);
+ #define BOX64EC_DYNAREC_UNWIND_ENTRIES 3
+ typedef struct {
+     uint64_t functions[BOX64EC_DYNAREC_UNWIND_ENTRIES];
+     uint32_t info[BOX64EC_DYNAREC_UNWIND_ENTRIES][8];
+ } box64ec_dynarec_unwind_t;
++// code: RX address of the chunk; unwind: where to write the tables (RW alias inside the chunk)
+ int RegisterDynarecUnwind(void* code, size_t code_size, box64ec_dynarec_unwind_t* unwind, void** table);
+ void UnregisterDynarecUnwind(void* table);
+ #endif
+diff --git a/src/libtools/signals.c b/src/libtools/signals.c
+index 126b738..252289a 100644
+--- a/src/libtools/signals.c
++++ b/src/libtools/signals.c
+@@ -1013,7 +1013,7 @@ static void my_box64signalhandler_impl(int32_t sig, siginfo_t* info, void * ucnt
+                         if(db->callret_size) {
+                             // mark all callrets to NOP
+                             for(int i=0; i<db->callret_size; ++i)
+-                                *(uint32_t*)(db->block+db->callrets[i].offs) = ARCH_NOP;
++                                *(uint32_t*)JITRW(db->block + db->callrets[i].offs) = ARCH_NOP;
+                             ClearCache(db->block, db->size);
+                         }
+                         protectDBJumpTable((uintptr_t)db->x64_addr, db->x64_size, db->block, db->jmpnext);
+diff --git a/src/os/os_wine.c b/src/os/os_wine.c
+index dd062da..ab37aeb 100644
+--- a/src/os/os_wine.c
++++ b/src/os/os_wine.c
+@@ -1,12 +1,14 @@
+ // SPDX-License-Identifier: MIT
+ #include <stdio.h>
+ #include <string.h>
++#include <stdlib.h>
+ #include <windows.h>
+ #include <ntstatus.h>
+ #include <winternl.h>
+ 
+ #include "os.h"
+ #include "debug.h"
++#include "jitmem.h"
+ #include "env.h"
+ #include "wine/compiler.h"
+ #ifdef WOA
+@@ -277,7 +279,49 @@ void* mmap(void* addr, size_t length, int prot, int flags, int fd, off_t offset)
+ }
+ 
+ #ifdef BOX64EC
+-void* InternalMmapDynarec(size_t length)
++#include "wine/winios.h"
++static winios_jit_alloc_t p__wine_winios_jit_alloc;
++static winios_jit_free_t p__wine_winios_jit_free;
++#ifdef BOX64_JIT_DUALMAP
++intptr_t box64_jit_rw_delta = 0;
++static int jit_delta_set = 0;
++#endif
++
++// Called first thing in ProcessInit: host page size and the WiniOS JIT allocator
++void Box64EC_InitHostMemory(HMODULE ntdll)
++{
++    winios_host_page_size_t p_page_size = NULL;
++    uintptr_t pagesize = 0;
++    const char* env;
++
++    if (ntdll) {
++        p__wine_winios_jit_alloc = RtlFindExportedRoutineByName(ntdll, "__wine_winios_jit_alloc");
++        p__wine_winios_jit_free = RtlFindExportedRoutineByName(ntdll, "__wine_winios_jit_free");
++        p_page_size = RtlFindExportedRoutineByName(ntdll, "__wine_winios_host_page_size");
++    }
++    // Windows reports 4 KB pages even on 16 KB hosts (Wine emulates them): ask the
++    // host, so the 16 KB-aware write protection of guest code (custommem.c) is used
++    if ((env = GetEnv("BOX64_HOST_PAGESIZE")))
++        pagesize = strtoull(env, NULL, 0);
++    else if (p_page_size)
++        pagesize = p_page_size();
++    if (pagesize < 4096 || (pagesize & (pagesize - 1)) || pagesize > 65536)
++        pagesize = 4096;
++    box64_pagesize = pagesize;
++#ifdef BOX64_JIT_DUALMAP
++    if (!p__wine_winios_jit_alloc || !p__wine_winios_jit_free)
++        p__wine_winios_jit_alloc = NULL;    // both or none
++#endif
++}
++
++#ifdef BOX64_JIT_DUALMAP
++int Box64EC_HasDualMappedJit(void)
++{
++    return p__wine_winios_jit_alloc != NULL;
++}
++#endif
++
++void* InternalMmapDynarec(size_t length, void** rw)
+ {
+     // Dynarec blocks are ARM64EC code, so the chunk is allocated as EC code
+     SIZE_T sz = length;
+@@ -285,8 +329,38 @@ void* InternalMmapDynarec(size_t length)
+     NTSTATUS ntstatus;
+     MEM_EXTENDED_PARAMETER param = { 0 };
+ 
++    *rw = MAP_FAILED;
+     if (Box64EC_IsDynamicCodeBlocked())
+         return MAP_FAILED;
++#ifdef BOX64_JIT_DUALMAP
++    if (p__wine_winios_jit_alloc) {
++        void* rx = NULL;
++        void* w = NULL;
++        Box64EC_InternalMapEnter();
++        ntstatus = p__wine_winios_jit_alloc(length, &rx, &w);
++        Box64EC_InternalMapLeave();
++        if (ntstatus == STATUS_DYNAMIC_CODE_BLOCKED)
++            __atomic_store_n(&Box64EC_DynamicCodeBlocked, 1, __ATOMIC_RELAXED);
++        if (ntstatus != STATUS_SUCCESS || !rx || !w) {
++            printf_log(LOG_INFO, "__wine_winios_jit_alloc(%zu) failed: 0x%lx\n", length, (unsigned long)ntstatus);
++            return MAP_FAILED;
++        }
++        // every chunk must share one delta (JITRW/JITRX): one code cache + one alias
++        intptr_t delta = (intptr_t)((uintptr_t)w - (uintptr_t)rx);
++        if (!__atomic_load_n(&jit_delta_set, __ATOMIC_ACQUIRE)) {
++            box64_jit_rw_delta = delta;
++            __atomic_store_n(&jit_delta_set, 1, __ATOMIC_RELEASE);
++            printf_log(LOG_INFO, "Dual-mapped dynarec memory: rx %p, rw %p (delta 0x%llx)\n", rx, w, (unsigned long long)delta);
++        } else if (delta != box64_jit_rw_delta) {
++            printf_log(LOG_NONE, "__wine_winios_jit_alloc returned rx %p rw %p: rw-rx differs from 0x%llx, not usable\n",
++                rx, w, (unsigned long long)box64_jit_rw_delta);
++            p__wine_winios_jit_free(rx);
++            return MAP_FAILED;
++        }
++        *rw = w;
++        return rx;
++    }
++#endif
+     param.Type = MemExtendedParameterAttributeFlags;
+     param.ULong64 = MEM_EXTENDED_PARAMETER_EC_CODE;
+     Box64EC_InternalMapEnter();
+@@ -296,10 +370,28 @@ void* InternalMmapDynarec(size_t length)
+         __atomic_store_n(&Box64EC_DynamicCodeBlocked, 1, __ATOMIC_RELAXED);
+     if (ntstatus != STATUS_SUCCESS)
+         return MAP_FAILED;
++#ifdef BOX64_JIT_DUALMAP
++    // RWX fallback (Wine without the WiniOS exports): both views are the same, delta 0
++    if (!__atomic_load_n(&jit_delta_set, __ATOMIC_ACQUIRE))
++        __atomic_store_n(&jit_delta_set, 1, __ATOMIC_RELEASE);
++#endif
++    *rw = ret;
+     return ret;
+ }
+ 
+-int RegisterDynarecUnwind(void* code, size_t code_size, box64ec_dynarec_unwind_t* unwind, void** table)
++int InternalMunmapDynarec(void* rx, size_t length)
++{
++    if (p__wine_winios_jit_free) {
++        NTSTATUS status;
++        Box64EC_InternalMapEnter();
++        status = p__wine_winios_jit_free(rx);
++        Box64EC_InternalMapLeave();
++        return status ? -1 : 0;
++    }
++    return munmap(rx, length);
++}
++
++int RegisterDynarecUnwind(void* code, size_t code_size, box64ec_dynarec_unwind_t* unwind_rw, void** table)
+ {
+     // Phantom parent prolog matching arm64_prolog_ec.S's 160-byte frame
+     static const uint8_t codes[] = {
+@@ -310,6 +402,8 @@ int RegisterDynarecUnwind(void* code, size_t code_size, box64ec_dynarec_unwind_t
+     };
+     const size_t max_function_size = ((1u << 18) - 1u) * 4u;
+     uintptr_t code_addr = (uintptr_t)code;
++    // the tables are written through the RW alias, but described (and read by the unwinder) at RX
++    box64ec_dynarec_unwind_t* unwind = (box64ec_dynarec_unwind_t*)JITRX(unwind_rw);
+     unsigned count = (unsigned)((code_size + max_function_size - 1) / max_function_size);
+     NTSTATUS status;
+ 
+@@ -318,17 +412,17 @@ int RegisterDynarecUnwind(void* code, size_t code_size, box64ec_dynarec_unwind_t
+         (uintptr_t)&unwind->info[count - 1] - code_addr > UINT32_MAX)
+         return 0;
+ 
+-    memset(unwind, 0, sizeof(*unwind));
++    memset(unwind_rw, 0, sizeof(*unwind_rw));
+     for (unsigned i = 0; i < count; ++i) {
+-        ARM64_RUNTIME_FUNCTION* function = (ARM64_RUNTIME_FUNCTION*)&unwind->functions[i];
++        ARM64_RUNTIME_FUNCTION* function = (ARM64_RUNTIME_FUNCTION*)&unwind_rw->functions[i];
+         size_t offset = i * max_function_size;
+         size_t length = code_size - offset;
+         if (length > max_function_size)
+             length = max_function_size;
+         function->BeginAddress = (uint32_t)offset;
+         function->UnwindData = (uint32_t)((uintptr_t)&unwind->info[i] - code_addr);
+-        unwind->info[i][0] = (uint32_t)(length / 4) | (7u << 27);
+-        memcpy(&unwind->info[i][1], codes, sizeof(codes));
++        unwind_rw->info[i][0] = (uint32_t)(length / 4) | (7u << 27);
++        memcpy(&unwind_rw->info[i][1], codes, sizeof(codes));
+     }
+ 
+     status = RtlAddGrowableFunctionTable(table, (PRUNTIME_FUNCTION)unwind->functions, count, count, code_addr, code_addr + code_size);
+diff --git a/wine/box64ec/box64ec_exception.c b/wine/box64ec/box64ec_exception.c
+index dc19163..fc9c164 100644
+--- a/wine/box64ec/box64ec_exception.c
++++ b/wine/box64ec/box64ec_exception.c
+@@ -123,7 +123,7 @@ static void handle_dirty_callret(ARM64_NT_CONTEXT* arm_context, x64emu_t* emu, d
+             protectDB((uintptr_t)db->x64_addr, 1);
+         else if (generation == getUnprotectGeneration()) {
+             for (int i = 0; i < db->callret_size; ++i)
+-                *(uint32_t*)(db->block + db->callrets[i].offs) = ARCH_NOP;
++                *(uint32_t*)JITRW(db->block + db->callrets[i].offs) = ARCH_NOP;
+             ClearCache(db->block, db->size);
+             protectDBJumpTable((uintptr_t)db->x64_addr, db->x64_size, db->block, db->jmpnext);
+             if (generation != getUnprotectGeneration())
+@@ -177,7 +177,8 @@ static void handle_misaligned_lrcpc(ARM64_NT_CONTEXT* arm_context, dynablock_t*
+             add_lrcpc_address(x64pc);
+             if (BOX64ENV(dynarec_alignment) && arch_lrcpc(db, x64pc))
+                 mark_db_lrcpc(db, x64pc);
+-            *(volatile uint32_t*)code = simd ? (opcode & 0xC0FFF3FF) | 0x3C000000 : (opcode & 0xC0FFFFFF) | 0x38000000;
++            // code is the faulting PC (RX): patch through the RW alias, flush at RX
++            *(volatile uint32_t*)JITRW(code) = simd ? (opcode & 0xC0FFF3FF) | 0x3C000000 : (opcode & 0xC0FFFFFF) | 0x38000000;
+             ClearCache(code, sizeof(*code));
+             handled = 1;
+             state->lrcpc_retry_pc = 0;
+diff --git a/wine/box64ec/box64ec_init.c b/wine/box64ec/box64ec_init.c
+index 3822ee5..c5550a2 100644
+--- a/wine/box64ec/box64ec_init.c
++++ b/wine/box64ec/box64ec_init.c
+@@ -16,7 +16,7 @@
+ #include "box64ec_syscalls.h"
+ #include "wine/compiler.h"
+ 
+-uintptr_t box64_pagesize = 4096;
++uintptr_t box64_pagesize = 4096;   // host page size, set by Box64EC_InitHostMemory in ProcessInit
+ uint32_t default_fs = 0;
+ int box64_is32bits = 0;
+ int box64_unittest_mode = 0;
+@@ -46,7 +46,13 @@ void WINAPI ProcessTerm(HANDLE process, BOOL is_post, NTSTATUS status)
+ NTSTATUS WINAPI ProcessInit(void)
+ {
+     char filename[MAX_PATH];
++    UNICODE_STRING ntdll_name;
++    HMODULE ntdll_module = NULL;
+ 
++    // before anything sizes memory with box64_pagesize or allocates dynarec chunks
++    RtlInitUnicodeString(&ntdll_name, L"ntdll.dll");
++    LdrGetDllHandle(NULL, 0, &ntdll_name, &ntdll_module);
++    Box64EC_InitHostMemory(ntdll_module);
+     LoadEnvVariables();
+     init_custommem_helper(&Box64EC_Context);
+ #ifdef DYNAREC
+@@ -72,6 +78,12 @@ NTSTATUS WINAPI ProcessInit(void)
+     }
+ #endif
+ 
++    if (box64_pagesize != 4096)
++        printf_log(LOG_INFO, "Host page size is %zu, guest pages are 4096: using the mixed-page code protection\n", (size_t)box64_pagesize);
++#ifdef BOX64_JIT_DUALMAP
++    printf_log(LOG_INFO, "Dynarec memory: %s\n", Box64EC_HasDualMappedJit() ? "dual-mapped (__wine_winios_jit_alloc)" : "RWX fallback (no __wine_winios_jit_alloc in ntdll)");
++#endif
++
+     InitializeSystemInfo();
+     // as computeRDTSC on Linux: RDTSC reports the slow hardware counter at 2 GHz or more, and CPUID with it
+     while ((box64_sysinfo.frequency << box64_rdtsc_shift) < 2000000000 && box64_rdtsc_shift < 31)
+diff --git a/wine/box64ec/box64ec_private.h b/wine/box64ec/box64ec_private.h
+index 73808ff..6f48b21 100644
+--- a/wine/box64ec/box64ec_private.h
++++ b/wine/box64ec/box64ec_private.h
+@@ -51,6 +51,10 @@ extern int Box64EC_FastCallback;
+ void Box64EC_FastCallbackLeave(void);
+ void Box64EC_ResetAbandonedEmuRun(box64ec_thr_t* state, x64emu_t* emu);
+ void Box64EC_InternalMapEnter(void);
++void Box64EC_InitHostMemory(HMODULE ntdll);
++#ifdef BOX64_JIT_DUALMAP
++int Box64EC_HasDualMappedJit(void);
++#endif
+ void Box64EC_InternalMapLeave(void);
+ void Box64EC_SyncImageProtection(void* image);
+ void Box64EC_RegisterVolatileMetadata(void* image, int relocated);
+diff --git a/wine/include/wine/winios.h b/wine/include/wine/winios.h
+new file mode 100644
+index 0000000..1ab9182
+--- /dev/null
++++ b/wine/include/wine/winios.h
+@@ -0,0 +1,50 @@
++// SPDX-License-Identifier: MIT
++/*
++ * WiniOS ntdll exports used by box64ec.dll (the WiniOS Wine port provides them:
++ * vendor/wine, branch winios/ios-build; implemented in ntdll's Unix side on top of
++ * the app's wi_jit API, App/Runtime/wi_jit.h). Full contract: WiniOS
++ * docs/m2/box64ec-port.md, "ntdll export contract".
++ *
++ * box64ec resolves them at ProcessInit with RtlFindExportedRoutineByName, so the
++ * same DLL still loads on a Wine without them (it then falls back to RWX
++ * NtAllocateVirtualMemoryEx(MEM_EXTENDED_PARAMETER_EC_CODE) chunks and 4 KB pages).
++ */
++#ifndef __WINE_WINIOS_H
++#define __WINE_WINIOS_H
++
++#include <windef.h>
++#include <winternl.h>
++
++/*
++ * Allocate dynarec code memory, dual-mapped (W^X):
++ *   *rx: executable, never writable; *rw: writable, never executable; same pages.
++ * Contract:
++ *  - size > 0; rounded up by ntdll to the host page size. *rx and *rw are host-page
++ *    aligned, *rx + size <= 0x1000000000 (64 GB, StikDebug's address encoding).
++ *  - rw - rx is the same constant for every allocation of the process.
++ *  - Contents are zero-filled. The pages are already prepared by the debugger, i.e.
++ *    code written through rw runs at rx after an icache flush of the rx range.
++ *  - rx is a committed MEM_PRIVATE view with PAGE_EXECUTE_READ (NtQueryVirtualMemory
++ *    reports it), marked as ARM64EC code in the PEB EC code bitmap (as
++ *    MEM_EXTENDED_PARAMETER_EC_CODE does), and faults at rx PCs are dispatched like
++ *    faults in native ARM64EC code. RtlAddGrowableFunctionTable works for rx ranges.
++ *  - rw is never handed out by NtAllocateVirtualMemory/NtMapViewOfSection, is not EC
++ *    code and never executable.
++ *  - No Notify* emulator callbacks are made for these allocations. Thread safe.
++ *  - Returns STATUS_SUCCESS, STATUS_NO_MEMORY (code cache exhausted or above the 64 GB
++ *    limit), or STATUS_DYNAMIC_CODE_BLOCKED (JIT unavailable: no debugger / detached
++ *    before priming). On failure *rx and *rw are NULL.
++ */
++NTSTATUS WINAPI __wine_winios_jit_alloc(SIZE_T size, void** rx, void** rw);
++
++/* Release a whole allocation by its rx address (both views). */
++NTSTATUS WINAPI __wine_winios_jit_free(void* rx);
++
++/* Host (MMU) page size: 16384 on iOS. Windows code still sees 4 KB pages. */
++ULONG WINAPI __wine_winios_host_page_size(void);
++
++typedef NTSTATUS(WINAPI* winios_jit_alloc_t)(SIZE_T, void**, void**);
++typedef NTSTATUS(WINAPI* winios_jit_free_t)(void*);
++typedef ULONG(WINAPI* winios_host_page_size_t)(void);
++
++#endif /* __WINE_WINIOS_H */
+diff --git a/wine/ntdll.def b/wine/ntdll.def
+index ef76c99..01ad842 100644
+--- a/wine/ntdll.def
++++ b/wine/ntdll.def
+@@ -1375,4 +1375,8 @@ EXPORTS
+   wine_get_build_id @1369
+   wine_get_host_version @1370
+   wine_nt_to_unix_file_name @1371
+-  wine_unix_to_nt_file_name @1372
+\ No newline at end of file
++  wine_unix_to_nt_file_name @1372
++; WiniOS extensions (vendor/wine branch winios/ios-build), see wine/include/wine/winios.h
++  __wine_winios_jit_alloc
++  __wine_winios_jit_free
++  __wine_winios_host_page_size
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,38 @@
+From 665e0a517bdfafff5eb47dd9cce8696fb4fe14fd Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 14:51:26 +1100
+Subject: [PATCH 02/16] ntdll: Define FIODTYPE device types and VLNK when
+ <sys/conf.h> is missing (iOS).
+
+The iOS SDK has neither <sys/conf.h> nor <sys/vnode.h>. Provide the stable
+xnu values for D_TAPE/D_DISK/D_TTY and VLNK.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/file.c | 10 ++++++++++
+ 1 file changed, 10 insertions(+)
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 5cd675c..eda8fe3 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -90,6 +90,16 @@
+ #ifdef HAVE_SYS_CONF_H
+ #include <sys/conf.h>
+ #endif
++#if defined(__APPLE__) && !defined(HAVE_SYS_CONF_H)
++/* The iOS SDK lacks <sys/conf.h> and <sys/vnode.h>; these are stable xnu ABI values
++ * (bsd/sys/conf.h d_type for FIODTYPE, bsd/sys/vnode.h enum vtype). */
++#define D_TAPE 1
++#define D_DISK 2
++#define D_TTY  3
++#ifndef VLNK
++#define VLNK   5
++#endif
++#endif
+ #ifdef HAVE_SYS_MOUNT_H
+ #include <sys/mount.h>
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

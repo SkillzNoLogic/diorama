@@ -1,0 +1,90 @@
+From a83384e65818eee3af6ac2286acc81cf4998d147 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 14:56:10 +1100
+Subject: [PATCH 08/16] include: Don't keep the TEB in x18 on WiniOS.
+
+iOS zeroes x18 on every kernel entry (syscalls, preemption, sigreturn), so
+Windows' "x18 = TEB" convention can't work there. With __WINIOS__,
+NtCurrentTeb() on aarch64/arm64ec reads the TEB from pthread TSD slot
+WINIOS_TEB_TSD_SLOT through TPIDRRO_EL0 (3 instructions, CSE-able).
+
+Slot 6 is used: xnu's libsyscall/os/tsd.h reserves it "for Windows/WINE
+compatibility"; libpthread never hands it out (pthread_key_create starts
+at 256, pthread_key_init_np only accepts 10..255) and leaves it NULL in
+every new thread.
+
+Also add __ASM_GET_TEB()/__ASM_TEB() helpers to wine/asm.h for assembly
+that needs the TEB; they expand to plain x18 uses without __WINIOS__.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/wine/asm.h | 15 +++++++++++++++
+ include/winnt.h    | 19 +++++++++++++++++++
+ 2 files changed, 34 insertions(+)
+
+diff --git a/include/wine/asm.h b/include/wine/asm.h
+index 3cb2125..172a729 100644
+--- a/include/wine/asm.h
++++ b/include/wine/asm.h
+@@ -33,6 +33,21 @@
+ # define __ASM_LOCAL_LABEL(label) ".L" label
+ #endif
+ 
++/* aarch64/arm64ec: __ASM_GET_TEB(reg) loads the current TEB into reg and __ASM_TEB(reg)
++ * names the register holding it. Normally the TEB is in x18; on WiniOS (iOS zeroes x18
++ * on every kernel entry) it is read from pthread TSD slot WINIOS_TEB_TSD_SLOT, see winnt.h. */
++#ifdef __WINIOS__
++# define __ASM_WINIOS_STR2(x) #x
++# define __ASM_WINIOS_STR(x) __ASM_WINIOS_STR2(x)
++# define __ASM_GET_TEB(reg) "mrs " reg ", tpidrro_el0\n\t" \
++                            "and " reg ", " reg ", #~7\n\t" \
++                            "ldr " reg ", [" reg ", #" __ASM_WINIOS_STR(WINIOS_TEB_TSD_SLOT) "*8]\n\t"
++# define __ASM_TEB(reg) reg
++#else
++# define __ASM_GET_TEB(reg) ""
++# define __ASM_TEB(reg) "x18"
++#endif
++
+ #if defined(__GCC_HAVE_DWARF2_CFI_ASM) || ((defined(__APPLE__) || defined(__clang__)) && defined(__GNUC__) && !defined(__SEH__))
+ # define __ASM_CFI(str) str
+ #else
+diff --git a/include/winnt.h b/include/winnt.h
+index 624a87b..fb1ea47 100644
+--- a/include/winnt.h
++++ b/include/winnt.h
+@@ -3193,6 +3193,16 @@ typedef struct _NT_TIB64
+ 
+ struct _TEB;
+ 
++#ifdef __WINIOS__
++/* WiniOS: iOS zeroes x18 on every kernel entry, so on aarch64/arm64ec it can't
++ * hold the TEB. The Unix side stores each thread's TEB in pthread TSD slot
++ * WINIOS_TEB_TSD_SLOT and PE code reads it through TPIDRRO_EL0 (the TSD base;
++ * the low 3 bits may hold the CPU number). Slot 6 is reserved by Apple's
++ * libsyscall (os/tsd.h) "for Windows/WINE compatibility": libpthread never hands
++ * it out and leaves it NULL. Must match shared/winios_teb.h in the WiniOS repo. */
++#define WINIOS_TEB_TSD_SLOT 6
++#endif
++
+ #ifdef WINE_UNIX_LIB
+ # ifdef __GNUC__
+ NTSYSAPI struct _TEB * WINAPI NtCurrentTeb(void) __attribute__((pure));
+@@ -3213,6 +3223,15 @@ static FORCEINLINE struct _TEB * WINAPI NtCurrentTeb(void)
+ {
+     return (struct _TEB *)__readfsdword( 0x18 );
+ }
++#elif (defined(__aarch64__) || defined(__arm64ec__)) && defined(__GNUC__) && defined(__WINIOS__)
++static FORCEINLINE struct _TEB * WINAPI NtCurrentTeb(void)
++{
++    struct _TEB *teb;
++    __asm__( "mrs %0, tpidrro_el0\n\t"
++             "and %0, %0, #~7\n\t"
++             "ldr %0, [%0, %1]" : "=r" (teb) : "i" (WINIOS_TEB_TSD_SLOT * 8) );
++    return teb;
++}
+ #elif (defined(__aarch64__) || defined(__arm64ec__)) && defined(__GNUC__)
+ register struct _TEB *__wine_current_teb __asm__("x18");
+ static FORCEINLINE struct _TEB * WINAPI NtCurrentTeb(void)
+-- 
+2.54.0 (Apple Git-157)
+

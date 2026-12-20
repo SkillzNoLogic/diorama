@@ -1,0 +1,217 @@
+From 4738ab85a33da8ed3abf84cd63c4b36fe50fbe17 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 15:13:15 +1100
+Subject: [PATCH 8/8] server: Never transfer the task port in-process; use
+ mach_task_self() directly.
+
+On iOS the task control port is immovable: sending mach_task_self() in
+a Mach message (as init_wineserver_port() does with handle 1) kills the
+process on the spot, as measured on an iPhone with iOS 27.0.1.
+
+The in-process server shares the client's task anyway, so it now sets
+process_port to mach_task_self() itself and only receives the message
+port from the client; ntdll no longer sends its task port in that mode.
+Likewise, thread ports are no longer extracted from the task with
+mach_port_extract_right(): in-process the client's unix_tid is already
+a valid thread port name in our own space, so get_thread_mach_port()
+returns it directly (thread signals, priorities, debug registers).
+mach_task_self() is never deallocated or task_suspend()ed.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/server.c |  4 +++-
+ server/mach.c            | 51 ++++++++++++++++++++++++++--------------
+ server/thread.c          |  8 ++-----
+ server/thread.h          |  4 ++++
+ 4 files changed, 43 insertions(+), 24 deletions(-)
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index bb8474b..7d3a12a 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1594,7 +1594,9 @@ send_ports:
+                                 MACH_MSG_TYPE_MAKE_SEND ) != KERN_SUCCESS)
+         fatal_error( "Error inserting rights\n" );
+ 
+-    send_mach_port( mach_task_self(), 1 );
++    /* the in-process server uses mach_task_self() itself; never send the task port there:
++     * it is immovable on iOS, and sending it kills the process */
++    if (!is_inproc_server()) send_mach_port( mach_task_self(), 1 );
+     send_mach_port( message_port, 2 );
+ }
+ 
+diff --git a/server/mach.c b/server/mach.c
+index b3a3004..002ddcb 100644
+--- a/server/mach.c
++++ b/server/mach.c
+@@ -336,10 +336,34 @@ void thread_clear_mach_ports( struct thread *thread )
+     }
+ }
+ 
++/* get a send right to the Mach port of a client thread, or MACH_PORT_NULL;
++ * release it with put_thread_mach_port() */
++mach_port_t get_thread_mach_port( struct thread *thread )
++{
++    mach_port_t port, process_port = thread->process->process_port;
++    mach_msg_type_name_t type;
++
++    if (thread->unix_pid == -1 || !process_port) return MACH_PORT_NULL;
++    /* in-process the client thread port name (unix_tid) is valid in our own space;
++     * don't extract a new right for it: iOS thread control ports are immovable */
++    if (inproc_server) return thread->unix_tid;
++    if (mach_port_extract_right( process_port, thread->unix_tid, MACH_MSG_TYPE_COPY_SEND, &port, &type ))
++        return MACH_PORT_NULL;
++    return port;
++}
++
++void put_thread_mach_port( mach_port_t port )
++{
++    if (!inproc_server && MACH_PORT_VALID(port)) mach_port_deallocate( mach_task_self(), port );
++}
++
+ /* initialize the per-process tracing mechanism */
+ void init_process_tracing( struct process *process )
+ {
+-    process->process_port = thread_get_inflight_mach_port( current, 1 );
++    /* In-process the client task is our own task. The client must not send its task port:
++     * the iOS task control port is immovable and sending it kills the process. */
++    if (inproc_server) process->process_port = mach_task_self();
++    else process->process_port = thread_get_inflight_mach_port( current, 1 );
+     process->message_port = thread_get_inflight_mach_port( current, 2 );
+ 
+     /* On Mach thread priorities depend on having the process port available, so
+@@ -354,7 +378,8 @@ void finish_process_tracing( struct process *process )
+     process->audit_token = NULL;
+     if (process->process_port)
+     {
+-        mach_port_deallocate( mach_task_self(), process->process_port );
++        /* in-process we hold no extra reference on mach_task_self() */
++        if (!inproc_server) mach_port_deallocate( mach_task_self(), process->process_port );
+         process->process_port = 0;
+     }
+     if (process->message_port)
+@@ -375,7 +400,6 @@ void get_thread_context( struct thread *thread, struct context_data *context, un
+ #if defined(__i386__) || defined(__x86_64__)
+     x86_debug_state_t state;
+     mach_msg_type_number_t count = sizeof(state) / sizeof(int);
+-    mach_msg_type_name_t type;
+     mach_port_t port, process_port = thread->process->process_port;
+     kern_return_t ret;
+     unsigned long dr[8];
+@@ -391,9 +415,7 @@ void get_thread_context( struct thread *thread, struct context_data *context, un
+         return;
+     }
+ 
+-    if (thread->unix_pid == -1 || !process_port ||
+-        mach_port_extract_right( process_port, thread->unix_tid,
+-                                 MACH_MSG_TYPE_COPY_SEND, &port, &type ))
++    if (!process_port || !MACH_PORT_VALID(port = get_thread_mach_port( thread )))
+     {
+         set_error( STATUS_ACCESS_DENIED );
+         return;
+@@ -451,7 +473,7 @@ void get_thread_context( struct thread *thread, struct context_data *context, un
+     else
+         mach_set_error( ret );
+ done:
+-    mach_port_deallocate( mach_task_self(), port );
++    put_thread_mach_port( port );
+ #endif
+ }
+ 
+@@ -461,7 +483,6 @@ void set_thread_context( struct thread *thread, const struct context_data *conte
+ #if defined(__i386__) || defined(__x86_64__)
+     x86_debug_state_t state;
+     mach_msg_type_number_t count = sizeof(state) / sizeof(int);
+-    mach_msg_type_name_t type;
+     mach_port_t port, process_port = thread->process->process_port;
+     unsigned long dr[8];
+     kern_return_t ret;
+@@ -478,9 +499,7 @@ void set_thread_context( struct thread *thread, const struct context_data *conte
+         return;
+     }
+ 
+-    if (thread->unix_pid == -1 || !process_port ||
+-        mach_port_extract_right( process_port, thread->unix_tid,
+-                                 MACH_MSG_TYPE_COPY_SEND, &port, &type ))
++    if (!process_port || !MACH_PORT_VALID(port = get_thread_mach_port( thread )))
+     {
+         set_error( STATUS_ACCESS_DENIED );
+         return;
+@@ -550,7 +569,7 @@ void set_thread_context( struct thread *thread, const struct context_data *conte
+     if (ret)
+         mach_set_error( ret );
+ done:
+-    mach_port_deallocate( mach_task_self(), port );
++    put_thread_mach_port( port );
+ #endif
+ }
+ 
+@@ -563,14 +582,12 @@ int send_thread_signal( struct thread *thread, int sig )
+ 
+     if (thread->unix_pid != -1 && process_port)
+     {
+-        mach_msg_type_name_t type;
+-        mach_port_t port;
++        mach_port_t port = get_thread_mach_port( thread );
+ 
+-        if (!mach_port_extract_right( process_port, thread->unix_tid,
+-                                      MACH_MSG_TYPE_COPY_SEND, &port, &type ))
++        if (MACH_PORT_VALID(port))
+         {
+             ret = __pthread_kill( port, sig );
+-            mach_port_deallocate( mach_task_self(), port );
++            put_thread_mach_port( port );
+         }
+         else errno = ESRCH;
+ 
+diff --git a/server/thread.c b/server/thread.c
+index 861433f..e801066 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -240,8 +240,6 @@ static int get_mach_importance( int effective_priority )
+ 
+ static void apply_thread_priority( struct thread *thread )
+ {
+-    kern_return_t kr;
+-    mach_msg_type_name_t type;
+     int throughput_qos, latency_qos;
+     struct thread_extended_policy thread_extended_policy;
+     struct thread_precedence_policy thread_precedence_policy;
+@@ -249,9 +247,7 @@ static void apply_thread_priority( struct thread *thread )
+     int effective_priority = get_effective_thread_priority( thread );
+ 
+     if (!process_port) return;
+-    kr = mach_port_extract_right( process_port, thread->unix_tid,
+-                                  MACH_MSG_TYPE_COPY_SEND, &thread_port, &type );
+-    if (kr != KERN_SUCCESS) return;
++    if (!MACH_PORT_VALID(thread_port = get_thread_mach_port( thread ))) return;
+     /* effective priority 15 is for time-critical threads, so not compute-bound */
+     thread_extended_policy.timeshare = effective_priority > 14 ? 0 : 1;
+     thread_precedence_policy.importance = get_mach_importance( effective_priority );
+@@ -324,7 +320,7 @@ static void apply_thread_priority( struct thread *thread )
+                            (thread_policy_t)&thread_time_constraint_policy,
+                            THREAD_TIME_CONSTRAINT_POLICY_COUNT );
+     }
+-    mach_port_deallocate( mach_task_self(), thread_port );
++    put_thread_mach_port( thread_port );
+ }
+ 
+ #else
+diff --git a/server/thread.h b/server/thread.h
+index 9732824..83e9390 100644
+--- a/server/thread.h
++++ b/server/thread.h
+@@ -156,6 +156,10 @@ extern void init_thread_context( struct thread *thread );
+ extern void get_thread_context( struct thread *thread, struct context_data *context, unsigned int flags );
+ extern void set_thread_context( struct thread *thread, const struct context_data *context, unsigned int flags );
+ extern int send_thread_signal( struct thread *thread, int sig );
++#ifdef __APPLE__
++extern mach_port_t get_thread_mach_port( struct thread *thread );
++extern void put_thread_mach_port( mach_port_t port );
++#endif
+ 
+ extern unsigned int global_error;  /* global error code for when no thread is current */
+ 
+-- 
+2.54.0 (Apple Git-157)
+

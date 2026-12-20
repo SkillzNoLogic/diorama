@@ -1,0 +1,273 @@
+From 4e22dc6080c4e55a388bafc354849910c5d1dfcb Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 15:26:31 +1100
+Subject: [PATCH 2/6] ntdll: Move KUSER_SHARED_DATA to 0x7fffe0000 on iOS.
+
+iOS can't map anything below 4 GB, so the fixed Windows address
+0x7ffe0000 is unusable and ntdll exits while reserving it. Define the
+address once in the new wine/winios.h (WINE_USER_SHARED_DATA_ADDRESS:
+0x7_fffe_0000 on iOS, 0x7ffe0000 elsewhere; same low 32 bits) and use
+it in ntdll (PE and Unix), kernel32, kernelbase and win32u.
+
+On iOS virtual_init() reserves the 64 KB at that address before any
+other allocation and aborts if it can't, because the PE side has the
+address compiled in.
+
+x86-64 guest code that reads 0x7ffe0xxx directly (Wine's x64 syscall
+thunks, inlined GetTickCount, ...) has to be redirected by the
+emulator; wine/winios.h exports WINIOS_USD_GUEST_DELTA for that.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/kernel32/process.c   |  3 +-
+ dlls/kernel32/sync.c      |  3 +-
+ dlls/kernelbase/memory.c  |  3 +-
+ dlls/kernelbase/sync.c    |  3 +-
+ dlls/ntdll/thread.c       |  3 +-
+ dlls/ntdll/unix/virtual.c | 19 +++++++++++-
+ dlls/win32u/message.c     |  3 +-
+ include/Makefile.in       |  1 +
+ include/wine/winios.h     | 64 +++++++++++++++++++++++++++++++++++++++
+ 9 files changed, 95 insertions(+), 7 deletions(-)
+ create mode 100644 include/wine/winios.h
+
+diff --git a/dlls/kernel32/process.c b/dlls/kernel32/process.c
+index 9bbb18d..f61ffb3 100644
+--- a/dlls/kernel32/process.c
++++ b/dlls/kernel32/process.c
+@@ -36,10 +36,11 @@
+ #include "ddk/wdm.h"
+ #include "wine/asm.h"
+ #include "wine/debug.h"
++#include "wine/winios.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(process);
+ 
+-static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
++static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)WINE_USER_SHARED_DATA_ADDRESS;
+ 
+ typedef struct
+ {
+diff --git a/dlls/kernel32/sync.c b/dlls/kernel32/sync.c
+index f3ca404..0cbd5e3 100644
+--- a/dlls/kernel32/sync.c
++++ b/dlls/kernel32/sync.c
+@@ -39,10 +39,11 @@
+ #include "kernel_private.h"
+ 
+ #include "wine/debug.h"
++#include "wine/winios.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(sync);
+ 
+-static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
++static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)WINE_USER_SHARED_DATA_ADDRESS;
+ 
+ 
+ static void get_create_object_attributes( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nameW,
+diff --git a/dlls/kernelbase/memory.c b/dlls/kernelbase/memory.c
+index 2ce2dca..b594df9 100644
+--- a/dlls/kernelbase/memory.c
++++ b/dlls/kernelbase/memory.c
+@@ -35,12 +35,13 @@
+ #include "kernelbase.h"
+ #include "wine/exception.h"
+ #include "wine/debug.h"
++#include "wine/winios.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(heap);
+ WINE_DECLARE_DEBUG_CHANNEL(virtual);
+ WINE_DECLARE_DEBUG_CHANNEL(globalmem);
+ 
+-static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
++static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)WINE_USER_SHARED_DATA_ADDRESS;
+ 
+ static CRITICAL_SECTION memstatus_section;
+ static CRITICAL_SECTION_DEBUG critsect_debug =
+diff --git a/dlls/kernelbase/sync.c b/dlls/kernelbase/sync.c
+index 94f846e..0906038 100644
+--- a/dlls/kernelbase/sync.c
++++ b/dlls/kernelbase/sync.c
+@@ -36,10 +36,11 @@
+ #include "wine/asm.h"
+ #include "wine/exception.h"
+ #include "wine/debug.h"
++#include "wine/winios.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(sync);
+ 
+-static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
++static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)WINE_USER_SHARED_DATA_ADDRESS;
+ 
+ /* check if current version is NT or Win95 */
+ static inline BOOL is_version_nt(void)
+diff --git a/dlls/ntdll/thread.c b/dlls/ntdll/thread.c
+index 1c25c8f..b2046bd 100644
+--- a/dlls/ntdll/thread.c
++++ b/dlls/ntdll/thread.c
+@@ -29,13 +29,14 @@
+ #include "ntdll_misc.h"
+ #include "ddk/wdm.h"
+ #include "wine/exception.h"
++#include "wine/winios.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(thread);
+ WINE_DECLARE_DEBUG_CHANNEL(relay);
+ WINE_DECLARE_DEBUG_CHANNEL(pid);
+ WINE_DECLARE_DEBUG_CHANNEL(timestamp);
+ 
+-struct _KUSER_SHARED_DATA *user_shared_data = (void *)0x7ffe0000;
++struct _KUSER_SHARED_DATA *user_shared_data = (void *)WINE_USER_SHARED_DATA_ADDRESS;
+ 
+ struct debug_info
+ {
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 30b9f17..c3a9c2d 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -101,6 +101,7 @@
+ #include "wine/rbtree.h"
+ #include "unix_private.h"
+ #include "wine/debug.h"
++#include "wine/winios.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(virtual);
+ WINE_DECLARE_DEBUG_CHANNEL(module);
+@@ -202,7 +203,7 @@ static ULONG_PTR top_down_wow_offset;  /* offset for top-down randomization in w
+ static struct file_view *arm64ec_view;
+ 
+ ULONG_PTR user_space_wow_limit = 0;
+-struct _KUSER_SHARED_DATA *user_shared_data = (void *)0x7ffe0000;
++struct _KUSER_SHARED_DATA *user_shared_data = (void *)WINE_USER_SHARED_DATA_ADDRESS;
+ 
+ /* TEB allocation blocks */
+ static void *teb_block;
+@@ -3538,6 +3539,22 @@ void virtual_init(void)
+     if (high_range.start > host_addr_space_limit)
+         high_range.start = high_range.end = ROUND_ADDR( host_addr_space_limit, limit_4g - 1 );
+ 
++#ifdef __WINIOS__
++    /* Nothing below 4 GB can be mapped on iOS, so KUSER_SHARED_DATA lives at
++     * WINE_USER_SHARED_DATA_ADDRESS (see wine/winios.h). The PE side has the address
++     * compiled in, so reserve it before anything else can take it; no fallback. */
++    if (mem_area_state( find_mem_area( user_shared_data )) == AREA_FREE)
++    {
++        if (anon_mmap_tryfixed( user_shared_data, granularity_mask + 1, PROT_NONE, MAP_NORESERVE ) == MAP_FAILED)
++        {
++            ERR( "wine: cannot reserve KUSER_SHARED_DATA at %p: %s\n", user_shared_data, strerror(errno) );
++            exit(1);
++        }
++        set_mem_area_state( user_shared_data, granularity_mask + 1, AREA_RESERVED );
++    }
++    TRACE( "KUSER_SHARED_DATA at %p\n", user_shared_data );
++#endif
++
+ #ifdef _WIN64
+     pages_vprot_size = ((size_t)host_addr_space_limit >> page_shift >> pages_vprot_shift) + 1;
+     pages_vprot = calloc( pages_vprot_size, sizeof(*pages_vprot) );
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index f974ccb..021ac69 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -36,6 +36,7 @@
+ #include "dde.h"
+ #include "immdev.h"
+ #include "wine/debug.h"
++#include "wine/winios.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(msg);
+ WINE_DECLARE_DEBUG_CHANNEL(key);
+@@ -45,7 +46,7 @@ WINE_DECLARE_DEBUG_CHANNEL(relay);
+ #define QS_HARDWARE     0x40000000
+ #define QS_INTERNAL     (QS_DRIVER | QS_HARDWARE)
+ 
+-static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
++static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)WINE_USER_SHARED_DATA_ADDRESS;
+ 
+ static LONG atomic_load_long( const volatile LONG *ptr )
+ {
+diff --git a/include/Makefile.in b/include/Makefile.in
+index 80782b3..753d2c8 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1161,6 +1161,7 @@ SOURCES = \
+ 	wine/winedmo.h \
+ 	wine/winedxgi.idl \
+ 	wine/wingdi16.h \
++	wine/winios.h \
+ 	wine/winios_host.h \
+ 	wine/winnet16.h \
+ 	wine/winuser16.h \
+diff --git a/include/wine/winios.h b/include/wine/winios.h
+new file mode 100644
+index 0000000..53b56ff
+--- /dev/null
++++ b/include/wine/winios.h
+@@ -0,0 +1,64 @@
++/*
++ * WiniOS definitions shared by Wine's PE and Unix code and by box64ec.dll
++ *
++ * Copyright 2026 WiniOS project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef __WINE_WINE_WINIOS_H
++#define __WINE_WINE_WINIOS_H
++
++/*
++ * KUSER_SHARED_DATA.
++ *
++ * Windows maps it at 0x7ffe0000, but iOS can't map anything below 4 GB, so on
++ * iOS Wine maps it at 0x7_fffe_0000 (the Windows address + 0x7_8000_0000; same
++ * low 32 bits, 64 KB aligned, below the 64 GB the JIT protocol can address).
++ * Wine's own code uses WINE_USER_SHARED_DATA_ADDRESS. x86-64 guest code that
++ * reads the Windows address directly must be redirected by the emulator
++ * (box64ec): guest [WINIOS_USD_WINDOWS_ADDRESS, +WINIOS_USD_SIZE) ->
++ * + WINIOS_USD_GUEST_DELTA.
++ */
++#define WINIOS_USD_WINDOWS_ADDRESS 0x7ffe0000ull
++#define WINIOS_USD_ADDRESS         0x7fffe0000ull
++#define WINIOS_USD_GUEST_DELTA     (WINIOS_USD_ADDRESS - WINIOS_USD_WINDOWS_ADDRESS)  /* 0x780000000 */
++#define WINIOS_USD_SIZE            0x1000
++
++#ifdef __WINIOS__
++#define WINE_USER_SHARED_DATA_ADDRESS ((ULONG_PTR)WINIOS_USD_ADDRESS)
++#else
++#define WINE_USER_SHARED_DATA_ADDRESS ((ULONG_PTR)WINIOS_USD_WINDOWS_ADDRESS)
++#endif
++
++#ifndef WINE_UNIX_LIB
++
++/*
++ * ntdll.dll exports used by box64ec.dll (Box64 copy: wine/include/wine/winios.h).
++ * Contract: WiniOS docs/m2/box64ec-port.md §3 and docs/m2/ntdll-integration.md.
++ * They exist in every build; without the app's JIT hooks (non-iOS Wine, or no
++ * debugger) __wine_winios_jit_alloc returns STATUS_DYNAMIC_CODE_BLOCKED.
++ */
++NTSTATUS WINAPI __wine_winios_jit_alloc( SIZE_T size, void **rx, void **rw );
++NTSTATUS WINAPI __wine_winios_jit_free( void *rx );
++ULONG    WINAPI __wine_winios_host_page_size(void);
++
++typedef NTSTATUS (WINAPI *winios_jit_alloc_t)( SIZE_T, void **, void ** );
++typedef NTSTATUS (WINAPI *winios_jit_free_t)( void * );
++typedef ULONG    (WINAPI *winios_host_page_size_t)(void);
++
++#endif /* WINE_UNIX_LIB */
++
++#endif /* __WINE_WINE_WINIOS_H */
+-- 
+2.54.0 (Apple Git-157)
+

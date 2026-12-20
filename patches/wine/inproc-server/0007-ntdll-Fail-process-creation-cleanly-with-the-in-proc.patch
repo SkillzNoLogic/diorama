@@ -1,0 +1,53 @@
+From 58220505e29b23c58cd06c816300fd8383e62ba0 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 15:06:19 +1100
+Subject: [PATCH 7/8] ntdll: Fail process creation cleanly with the in-process
+ wineserver.
+
+Creating a Windows process needs a new address space, which requires
+fork/exec (unavailable on iOS). Until processes can be hosted
+in-process, make NtCreateUserProcess() and __wine_unix_spawnvp()
+return STATUS_NOT_SUPPORTED with an error message instead of trying
+to fork.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/process.c | 15 +++++++++++++++
+ 1 file changed, 15 insertions(+)
+
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index 1d10948..a1e129d 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -472,6 +472,12 @@ NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
+     pid_t pid, wret;
+     int fd[2], status, err;
+ 
++    if (is_inproc_server())
++    {
++        ERR( "cannot spawn %s: not supported with the in-process wineserver\n", debugstr_a( argv[0] ));
++        return STATUS_NOT_SUPPORTED;
++    }
++
+ #ifdef HAVE_PIPE2
+     if (pipe2( fd, O_CLOEXEC ) == -1)
+ #endif
+@@ -708,6 +714,15 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
+     data_size_t handles_size, jobs_size;
+     obj_handle_t *handles, *jobs;
+ 
++    if (is_inproc_server())
++    {
++        /* a new process would need its own address space (or ntdll re-initialization):
++         * not supported yet with the in-process server */
++        ERR( "cannot create process %s: not supported with the in-process wineserver\n",
++             debugstr_us( &params->ImagePathName ));
++        return STATUS_NOT_SUPPORTED;
++    }
++
+     if (thread_flags & THREAD_CREATE_FLAGS_HIDE_FROM_DEBUGGER)
+     {
+         WARN( "Invalid thread flags %#x.\n", thread_flags );
+-- 
+2.54.0 (Apple Git-157)
+

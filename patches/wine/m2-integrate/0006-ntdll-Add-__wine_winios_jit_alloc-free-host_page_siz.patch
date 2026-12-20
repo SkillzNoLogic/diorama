@@ -1,0 +1,323 @@
+From b2c20c11e610073a805947da269e140cd8e65b05 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 15:36:17 +1100
+Subject: [PATCH 6/6] ntdll: Add __wine_winios_jit_alloc/free/host_page_size
+ for box64ec.
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+box64ec.dll needs dual-mapped dynarec memory that is already prepared
+by the debugger (WiniOS docs/m2/box64ec-port.md §3). The new ntdll
+exports hand out blocks of the app's pre-primed JIT pool through the
+host hooks: the rw - rx delta is checked to be constant, the memory is
+zero-filled through rw and flushed, rx must be below 64 GB, and rx is
+registered as a committed PAGE_EXECUTE_READ private view that is marked
+as ARM64EC code in the PEB EC bitmap. The view can't be freed,
+re-protected or unmapped through the Nt* APIs and its memory is never
+unmapped by ntdll. Without a jit_alloc hook, or when the app reports no
+JIT, the call fails with STATUS_DYNAMIC_CODE_BLOCKED, which switches
+box64ec to its interpreter.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/ntdll/loader.c            |  39 ++++++++++++
+ dlls/ntdll/ntdll.spec          |   5 ++
+ dlls/ntdll/unix/loader.c       |   7 +++
+ dlls/ntdll/unix/unix_private.h |   3 +
+ dlls/ntdll/unix/virtual.c      | 112 ++++++++++++++++++++++++++++++++-
+ dlls/ntdll/unixlib.h           |  15 +++++
+ 6 files changed, 180 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index d0c2145..187e19f 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -36,6 +36,7 @@
+ #include "ntdll_misc.h"
+ #include "ddk/ntddk.h"
+ #include "ddk/wdm.h"
++#include "wine/winios.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(module);
+ WINE_DECLARE_DEBUG_CHANNEL(relay);
+@@ -3415,6 +3416,44 @@ NTSTATUS WINAPI __wine_unix_spawnvp( char * const argv[], int wait )
+ }
+ 
+ 
++/***********************************************************************
++ *           __wine_winios_jit_alloc   (NTDLL.@)
++ *
++ * WiniOS: dual-mapped code memory for box64ec's dynarec, from the app's
++ * pre-primed JIT pool. See wine/winios.h.
++ */
++NTSTATUS WINAPI __wine_winios_jit_alloc( SIZE_T size, void **rx, void **rw )
++{
++    struct winios_jit_alloc_params params = { size, rx, rw };
++
++    return WINE_UNIX_CALL( unix_winios_jit_alloc, &params );
++}
++
++
++/***********************************************************************
++ *           __wine_winios_jit_free   (NTDLL.@)
++ */
++NTSTATUS WINAPI __wine_winios_jit_free( void *rx )
++{
++    struct winios_jit_free_params params = { rx };
++
++    return WINE_UNIX_CALL( unix_winios_jit_free, &params );
++}
++
++
++/***********************************************************************
++ *           __wine_winios_host_page_size   (NTDLL.@)
++ */
++ULONG WINAPI __wine_winios_host_page_size(void)
++{
++    static ULONG host_page_size;
++
++    if (!host_page_size && WINE_UNIX_CALL( unix_winios_host_page_size, &host_page_size ))
++        return page_size;
++    return host_page_size;
++}
++
++
+ /***********************************************************************
+  *           wine_server_call
+  */
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index 14608fd..ebe3a00 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1772,6 +1772,11 @@
+ 
+ # Unix interface
+ @ stdcall __wine_unix_spawnvp(long ptr)
++
++# WiniOS: JIT pool for box64ec (wine/winios.h)
++@ stdcall -arch=win64 __wine_winios_jit_alloc(long ptr ptr)
++@ stdcall -arch=win64 __wine_winios_jit_free(ptr)
++@ stdcall -arch=win64 __wine_winios_host_page_size()
+ @ stdcall __wine_ctrl_routine(ptr)
+ @ extern -private __wine_syscall_dispatcher
+ @ extern -private __wine_unix_call_dispatcher
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 22e02dc..b0f514f 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -1011,6 +1011,9 @@ static const unixlib_entry_t unix_call_funcs[] =
+     unixcall_wine_server_handle_to_fd,
+     unixcall_wine_spawnvp,
+     system_time_precise,
++    winios_jit_alloc,
++    winios_jit_free,
++    winios_host_page_size,
+ };
+ 
+ 
+@@ -1018,6 +1021,7 @@ static const unixlib_entry_t unix_call_funcs[] =
+ 
+ static NTSTATUS wow64_load_so_dll( void *args ) { return STATUS_INVALID_IMAGE_FORMAT; }
+ static NTSTATUS wow64_unwind_builtin_dll( void *args ) { return STATUS_UNSUCCESSFUL; }
++static NTSTATUS wow64_winios_unsupported( void *args ) { return STATUS_NOT_SUPPORTED; }
+ 
+ const unixlib_entry_t unix_call_wow64_funcs[] =
+ {
+@@ -1029,6 +1033,9 @@ const unixlib_entry_t unix_call_wow64_funcs[] =
+     wow64_wine_server_handle_to_fd,
+     wow64_wine_spawnvp,
+     system_time_precise,
++    wow64_winios_unsupported,
++    wow64_winios_unsupported,
++    wow64_winios_unsupported,
+ };
+ 
+ #endif  /* _WIN64 */
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 30a6e65..af74382 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -323,6 +323,9 @@ extern void winios_exec_remove( void *start, void *end );
+ extern void *winios_prime( void *addr, size_t size, const char *what );
+ extern void winios_prime_done( void *addr, size_t size );
+ extern BOOL winios_unprime( void *addr, size_t size, int unix_prot );
++extern NTSTATUS winios_jit_alloc( void *args );
++extern NTSTATUS winios_jit_free( void *args );
++extern NTSTATUS winios_host_page_size( void *args );
+ extern ULONG_PTR get_system_affinity_mask(void);
+ extern UINT_PTR get_host_page_size(void);
+ extern void virtual_get_system_info( SYSTEM_BASIC_INFORMATION *info, BOOL wow64 );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 2f74367..1c729a3 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -1625,7 +1625,8 @@ static void unregister_view( struct file_view *view )
+  */
+ static void delete_view( struct file_view *view ) /* [in] View */
+ {
+-    if (!(view->protect & VPROT_SYSTEM)) unmap_area( view->base, view->size );
++    /* the JIT pool's memory belongs to the app (winios_jit_free) */
++    if (!(view->protect & (VPROT_SYSTEM | VPROT_JIT_POOL))) unmap_area( view->base, view->size );
+     reset_page_vprot( view->base, view->size );
+     if (view->protect & VPROT_ARM64EC) clear_arm64ec_range( view->base, view->size );
+     unregister_view( view );
+@@ -5665,6 +5666,114 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+ }
+ 
+ 
++/***********************************************************************
++ *           JIT pool exports for box64ec (WiniOS)
++ *
++ * __wine_winios_jit_alloc/free/host_page_size in ntdll.dll call these. The
++ * memory comes from the app's pre-primed code cache (host hooks); ntdll only
++ * registers the rx side as a view so that Windows code (NtQueryVirtualMemory,
++ * unwinding, the ARM64EC code map) sees it. Contract: WiniOS docs/m2/box64ec-port.md §3.
++ */
++static ULONG_PTR winios_jit_delta;  /* rw - rx, the same for every block */
++
++NTSTATUS winios_jit_alloc( void *args )
++{
++    const struct winios_jit_alloc_params *params = args;
++    const struct winios_host_hooks *hooks = winios_get_hooks();
++    struct file_view *view;
++    void *rx = NULL, *rw = NULL;
++    sigset_t sigset;
++    NTSTATUS status;
++    SIZE_T size;
++    int ret;
++
++    *params->rx = *params->rw = NULL;
++    if (!params->size) return STATUS_INVALID_PARAMETER;
++    if (!hooks || !hooks->jit_alloc) return STATUS_DYNAMIC_CODE_BLOCKED;
++    size = ROUND_SIZE( 0, params->size, host_page_mask );
++    if (size < params->size) return STATUS_NO_MEMORY;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++
++    ret = hooks->jit_alloc( size, host_page_size, &rx, &rw );
++    if (ret == WINIOS_JIT_UNAVAILABLE) status = STATUS_DYNAMIC_CODE_BLOCKED;
++    else if (ret != WINIOS_JIT_OK || !rx || !rw) status = STATUS_NO_MEMORY;
++    else if ((((UINT_PTR)rx | (UINT_PTR)rw) & host_page_mask) || (UINT_PTR)rx + size > WINIOS_JIT_LIMIT)
++    {
++        winios_log( WINIOS_LOG_ERROR, "jit_alloc returned an unusable block rx %p rw %p size %#zx", rx, rw, size );
++        status = STATUS_NO_MEMORY;
++    }
++    else if (winios_jit_delta && (ULONG_PTR)rw - (ULONG_PTR)rx != winios_jit_delta)
++    {
++        winios_log( WINIOS_LOG_ERROR, "jit_alloc: rw - rx changed from %#lx to %#lx", winios_jit_delta,
++                    (ULONG_PTR)rw - (ULONG_PTR)rx );
++        status = STATUS_NO_MEMORY;
++    }
++    else if (find_view_range( rx, size ))
++    {
++        winios_log( WINIOS_LOG_ERROR, "jit_alloc: block %p-%p overlaps a Wine view", rx, (char *)rx + size );
++        status = STATUS_NO_MEMORY;
++    }
++    else status = create_view( &view, rx, size, VPROT_READ | VPROT_EXEC | VPROT_COMMITTED |
++                               VPROT_JIT_POOL | VPROT_NATIVE_CODE );
++
++    if (!status)
++    {
++        winios_jit_delta = (ULONG_PTR)rw - (ULONG_PTR)rx;
++#ifdef __aarch64__
++        if (is_arm64ec())
++        {
++            if (!arm64ec_view) alloc_arm64ec_map();
++            commit_arm64ec_map( view );
++            set_arm64ec_range( rx, size );
++        }
++#endif
++        memset( rw, 0, size );
++        hooks->jit_flush( rx, size );
++        TRACE( "%p-%p (rw %p)\n", rx, (char *)rx + size, rw );
++    }
++    else if (ret == WINIOS_JIT_OK && rx) hooks->jit_free( rx, rw, size );
++
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++
++    if (!status)
++    {
++        *params->rx = rx;
++        *params->rw = rw;
++    }
++    return status;
++}
++
++NTSTATUS winios_jit_free( void *args )
++{
++    const struct winios_jit_free_params *params = args;
++    const struct winios_host_hooks *hooks = winios_get_hooks();
++    struct file_view *view;
++    sigset_t sigset;
++    NTSTATUS status = STATUS_SUCCESS;
++
++    if (!hooks || !hooks->jit_free) return STATUS_INVALID_PARAMETER;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if (!(view = find_view( params->rx, 0 )) || view->base != params->rx || !(view->protect & VPROT_JIT_POOL))
++        status = STATUS_INVALID_PARAMETER;
++    else
++    {
++        size_t size = view->size;
++        delete_view( view );  /* doesn't unmap: the pool is the app's */
++        hooks->jit_free( params->rx, (char *)params->rx + winios_jit_delta, size );
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return status;
++}
++
++NTSTATUS winios_host_page_size( void *args )
++{
++    *(ULONG *)args = host_page_size;
++    return STATUS_SUCCESS;
++}
++
++
+ /***********************************************************************
+  *             NtAllocateVirtualMemory   (NTDLL.@)
+  *             ZwAllocateVirtualMemory   (NTDLL.@)
+@@ -5921,6 +6030,7 @@ NTSTATUS WINAPI NtFreeVirtualMemory( HANDLE process, PVOID *addr_ptr, SIZE_T *si
+     }
+     else if (!(view = find_view( base, 0 ))) status = STATUS_MEMORY_NOT_ALLOCATED;
+     else if (!is_view_valloc( view )) status = STATUS_INVALID_PARAMETER;
++    else if (view->protect & VPROT_JIT_POOL) status = STATUS_INVALID_PARAMETER;  /* __wine_winios_jit_free */
+     else if (!size && base != view->base) status = STATUS_FREE_VM_NOT_AT_BASE;
+     else if ((char *)view->base + view->size - base < size && !(type & MEM_COALESCE_PLACEHOLDERS))
+              status = STATUS_UNABLE_TO_FREE_VM;
+diff --git a/dlls/ntdll/unixlib.h b/dlls/ntdll/unixlib.h
+index 9cb4443..95278cb 100644
+--- a/dlls/ntdll/unixlib.h
++++ b/dlls/ntdll/unixlib.h
+@@ -66,6 +66,18 @@ struct unwind_builtin_dll_params
+     CONTEXT                    *context;
+ };
+ 
++struct winios_jit_alloc_params
++{
++    SIZE_T  size;
++    void  **rx;
++    void  **rw;
++};
++
++struct winios_jit_free_params
++{
++    void   *rx;
++};
++
+ enum ntdll_unix_funcs
+ {
+     unix_load_so_dll,
+@@ -76,6 +88,9 @@ enum ntdll_unix_funcs
+     unix_wine_server_handle_to_fd,
+     unix_wine_spawnvp,
+     unix_system_time_precise,
++    unix_winios_jit_alloc,
++    unix_winios_jit_free,
++    unix_winios_host_page_size,
+ };
+ 
+ extern unixlib_handle_t __wine_unixlib_handle;
+-- 
+2.54.0 (Apple Git-157)
+

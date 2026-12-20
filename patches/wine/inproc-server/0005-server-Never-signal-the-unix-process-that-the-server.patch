@@ -1,0 +1,63 @@
+From 512b4e1004883e68a2b39edca97e1130dbeb673a Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 15:06:19 +1100
+Subject: [PATCH 5/8] server: Never signal the unix process that the server
+ itself runs in.
+
+When a process is killed, process_sigkill() polls kill(unix_pid, 0)
+and eventually sends SIGKILL to the client's unix pid. With the
+in-process server every Windows process has the host app's pid, so
+this would kill the app (and the server). The Windows threads have
+already been sent SIGQUIT individually by kill_thread() at that point,
+so for our own pid simply consider the process dead right away.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ server/process.c | 18 +++++++++++++++++-
+ 1 file changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/server/process.c b/server/process.c
+index 130cb66..28afcb5 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -558,12 +558,28 @@ static void process_died( struct process *process )
+     if (!--running_processes && shutdown_stage) close_master_socket( 0 );
+ }
+ 
++/* check whether a unix pid is the one we are running in (always the case for
++ * clients of the in-process server): it must never be signalled */
++static inline int is_own_unix_pid( pid_t pid )
++{
++    return pid == getpid();
++}
++
+ /* callback for process sigkill timeout */
+ static void process_sigkill( void *private )
+ {
+     struct process *process = private;
+     int signal = 0;
+ 
++    if (is_own_unix_pid( process->unix_pid ))
++    {
++        /* the Windows process lives in our own unix process: its threads have already
++         * been sent SIGQUIT by kill_thread(), and there is nothing else to kill */
++        process->sigkill_timeout = NULL;
++        process_died( process );
++        return;
++    }
++
+     process->sigkill_delay *= 2;
+     if (process->sigkill_delay >= TICKS_PER_SEC / 2)
+         signal = SIGKILL;
+@@ -582,7 +598,7 @@ static void process_sigkill( void *private )
+ static void start_sigkill_timer( struct process *process )
+ {
+     grab_object( process );
+-    if (process->unix_pid != -1)
++    if (process->unix_pid != -1 && !is_own_unix_pid( process->unix_pid ))
+         process->sigkill_timeout = add_timeout_user( -process->sigkill_delay, process_sigkill, process );
+     else
+         process_died( process );
+-- 
+2.54.0 (Apple Git-157)
+

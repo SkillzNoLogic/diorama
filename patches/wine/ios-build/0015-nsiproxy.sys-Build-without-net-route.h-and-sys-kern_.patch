@@ -1,0 +1,95 @@
+From 983b495f3850450d61d33a538f9f96696c652e6a Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 14:58:29 +1100
+Subject: [PATCH 15/16] nsiproxy.sys: Build without <net/route.h> and
+ <sys/kern_event.h> (iOS).
+
+The iOS SDK has neither header. Only use the routing-socket ARP/route
+table code when <net/route.h> exists, provide the stable RTM_IFINFO and
+RTA_IFP values for the interface list, and skip the kernel-event based
+change notifications on iOS.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/nsiproxy.sys/ip.c   |  4 ++--
+ dlls/nsiproxy.sys/ndis.c | 10 ++++++++++
+ dlls/nsiproxy.sys/nsi.c  |  6 +++---
+ 3 files changed, 15 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/nsiproxy.sys/ip.c b/dlls/nsiproxy.sys/ip.c
+index 6c4d580..bc90252 100644
+--- a/dlls/nsiproxy.sys/ip.c
++++ b/dlls/nsiproxy.sys/ip.c
+@@ -1318,7 +1318,7 @@ static NTSTATUS ipv4_neighbour_enumerate_all( void *key_data, UINT key_size, voi
+         }
+         fclose( fp );
+     }
+-#elif defined(HAVE_SYS_SYSCTL_H)
++#elif defined(HAVE_SYS_SYSCTL_H) && defined(HAVE_NET_ROUTE_H)
+     {
+         int mib[] = { CTL_NET, PF_ROUTE, 0, AF_INET, NET_RT_FLAGS, RTF_LLINFO }, sinarp_len;
+         size_t needed;
+@@ -1583,7 +1583,7 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void
+         }
+         fclose( fp );
+     }
+-#elif defined(HAVE_SYS_SYSCTL_H) && defined(NET_RT_DUMP)
++#elif defined(HAVE_SYS_SYSCTL_H) && defined(HAVE_NET_ROUTE_H) && defined(NET_RT_DUMP)
+     {
+         int mib[6] = { CTL_NET, PF_ROUTE, 0, PF_INET, NET_RT_DUMP, 0 };
+         size_t needed;
+diff --git a/dlls/nsiproxy.sys/ndis.c b/dlls/nsiproxy.sys/ndis.c
+index 5dde172..3a7b239 100644
+--- a/dlls/nsiproxy.sys/ndis.c
++++ b/dlls/nsiproxy.sys/ndis.c
+@@ -63,6 +63,16 @@
+ #include <net/if_types.h>
+ #endif
+ 
++#if defined(__APPLE__) && !defined(HAVE_NET_ROUTE_H)
++/* the iOS SDK has no <net/route.h>; these are stable xnu ABI values */
++#ifndef RTM_IFINFO
++#define RTM_IFINFO 0xe
++#endif
++#ifndef RTA_IFP
++#define RTA_IFP 0x10
++#endif
++#endif
++
+ #ifdef HAVE_LINUX_WIRELESS_H
+ #include <linux/wireless.h>
+ #endif
+diff --git a/dlls/nsiproxy.sys/nsi.c b/dlls/nsiproxy.sys/nsi.c
+index 09ced8f..a2de723 100644
+--- a/dlls/nsiproxy.sys/nsi.c
++++ b/dlls/nsiproxy.sys/nsi.c
+@@ -31,7 +31,7 @@
+ #ifdef HAVE_LINUX_RTNETLINK_H
+ #include <linux/rtnetlink.h>
+ #endif
+-#ifdef __APPLE__
++#if defined(__APPLE__) && !defined(__WINIOS__)  /* no <sys/kern_event.h> in the iOS SDK */
+ #include <sys/ioctl.h>
+ #include <sys/kern_event.h>
+ #endif
+@@ -159,7 +159,7 @@ static NTSTATUS unix_nsi_get_parameter_ex( void *args )
+     return nsi_get_parameter_ex( params );
+ }
+ 
+-#if defined(HAVE_LINUX_RTNETLINK_H) || defined(__APPLE__)
++#if defined(HAVE_LINUX_RTNETLINK_H) || (defined(__APPLE__) && !defined(__WINIOS__))
+ static struct
+ {
+     const NPI_MODULEID *module;
+@@ -247,7 +247,7 @@ static NTSTATUS poll_events(void)
+     }
+     return STATUS_SUCCESS;
+ }
+-#elif defined(__APPLE__)
++#elif defined(__APPLE__) && !defined(__WINIOS__)
+ static NTSTATUS poll_events(void)
+ {
+     static int sock = -1;
+-- 
+2.54.0 (Apple Git-157)
+

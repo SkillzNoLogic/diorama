@@ -1,0 +1,51 @@
+From 31204cb008b8a624e83c6e796f234008253c6559 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 15:27:03 +1100
+Subject: [PATCH 3/6] ntdll: Use the real address space limit on iOS.
+
+The Darwin code assumes the macOS limit (0x7ffffe000000). iOS apps
+without the extended virtual addressing entitlement get a map of tens
+of GB, so top-down allocations (the ARM64EC code map, MEM_TOP_DOWN)
+tried addresses the kernel rejects with an error, and the high reserved
+range was placed above the map. Query the map's top with TASK_VM_INFO.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/virtual.c | 14 +++++++++++++-
+ 1 file changed, 13 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index c3a9c2d..08029ab 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -70,6 +70,7 @@
+ #  include <mach/mach_vm.h>
+ # endif
+ # include <mach/task.h>
++# include <mach/task_info.h>
+ # include <mach/thread_state.h>
+ # include <mach/vm_map.h>
+ #undef host_page_size
+@@ -2599,7 +2600,18 @@ static NTSTATUS map_pe_header( void *ptr, size_t size, size_t map_size, int fd,
+  */
+ static void *get_host_addr_space_limit(void)
+ {
+-#ifdef __APPLE__
++#ifdef __WINIOS__
++    /* iOS gives apps without the extended virtual addressing entitlement a much
++     * smaller map (tens of GB) than macOS; ask the kernel for the real top. */
++    task_vm_info_data_t info;
++    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
++
++    if (!task_info( mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count ) &&
++        count >= TASK_VM_INFO_REV2_COUNT && info.max_address > limit_4g)
++        return ROUND_ADDR( info.max_address, granularity_mask );
++    ERR( "cannot get the address space limit, assuming 64 GB\n" );
++    return (void *)0x1000000000;
++#elif defined(__APPLE__)
+     /* See MACH_VM_MAX_ADDRESS_RAW in xnu osfmk/mach/arm/vm_param.h */
+     return (void *)0x7ffffe000000;
+ #elif defined _WIN64
+-- 
+2.54.0 (Apple Git-157)
+

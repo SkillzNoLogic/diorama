@@ -1,0 +1,210 @@
+From 64f13a64b47617e90710cc85c98c4c107cac44fe Mon Sep 17 00:00:00 2001
+From: winios <winios@localhost>
+Date: Sun, 20 Dec 2026 15:37:41 +1100
+Subject: [PATCH] winios prefix-host: run arm64 Wine on an unentitled macOS
+ host (USD above 4 GB, no 4K re-exec, plain ad-hoc loader)
+
+---
+ dlls/kernel32/process.c   |  7 ++++++-
+ dlls/kernel32/sync.c      |  7 ++++++-
+ dlls/kernelbase/memory.c  |  7 ++++++-
+ dlls/kernelbase/sync.c    |  7 ++++++-
+ dlls/ntdll/thread.c       |  7 ++++++-
+ dlls/ntdll/unix/loader.c  |  7 ++++++-
+ dlls/ntdll/unix/virtual.c |  7 ++++++-
+ dlls/win32u/message.c     |  7 ++++++-
+ loader/Makefile.in        |  3 ++-
+ loader/main.c             | 12 ++++++++++--
+ 10 files changed, 60 insertions(+), 11 deletions(-)
+
+diff --git a/dlls/kernel32/process.c b/dlls/kernel32/process.c
+index 9bbb18d..de17280 100644
+--- a/dlls/kernel32/process.c
++++ b/dlls/kernel32/process.c
+@@ -39,7 +39,12 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(process);
+ 
+-static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
++#if defined(__aarch64__) || defined(__arm64ec__)
++/* winios prefix-host: unentitled macOS can't map below 4 GB; same address as the iOS plan (wine-ios-build.md §7) */
++static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *) 0x7fffe0000;
++#else
++static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *) 0x7ffe0000;
++#endif
+ 
+ typedef struct
+ {
+diff --git a/dlls/kernel32/sync.c b/dlls/kernel32/sync.c
+index f3ca404..a7fd128 100644
+--- a/dlls/kernel32/sync.c
++++ b/dlls/kernel32/sync.c
+@@ -42,7 +42,12 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(sync);
+ 
+-static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
++#if defined(__aarch64__) || defined(__arm64ec__)
++/* winios prefix-host: unentitled macOS can't map below 4 GB; same address as the iOS plan (wine-ios-build.md §7) */
++static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *) 0x7fffe0000;
++#else
++static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *) 0x7ffe0000;
++#endif
+ 
+ 
+ static void get_create_object_attributes( OBJECT_ATTRIBUTES *attr, UNICODE_STRING *nameW,
+diff --git a/dlls/kernelbase/memory.c b/dlls/kernelbase/memory.c
+index 2ce2dca..5607633 100644
+--- a/dlls/kernelbase/memory.c
++++ b/dlls/kernelbase/memory.c
+@@ -40,7 +40,12 @@ WINE_DEFAULT_DEBUG_CHANNEL(heap);
+ WINE_DECLARE_DEBUG_CHANNEL(virtual);
+ WINE_DECLARE_DEBUG_CHANNEL(globalmem);
+ 
+-static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
++#if defined(__aarch64__) || defined(__arm64ec__)
++/* winios prefix-host: unentitled macOS can't map below 4 GB; same address as the iOS plan (wine-ios-build.md §7) */
++static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *) 0x7fffe0000;
++#else
++static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *) 0x7ffe0000;
++#endif
+ 
+ static CRITICAL_SECTION memstatus_section;
+ static CRITICAL_SECTION_DEBUG critsect_debug =
+diff --git a/dlls/kernelbase/sync.c b/dlls/kernelbase/sync.c
+index 94f846e..4f8b39a 100644
+--- a/dlls/kernelbase/sync.c
++++ b/dlls/kernelbase/sync.c
+@@ -39,7 +39,12 @@
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(sync);
+ 
+-static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
++#if defined(__aarch64__) || defined(__arm64ec__)
++/* winios prefix-host: unentitled macOS can't map below 4 GB; same address as the iOS plan (wine-ios-build.md §7) */
++static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *) 0x7fffe0000;
++#else
++static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *) 0x7ffe0000;
++#endif
+ 
+ /* check if current version is NT or Win95 */
+ static inline BOOL is_version_nt(void)
+diff --git a/dlls/ntdll/thread.c b/dlls/ntdll/thread.c
+index 1c25c8f..52aa182 100644
+--- a/dlls/ntdll/thread.c
++++ b/dlls/ntdll/thread.c
+@@ -35,7 +35,12 @@ WINE_DECLARE_DEBUG_CHANNEL(relay);
+ WINE_DECLARE_DEBUG_CHANNEL(pid);
+ WINE_DECLARE_DEBUG_CHANNEL(timestamp);
+ 
+-struct _KUSER_SHARED_DATA *user_shared_data = (void *)0x7ffe0000;
++#if defined(__aarch64__) || defined(__arm64ec__)
++/* winios prefix-host: unentitled macOS can't map below 4 GB; same address as the iOS plan (wine-ios-build.md §7) */
++struct _KUSER_SHARED_DATA *user_shared_data = (void *) 0x7fffe0000;
++#else
++struct _KUSER_SHARED_DATA *user_shared_data = (void *) 0x7ffe0000;
++#endif
+ 
+ struct debug_info
+ {
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index b981480..29fdb39 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -24,6 +24,11 @@
+ 
+ #include "config.h"
+ 
++/* winios prefix-host: no 4K-page re-exec. posix_spawn(POSIX_SPAWN_SETEXEC) with
++ * posix_spawnattr_set_4k_page_size_np() SIGKILLs a process that lacks
++ * com.apple.developer.cross-architecture-support; plain execv() runs it with 16K pages. */
++#define WINIOS_PREFIX_HOST 1
++
+ #include <assert.h>
+ #include <errno.h>
+ #include <fcntl.h>
+@@ -459,7 +464,7 @@ static void preloader_exec( char **argv )
+ #endif
+     execv( argv[0], argv );
+     free( argv[0] );
+-#elif defined(__APPLE__) && defined(__aarch64__)
++#elif defined(__APPLE__) && defined(__aarch64__) && !defined(WINIOS_PREFIX_HOST)
+     posix_spawnattr_t attr;
+     posix_spawnattr_init( &attr );
+     posix_spawnattr_setflags( &attr, POSIX_SPAWN_SETEXEC );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index b86bef7..98a3cc6 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -191,7 +191,12 @@ static ULONG_PTR top_down_wow_offset;  /* offset for top-down randomization in w
+ static struct file_view *arm64ec_view;
+ 
+ ULONG_PTR user_space_wow_limit = 0;
+-struct _KUSER_SHARED_DATA *user_shared_data = (void *)0x7ffe0000;
++#if defined(__aarch64__) || defined(__arm64ec__)
++/* winios prefix-host: unentitled macOS can't map below 4 GB; same address as the iOS plan (wine-ios-build.md §7) */
++struct _KUSER_SHARED_DATA *user_shared_data = (void *) 0x7fffe0000;
++#else
++struct _KUSER_SHARED_DATA *user_shared_data = (void *) 0x7ffe0000;
++#endif
+ 
+ /* TEB allocation blocks */
+ static void *teb_block;
+diff --git a/dlls/win32u/message.c b/dlls/win32u/message.c
+index f974ccb..3a6b2c3 100644
+--- a/dlls/win32u/message.c
++++ b/dlls/win32u/message.c
+@@ -45,7 +45,12 @@ WINE_DECLARE_DEBUG_CHANNEL(relay);
+ #define QS_HARDWARE     0x40000000
+ #define QS_INTERNAL     (QS_DRIVER | QS_HARDWARE)
+ 
+-static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *)0x7ffe0000;
++#if defined(__aarch64__) || defined(__arm64ec__)
++/* winios prefix-host: unentitled macOS can't map below 4 GB; same address as the iOS plan (wine-ios-build.md §7) */
++static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *) 0x7fffe0000;
++#else
++static const struct _KUSER_SHARED_DATA *user_shared_data = (struct _KUSER_SHARED_DATA *) 0x7ffe0000;
++#endif
+ 
+ static LONG atomic_load_long( const volatile LONG *ptr )
+ {
+diff --git a/loader/Makefile.in b/loader/Makefile.in
+index 687d54a..4e11fce 100644
+--- a/loader/Makefile.in
++++ b/loader/Makefile.in
+@@ -20,7 +20,8 @@ wine_app_OBJS = main.o
+ wine_app_DEPS = wine_arm64_entitlements.plist
+ wine_app_LDFLAGS = $(WINELOADER_LDFLAGS) $(LDEXECFLAGS) $(PTHREAD_LIBS)
+ wine_app_INFO_PLIST = wine_info.plist
+-wine_app_CODESIGN_FLAGS = -s "$(CODESIGN_IDENTITY)" -f --entitlements $(srcdir)/wine_arm64_entitlements.plist
++# winios prefix-host: ad-hoc signing with the restricted entitlement gets the loader SIGKILLed by AMFI
++wine_app_CODESIGN_FLAGS = -s "$(CODESIGN_IDENTITY)" -f
+ 
+ wine_preloader_OBJS = preloader.o preloader_mac.o
+ wine_preloader_DEPS = $(WINELOADER_DEPENDS)
+diff --git a/loader/main.c b/loader/main.c
+index ca55eb1..6a2ca92 100644
+--- a/loader/main.c
++++ b/loader/main.c
+@@ -87,8 +87,16 @@ static void init_reserved_areas(void)
+     for (i = 0; wine_main_preload_info[i].size != 0; i++)
+     {
+         /* Match how the preloader maps reserved areas: */
+-        mmap(wine_main_preload_info[i].addr, wine_main_preload_info[i].size, PROT_NONE,
+-             MAP_FIXED | MAP_NORESERVE | MAP_PRIVATE | MAP_ANON, -1, 0);
++        if (mmap(wine_main_preload_info[i].addr, wine_main_preload_info[i].size, PROT_NONE,
++                 MAP_FIXED | MAP_NORESERVE | MAP_PRIVATE | MAP_ANON, -1, 0) == MAP_FAILED)
++        {
++            /* winios prefix-host: without com.apple.developer.cross-architecture-support
++             * PAGEZERO can't be remapped; don't hand ntdll an area it can't use. */
++            int j;
++            for (j = i; wine_main_preload_info[j].size != 0; j++)
++                wine_main_preload_info[j] = wine_main_preload_info[j + 1];
++            i--;
++        }
+     }
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

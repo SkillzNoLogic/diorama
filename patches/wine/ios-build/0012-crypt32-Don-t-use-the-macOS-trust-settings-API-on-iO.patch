@@ -1,0 +1,29 @@
+From 7c36c7bcd62e0fb0e95d74d76df383224b76daff Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 14:58:28 +1100
+Subject: [PATCH 12/16] crypt32: Don't use the macOS trust settings API on iOS.
+
+SecTrustSettingsCopyCertificates and SecItemExport don't exist in the iOS
+SDK; fall back to the certificate directories like other platforms.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/crypt32/unixlib.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/dlls/crypt32/unixlib.c b/dlls/crypt32/unixlib.c
+index fb3d22e..04917d8 100644
+--- a/dlls/crypt32/unixlib.c
++++ b/dlls/crypt32/unixlib.c
+@@ -958,7 +958,7 @@ static void load_root_certs(void)
+ {
+     unsigned int i;
+ 
+-#ifdef __APPLE__
++#if defined(__APPLE__) && !defined(__WINIOS__)
+     const SecTrustSettingsDomain domains[] = {
+         kSecTrustSettingsDomainSystem,
+         kSecTrustSettingsDomainAdmin,
+-- 
+2.54.0 (Apple Git-157)
+
