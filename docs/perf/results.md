@@ -144,6 +144,39 @@ start (file loaded and coloured in all three):
 Memory is no concern on this phone (about 6.1 GB allowed). With JIT on, the ARM64 build of a
 program is the one to pick when there is one.
 
+## Wine built for A12 and newer (2026-12-21)
+
+All of Wine (Windows DLLs and Unix libraries, 8799 objects, 289 s) rebuilt with
+`-mcpu=apple-a12`; `scripts/build-wine-ios.sh` now does this by default (`WINE_CPU=` turns it
+off). The old build was generic ARMv8.0, where every `Interlocked*` operation is a
+load-exclusive/store-exclusive loop; A12 has single-instruction atomics.
+
+`-winedebug=err+all`, against the 2026-12-20 table at the top (same phone, same test programs):
+
+| Test | Native 12-20 | Native now | Dynarec 12-20 → now | Interpreter 12-20 → now |
+|---|---|---|---|---|
+| critsec (enter + leave) | 145.6 M/s | 404 M/s (278 %) | 24 → 27 % | n/a → 5.1 % |
+| heapalloc_free | 59.4 M/s | 85 M/s (143 %) | 26 → 51 % | n/a → 7.5 % |
+| malloc_free | 56.8 M/s | 77 M/s (135 %) | 26 → 41 % | n/a → 7.6 % |
+| mbtowc_utf8 | 7.8 M/s | 13.7 M/s (175 %) | 90 → 150 % | n/a → 67 % |
+| geometric mean, all 39 tests | 100 % | 101 % | 46 → 47 % | 5 → 7 % |
+
+(The percentages in the two right columns are against the 12-20 native numbers. The interpreter
+column also contains the Box64 build changes above.) Tests that are pure computation in the test
+program do not move; what moves is everything that goes through Wine's locks and heap, which is
+most of what a real program does between its own instructions. 0 checksum mismatches.
+
+Checked on the rebuilt Wine: crash tests (null and SEH, x64 and ARM64), Notepad++ x64 without
+JIT (type, Find, Save As, Alt+F4; first window 0.44 s), Notepad++ x64 and ARM64 with JIT,
+Minesweeper, SumatraPDF, PuTTY.
+
+**Benchmark runs need `-winedebug=err+all`.** Without it the `-wine-hello` path uses
+`err+all,warn+all,+loaddll,+module,+process`, and `warn+heap` makes Wine's heap check every block
+and stop using its fast small-block allocator: malloc/free pairs drop from 77 M/s to 25 M/s.
+Bottle runs from the app use `+loaddll` only and are not affected. Tonight's Box64 comparisons
+(settings sweep, `-mcpu` builds) were all run with the verbose default, so they compare like with
+like, but their heap rows are low.
+
 ## JIT code cache (docs/perf/jit-pool.md)
 
 | | Before | Now |

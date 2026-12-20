@@ -229,7 +229,12 @@ struct BottleDetailView: View {
 
     private var bottleSection: some View {
         Section("Bottle") {
-            LabeledContent("Windows version", value: bottle.windowsVersion.label)
+            Picker("Windows version", selection: Binding(get: { bottle.windowsVersion },
+                                                         set: { store.setWindowsVersion($0, for: bottle) })) {
+                ForEach(WindowsVersion.allCases) { Text($0.label).tag($0) }
+            }
+            Text("The version Windows programs are told. A change applies from the next run.")
+                .font(.caption).foregroundStyle(.secondary)
             LabeledContent("Created", value: bottle.createdAt.formatted(date: .abbreviated, time: .shortened))
             LabeledContent("Wine runtime", value: Runtime.isInstalled ? "Installed" : "Not built yet")
             LabeledContent("Windows files") {

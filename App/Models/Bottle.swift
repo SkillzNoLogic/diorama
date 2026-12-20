@@ -99,6 +99,79 @@ enum WindowsVersion: String, Codable, CaseIterable, Identifiable {
         case .winxp: "Windows XP"
         }
     }
+
+    /// Wine's name for it, as the "Version" value under HKCU\Software\Wine wants it. nil:
+    /// Wine's default (Windows 10), which is no value at all. The prefix is 64-bit, and
+    /// Wine's 64-bit Windows XP is "winxp64".
+    var wineName: String? {
+        switch self {
+        case .win11: "win11"
+        case .win10: nil
+        case .win7: "win7"
+        case .winxp: "winxp64"
+        }
+    }
+}
+
+/// Edits of a Wine registry file (user.reg) as text, for the one setting the app writes
+/// itself: Wine can't run regedit before the program (one Windows process per launch), and
+/// before Wine starts nothing has the file open.
+///
+/// The format: a key is a header line `[Software\\Wine] 1797752454` (backslashes doubled,
+/// then a Unix time), optionally a `#time=...` line, value lines such as `"Version"="win7"`,
+/// and a blank line. Only the lines of that one key are touched; every other byte stays.
+enum WineRegistryText {
+    enum Change: Equatable {
+        case unchanged               // the file already says so
+        case written(String)         // the new text, with the value set
+        case removed(String)         // the new text, with the value gone (default)
+    }
+
+    static let wineKeyHeader = "[software\\\\wine]"      // lowercased, as it is in the file
+
+    /// Sets `"Version"` under `[Software\\Wine]` to `version` (Wine's name), or removes it
+    /// for nil. `now`: Unix time for the header of a key that has to be created.
+    static func setWineVersion(in text: String, to version: String?, now: Int) -> Change {
+        // "\n" as separator on purpose: a "\r" in front of it stays part of its line.
+        var lines = text.components(separatedBy: "\n")
+        func content(_ i: Int) -> String { lines[i].hasSuffix("\r") ? String(lines[i].dropLast()) : lines[i] }
+        func isHeader(_ i: Int) -> Bool { content(i).hasPrefix("[") }
+
+        let key = lines.indices.first { i in
+            let line = content(i).lowercased()
+            guard line.hasPrefix(wineKeyHeader) else { return false }
+            let rest = line.dropFirst(wineKeyHeader.count)      // nothing, or " <time>": not a subkey
+            return rest.isEmpty || rest.hasPrefix(" ")
+        }
+        guard let key else {
+            guard let version else { return .unchanged }
+            while let last = lines.last, last.isEmpty || last == "\r" { lines.removeLast() }
+            lines += ["", "[Software\\\\Wine] \(now)", "\"Version\"=\"\(version)\"", "", ""]
+            return .written(lines.joined(separator: "\n"))
+        }
+        let end = lines.indices.first { $0 > key && isHeader($0) } ?? lines.count
+        let values = (key + 1 ..< end).filter { content($0).lowercased().hasPrefix("\"version\"=") }
+        guard let version else {
+            guard !values.isEmpty else { return .unchanged }
+            for i in values.reversed() { lines.remove(at: i) }
+            return .removed(lines.joined(separator: "\n"))
+        }
+        let wanted = "\"Version\"=\"\(version)\""
+        if let first = values.first {
+            let same = content(first).dropFirst("\"version\"=".count) == "\"\(version)\""
+            if same, values.count == 1 { return .unchanged }
+            lines[first] = wanted + (lines[first].hasSuffix("\r") ? "\r" : "")
+            for i in values.dropFirst().reversed() { lines.remove(at: i) }
+        } else {
+            // After the header and its "#time=" line, before the key's other values.
+            var at = key + 1
+            while at < end, content(at).hasPrefix("#") { at += 1 }
+            lines.insert(wanted + (lines[key].hasSuffix("\r") ? "\r" : ""), at: at)
+            // The key was the file's last line, with no line end: give the value one.
+            if at == lines.count - 1 { lines.append("") }
+        }
+        return .written(lines.joined(separator: "\n"))
+    }
 }
 
 /// Size of the Windows desktop a bottle's programs get. The size is fixed when Wine starts.

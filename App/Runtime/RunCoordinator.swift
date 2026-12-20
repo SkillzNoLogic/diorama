@@ -106,9 +106,41 @@ enum RunStarter {
         request.screen = screen
         request.record = record
         request.title = program.name
+        // The bottle as it is now (the version can have been changed since `bottle` was read).
+        request.windowsVersion = (store.bottle(withID: bottle.id) ?? bottle).windowsVersion
         request.stayAfterEnd = options.stayAfterEnd
         session.begin(request)
         return nil
+    }
+}
+
+/// Makes the bottle's "Windows version" real: Wine reads it from `"Version"` under
+/// HKEY_CURRENT_USER\Software\Wine, which is a line in the prefix's user.reg.
+enum WindowsVersionSetting {
+    /// Called on the launch thread once the prefix is ready and before Wine starts. Returns
+    /// the line for the diagnostic log.
+    static func apply(_ version: WindowsVersion, prefix: String) -> String {
+        let name = version.wineName ?? version.rawValue
+        let url = URL(fileURLWithPath: prefix).appendingPathComponent("user.reg")
+        // Latin-1 maps every byte to one character and back, so whatever the file holds
+        // survives; what is compared and written here is ASCII.
+        guard let data = try? Data(contentsOf: url), let text = String(data: data, encoding: .isoLatin1) else {
+            return "run: Windows version \(name) not written: no user.reg in the prefix"
+        }
+        let change = WineRegistryText.setWineVersion(in: text, to: version.wineName, now: Int(Date().timeIntervalSince1970))
+        let new: String, done: String
+        switch change {
+        case .unchanged: return "run: Windows version \(name) already set"
+        case .written(let t): (new, done) = (t, "written to user.reg")
+        case .removed(let t): (new, done) = (t, "default (value removed)")
+        }
+        do {
+            guard let out = new.data(using: .isoLatin1) else { throw CocoaError(.fileWriteInapplicableStringEncoding) }
+            try out.write(to: url, options: .atomic)        // a temporary file, then a rename
+            return "run: Windows version \(name) \(done)"
+        } catch {
+            return "run: Windows version \(name) not written: \(error.localizedDescription)"
+        }
     }
 }
 

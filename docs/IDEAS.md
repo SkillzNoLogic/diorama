@@ -252,3 +252,23 @@ end with a deliberate trap that the server answers by setting the full thread st
 Who gains: Box64's write protection of translated x64 code (self-modifying code checks), guard
 pages, write watches. Count the faults of an x64 program under JIT first (the fault port's log
 line gives "passed on as signals") to see whether it is worth it: the CPU benchmark has none.
+
+
+## Profile-guided build of the Box64 interpreter: looked at, blocked for now (2026-12-21)
+
+The interpreter is what a user without JIT gets, and compiler settings alone gave +19 % (ThinLTO)
+and +6 % (`-mcpu=apple-a12`). A profile-guided build is the next lever (interpreters usually gain
+10 to 25 %). What stands in the way, checked tonight:
+
+- llvm-mingw 23.1.8 ships the profile runtime for ARM64 only
+  (`libclang_rt.profile-aarch64.a` has no ARM64EC objects; the builtins archive has both).
+- `box64ec.dll` links with `-nostdlib -nodefaultlibs` against ntdll only: no C runtime, no
+  kernel32, no static constructors, so the stock runtime (fopen, atexit, getenv) cannot be used
+  even if it were built for ARM64EC.
+- So it needs a small writer of its own: on `ProcessTerm`, dump the `__llvm_prf_cnts`,
+  `__llvm_prf_data`, `__llvm_prf_names` sections in raw-profile layout with `NtWriteFile` to
+  `D:\`, then `llvm-profdata merge` on the Mac (the toolchain has `llvm-profdata`), then build
+  with `-fprofile-use`. The layout is in compiler-rt `InstrProfData.inc` /
+  `InstrProfilingWriter.c` (no source tarball for 23.1.8 at the usual GitHub release URL: take it
+  from the llvm-project tag).
+- Training runs: `perf-x86_64.exe` and a scripted Notepad++ session (`docs/apps/notepadpp.md`).

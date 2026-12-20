@@ -147,8 +147,19 @@ fi
 
 [[ ${CONFIGURE_ONLY} -eq 1 ]] && exit 0
 
+# Tune for A12 and newer (the oldest chip iOS 26 runs on; docs/perf/results.md: critical sections
+# 2.8x, heap +35 %). Given to make, so it applies to whatever this run compiles: objects built
+# before 2026-12-21 keep the generic code until their module is rebuilt. WINE_CPU= turns it off.
+WINE_CPU="${WINE_CPU-apple-a12}"
+CPU_ARGS=()
+if [[ -n "${WINE_CPU}" ]]; then
+  for var in CFLAGS aarch64_CFLAGS arm64ec_CFLAGS; do
+    cur="$(sed -n "s/^${var} = //p" Makefile | head -1)"
+    CPU_ARGS+=("${var}=${cur} -mcpu=${WINE_CPU}")
+  done
+fi
 rc=0
-make ${JOBS} ${TARGETS[@]+"${TARGETS[@]}"} > build.log 2>&1 || rc=$?
+make ${JOBS} ${CPU_ARGS[@]+"${CPU_ARGS[@]}"} ${TARGETS[@]+"${TARGETS[@]}"} > build.log 2>&1 || rc=$?
 if [[ ${rc} -ne 0 ]]; then
   grep -E 'error:|Error [0-9]' build.log | head -40
   echo "error: make failed (see ${OUT}/build.log)" >&2; exit 1

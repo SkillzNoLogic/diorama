@@ -40,6 +40,10 @@ team for dev). Repo: https://github.com/SkillzNoLogic/winios (private, branch `m
   Box64 dynarec settings were swept: the defaults are the best (`docs/perf/results.md`).
   Box64 is now built `-O3` + ThinLTO + `-mcpu=apple-a12` (`build/box64-ios-perf-lto-a12`, staged
   by default when present): interpreter +6 % overall, +13 to 19 % on CPU-bound code.
+  All of Wine is now built with `-mcpu=apple-a12` (default in `scripts/build-wine-ios.sh`):
+  critical sections 2.8x, heap +35 to 43 %, UTF-8 conversion +75 % in native code.
+  The bottle's Windows version is applied (written to `user.reg` before each run; checked with
+  RtlGetVersion for win7, win10, win11, XP x64) and can be changed on the bottle page.
   Fault port (`0010`): with a debugger attached, TEB/x18, KUSER and code-page-store faults of
   native ARM64 code are emulated in-process on a thread exception port instead of going through
   the debugger: ARM64 Notepad++ reaches its first window in 2.4 s instead of 17.9 s.
@@ -151,6 +155,10 @@ first in PATH (scripts handle it). The current `vendor/` checkouts already have 
   that translate keys themselves (PuTTY) only see the former.
 - An existing bottle keeps what its prefix had when it was created; only `box64ec.dll` is refreshed
   from the bundle at every launch. A changed prefix template does not reach old bottles.
-- Bottle "Windows version" setting is not applied to the registry (template says Windows 10).
+- Benchmarks through `-wine-hello` need `-winedebug=err+all`: that path's default has `warn+heap`,
+  which makes the heap 3x slower (`docs/perf/results.md`).
+- The fault port is only active with a debugger attached; `-wine-env=WINIOS_NO_FAULT_PORT=1`
+  turns it off if a native ARM64 program misbehaves under JIT (not seen so far; never run with
+  StikDebug as the debugger).
 - Wine's file dialogs show a "/" entry (the iOS sandbox root as seen by the unixfs shell folder).
 - Mixed code+data 16 KB pages use store emulation in ntdll (`unix/winios_store.c`), which is slow under a debugger.

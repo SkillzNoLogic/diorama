@@ -189,7 +189,8 @@ cd /Users/aarav/winios
 U=00008160-001529522180000A; B=dev.winios.app.46656N78RW
 J() { scripts/device-jit-test.sh $U $B "$@"; }                                  # lldb attaches: dynarec
 N() { WAIT=${WAIT:-90} scripts/device-jit-test.sh $U $B --no-debugger "$@"; }   # nothing attaches: interpreter
-P="-wine-hello -wine-fresh -wine-jit-mb=32 -wine-timeout=90"
+P=(-wine-hello -wine-fresh -wine-jit-mb=32 -wine-timeout=90 -winedebug=err+all)   # zsh: an array, and use $P unquoted
+# -winedebug=err+all matters: the default of this path has warn+heap, which slows the heap 3x (results.md)
 keep() { mkdir -p build/perf && cp build/wine.log build/perf/$1.log; }          # the next run overwrites build/wine.log
 
 # x86-64, dynarec (debugger attached)

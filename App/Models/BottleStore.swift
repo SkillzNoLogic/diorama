@@ -157,6 +157,13 @@ final class BottleStore {
         commit(updated)
     }
 
+    /// Applied to the bottle's registry at the next run (WindowsVersionSetting).
+    func setWindowsVersion(_ version: WindowsVersion, for bottle: Bottle) {
+        guard var updated = self.bottle(withID: bottle.id), updated.windowsVersion != version else { return }
+        updated.windowsVersion = version
+        commit(updated)
+    }
+
     func setScreen(_ screen: ScreenMode, for bottle: Bottle) {
         guard var updated = self.bottle(withID: bottle.id), updated.screen != screen else { return }
         updated.screen = screen

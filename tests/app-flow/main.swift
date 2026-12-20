@@ -604,6 +604,91 @@ group("included programs") {
     check(IncludedProgram.all.filter { $0.scale != 0 || $0.dpi != 0 }.map(\.file) == ["winemine.exe"], "only Minesweeper has an override")
 }
 
+group("Windows version in user.reg") {
+    check(WindowsVersion.win11.wineName == "win11" && WindowsVersion.win10.wineName == nil && WindowsVersion.win7.wineName == "win7"
+        && WindowsVersion.winxp.wineName == "winxp64", "Wine's names (64-bit XP, no value for the default)")
+
+    let head = "WINE REGISTRY Version 2\n;; All keys relative to REGISTRY\\\\User\\\\S-1-5-21-0-0-0-1000\n\n#arch=win64\n\n"
+    let before = "[Software\\\\Wine\\\\DllOverrides] 1797752452\n#time=1dc8a1b2c3d4e5f\n\"version\"=\"native\"\n\"*d3d9\"=\"builtin\"\n\n"
+    let after = "[Software\\\\Wine\\\\Fonts] 1797752455\n\"Version\"=\"look-alike\"\n\n[Volatile Environment] 1797752454\n\"USERPROFILE\"=\"C:\\\\users\\\\winios\"\n\n"
+    func set(_ text: String, _ version: String?) -> WineRegistryText.Change { WineRegistryText.setWineVersion(in: text, to: version, now: 1_800_000_000) }
+    func text(_ change: WineRegistryText.Change) -> String? {
+        switch change {
+        case .unchanged: nil
+        case .written(let t), .removed(let t): t
+        }
+    }
+    func isWritten(_ c: WineRegistryText.Change) -> Bool { if case .written = c { return true }; return false }
+    func isRemoved(_ c: WineRegistryText.Change) -> Bool { if case .removed = c { return true }; return false }
+
+    // The key is missing (as in the bundled template): appended at the end, a blank line before it.
+    let missing = head + before + after
+    var c = set(missing, "win7")
+    check(isWritten(c) && text(c) == missing + "[Software\\\\Wine] 1800000000\n\"Version\"=\"win7\"\n\n", "missing key: appended with header time and blank lines")
+    check(text(c)?.hasPrefix(missing) == true, "everything before it is untouched, look-alike keys included")
+    check(set(text(c)!, "win7") == .unchanged, "a second run changes nothing")
+    check(set(missing, nil) == .unchanged, "missing key and the default: nothing to do")
+    check(text(set(head + "[A] 1\n\"x\"=\"y\"", "win11")) == head + "[A] 1\n\"x\"=\"y\"\n\n[Software\\\\Wine] 1800000000\n\"Version\"=\"win11\"\n\n", "a file without a final line end")
+    check(text(set(head + "[A] 1\n\"x\"=\"y\"\n\n\n\n", "win11")) == head + "[A] 1\n\"x\"=\"y\"\n\n[Software\\\\Wine] 1800000000\n\"Version\"=\"win11\"\n\n", "extra blank lines at the end become one")
+
+    // The key is there without the value.
+    let key = "[Software\\\\Wine] 1797752454\n#time=1dc8a1b2c3d4e5f\n\"Other\"=\"1\"\n\n"
+    c = set(head + before + key + after, "win7")
+    check(text(c) == head + before + "[Software\\\\Wine] 1797752454\n#time=1dc8a1b2c3d4e5f\n\"Version\"=\"win7\"\n\"Other\"=\"1\"\n\n" + after, "key without the value: inserted after the #time line")
+    check(set(head + before + key + after, nil) == .unchanged, "key without the value and the default: nothing to do")
+    check(text(set(head + "[Software\\\\Wine] 5\n\n" + after, "win7")) == head + "[Software\\\\Wine] 5\n\"Version\"=\"win7\"\n\n" + after, "an empty key")
+
+    // The value is there with another version.
+    let with10 = head + before + "[Software\\\\Wine] 1797752454\n#time=1dc8a1b2c3d4e5f\n\"Other\"=\"1\"\n\"Version\"=\"win81\"\n\"Zed\"=dword:00000001\n\n" + after
+    c = set(with10, "winxp64")
+    check(isWritten(c) && text(c) == with10.replacingOccurrences(of: "\"Version\"=\"win81\"", with: "\"Version\"=\"winxp64\""), "another version: only that line changes")
+    check(set(text(c)!, "winxp64") == .unchanged, "then it is already set")
+    // Different case of the key and of the value name.
+    let odd = head + before + "[SOFTWARE\\\\wine] 1797752454\n\"VERSION\"=\"win81\"\n\n" + after
+    c = set(odd, "win7")
+    check(text(c) == head + before + "[SOFTWARE\\\\wine] 1797752454\n\"Version\"=\"win7\"\n\n" + after, "key and value name in another case")
+    check(set(head + "[software\\\\WINE] 1\n\"version\"=\"win7\"\n\n", "win7") == .unchanged, "same value under another case: already set")
+
+    // Windows 10 is the default: the value goes.
+    c = set(with10, nil)
+    check(isRemoved(c) && text(c) == with10.replacingOccurrences(of: "\"Version\"=\"win81\"\n", with: ""), "win10: the value is removed, the rest stays")
+    check(set(text(c)!, nil) == .unchanged, "and then nothing is left to do")
+
+    // The key is the last section, without a blank line (or any line end) after it.
+    check(text(set(head + before + "[Software\\\\Wine] 7\n\"Version\"=\"win10\"", "win7")) == head + before + "[Software\\\\Wine] 7\n\"Version\"=\"win7\"", "last section, value on the last line")
+    check(text(set(head + before + "[Software\\\\Wine] 7", "win7")) == head + before + "[Software\\\\Wine] 7\n\"Version\"=\"win7\"\n", "last section is only its header, no line end")
+    check(text(set(head + before + "[Software\\\\Wine] 7\n\"A\"=\"1\"\n", "win7")) == head + before + "[Software\\\\Wine] 7\n\"Version\"=\"win7\"\n\"A\"=\"1\"\n", "last section without a blank line")
+    check(text(set(head + before + "[Software\\\\Wine] 7\n\"Version\"=\"win7\"", nil)) == head + before + "[Software\\\\Wine] 7", "removal on the last line")
+
+    // Look-alike keys before and after are different keys.
+    let lookalikes = head + before + "[Software\\\\Wine] 3\n\n" + after + "[Software\\\\Wineish] 1\n\"Version\"=\"x\"\n\n[Software\\\\Win] 1\n\"Version\"=\"y\"\n\n"
+    c = set(lookalikes, "win7")
+    check(text(c) == lookalikes.replacingOccurrences(of: "[Software\\\\Wine] 3\n", with: "[Software\\\\Wine] 3\n\"Version\"=\"win7\"\n"), "subkeys and similar names keep their own Version values")
+    check(set(head + before + after + "[Software\\\\Wineish] 1\n\"Version\"=\"x\"\n\n", nil) == .unchanged, "the default never touches them either")
+
+    // Other bytes: CRLF lines stay CRLF, escaped and odd characters stay.
+    let crlf = "[Software\\\\Wine] 1\r\n\"Version\"=\"win81\"\r\n\"N\"=\"caf\\xe9 \u{e9}\u{ff}\"\r\n\r\n"
+    check(text(set(crlf, "win7")) == crlf.replacingOccurrences(of: "win81", with: "win7"), "a CRLF file keeps its line ends and its other bytes")
+    // A value twice (not written by Wine): one line is left.
+    check(text(set("[Software\\\\Wine] 1\n\"Version\"=\"a\"\n\"version\"=\"b\"\n\n", "win7")) == "[Software\\\\Wine] 1\n\"Version\"=\"win7\"\n\n", "a doubled value becomes one")
+
+    // Latin-1 as the carrier: any bytes go through unchanged (what WindowsVersionSetting does).
+    let bytes = Data((0...255).map { UInt8($0) }.filter { $0 != 10 && $0 != 13 }) + Data("\n[Software\\\\Wine] 1\n\"Version\"=\"a\"\n\n".utf8)
+    let carried = String(data: bytes, encoding: .isoLatin1)!
+    let edited = text(set(carried, "win7"))!.data(using: .isoLatin1)!
+    check(edited.prefix(254) == bytes.prefix(254) && edited.count == bytes.count + 3, "every byte outside the line survives")
+
+    // The bundled template, when it has been staged.
+    let template = repo.appendingPathComponent("build/wine-runtime/prefix-template/user.reg")
+    if let data = try? Data(contentsOf: template), let original = String(data: data, encoding: .isoLatin1) {
+        let c = set(original, "win7")
+        check(isWritten(c) && text(c)!.hasPrefix(original.trimmingCharacters(in: .newlines)) && text(c)!.hasSuffix("\n\"Version\"=\"win7\"\n\n"), "the real template: appended")
+        check(set(text(c)!, "win7") == .unchanged && isRemoved(set(text(c)!, nil)), "the real template: stable, and removable")
+    } else {
+        skippedGroups.append("Windows version on the bundled template (no build/wine-runtime)")
+    }
+}
+
 // MARK: on-screen keyboard (Models/KeyboardInput.swift)
 
 group("keyboard: US layout") {

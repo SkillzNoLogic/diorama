@@ -20,6 +20,8 @@ import os
 ///   -run-screen=<mode>           fit | fit-landscape | <W>x<H> (e.g. 1024x768) for this run;
 ///                                default: the bottle's setting
 ///   -run-none                    stop after the import (no program is started)
+///   -run-winver=<version>        set the bottle's Windows version first: win11, win10, win7 or
+///                                winxp (it is written to the prefix's registry before Wine starts)
 ///   -run-stay                    when the program closes, stay up and show the end screen as a
 ///                                run from the UI does (default: the app ends with the program,
 ///                                which is what the scripts wait for). Also for -wine-hello.
@@ -173,6 +175,15 @@ enum RunHook {
         // The scripts wait for the process to end with the program; -run-stay (read by
         // WineSession) asks for the UI's end screen instead.
         options.stayAfterEnd = false
+        // -run-winver: the bottle's Windows version, changed as the picker on its page does.
+        if let text = arg("run-winver") {
+            guard let version = WindowsVersion(rawValue: text.lowercased()) else {
+                log("RESULT run: -run-winver=\(text) is not one of \(WindowsVersion.allCases.map(\.rawValue).joined(separator: ", "))")
+                return
+            }
+            onMain { BottleStore.shared.setWindowsVersion(version, for: bottle) }
+            log("run: bottle's Windows version set to \(version.label)")
+        }
         // Unix env is inherited by the Windows process environment (and read by box64ec).
         for kv in args where kv.hasPrefix("-wine-env=") {
             let pair = kv.dropFirst("-wine-env=".count)

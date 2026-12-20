@@ -34,6 +34,9 @@ struct WineLaunchRequest {
     /// When the program closes, keep the app up and say so (the end screen) instead of
     /// ending with it. Runs from the UI; -run-stay turns it on for any run.
     var stayAfterEnd = false
+    /// The bottle's Windows version, written to the prefix's registry before Wine starts
+    /// (WindowsVersionSetting in RunCoordinator.swift). nil: the prefix is left as it is.
+    var windowsVersion: WindowsVersion?
 }
 
 /// One Windows program on screen. Wine can start once per app process, and the desktop size
@@ -262,6 +265,8 @@ final class WineSession {
             if let error = PrefixPreparer.prepare(prefix: r.prefix) { return "Couldn't prepare the bottle: " + error }
             status("Starting Windows…")
         }
+        // The prefix is there now (also on a bottle's first run) and Wine isn't running yet.
+        if let version = r.windowsVersion { DiagnosticReport.log(WindowsVersionSetting.apply(version, prefix: r.prefix)) }
         if let cwd = r.workingDirectory, chdir(cwd) != 0 {
             // Not fatal: the program starts in C:\windows instead.
             NSLog("WiniOS: chdir(%@) failed: %s", cwd, strerror(errno))
