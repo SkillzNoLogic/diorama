@@ -12,4 +12,8 @@ scripts/device-jit-test.sh $U $B --no-debugger -run-bottle=tools -import-from-do
 
 2026-12-20, no debugger: the configuration dialog is on screen 0.04 s after the display driver
 starts. Log notes: `secur32: no schannel support`, `Failed to open service manager` (no services
-on iOS). Not tried yet: opening a connection.
+on iOS).
+
+Networking: `'-run-args=-telnet telehack.com -P 23'` connects (DNS and TCP through `ws2_32.so`), the
+server's banner and prompt are drawn in the terminal window; no debugger. Not tried yet: SSH (key
+exchange is CPU-bound, so slow when interpreted).
