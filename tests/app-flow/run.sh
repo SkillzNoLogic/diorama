@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Host test of the app's import / zip / run-record logic (the files under App/Models that
+# Host test of the app's import / zip / run-record / on-screen keyboard logic (the files under App/Models that
 # need nothing but Foundation and zlib). Runs on the Mac, never touches a device.
 #
 #   tests/app-flow/run.sh            # sources from App/
@@ -21,6 +21,7 @@ python3 -I "$ROOT/tests/app-flow/make-zips.py" "$WORK/zips"
 swiftc -O -swift-version 5 -o "$OUT/app-flow-test" \
   "$APP_DIR/Models/Bottle.swift" "$APP_DIR/Models/PEInfo.swift" "$APP_DIR/Models/ZipReader.swift" \
   "$APP_DIR/Models/ProgramImporter.swift" "$APP_DIR/Models/RunRecord.swift" \
+  "$APP_DIR/Models/KeyboardInput.swift" \
   "$ROOT/tests/app-flow/main.swift"
 
 "$OUT/app-flow-test" "$WORK" "$ROOT"

@@ -452,6 +452,156 @@ group("run record") {
     check(RunResolver.tail(of: work.appendingPathComponent("nope.log")).isEmpty, "missing log")
 }
 
+// MARK: on-screen keyboard (Models/KeyboardInput.swift)
+
+group("keyboard: US layout") {
+    func key(_ c: Character) -> String {
+        guard let k = USKeyboard.key(for: c) else { return "none" }
+        return String(format: "%02x%@", k.scan, k.shift ? "+shift" : "")
+    }
+    check(key("a") == "1e" && key("s") == "1f" && key("z") == "2c" && key("q") == "10" && key("m") == "32", "letters")
+    check(key("A") == "1e+shift" && key("S") == "1f+shift" && key("P") == "19+shift", "capitals need Shift")
+    check(key("1") == "02" && key("0") == "0b" && key("9") == "0a", "digits")
+    check(key("!") == "02+shift" && key("@") == "03+shift" && key(")") == "0b+shift" && key("(") == "0a+shift", "shifted digits")
+    check(key("-") == "0c" && key("_") == "0c+shift" && key("=") == "0d" && key("+") == "0d+shift", "minus, equals")
+    check(key("[") == "1a" && key("{") == "1a+shift" && key("]") == "1b" && key("}") == "1b+shift", "brackets")
+    check(key(";") == "27" && key(":") == "27+shift" && key("'") == "28" && key("\"") == "28+shift", "semicolon, quote")
+    check(key("`") == "29" && key("~") == "29+shift" && key("\\") == "2b" && key("|") == "2b+shift", "backtick, backslash")
+    check(key(",") == "33" && key("<") == "33+shift" && key(".") == "34" && key(">") == "34+shift"
+        && key("/") == "35" && key("?") == "35+shift", "comma, period, slash")
+    check(key(" ") == "39", "space is not shifted")
+    check(key("é") == "none" && key("€") == "none" && key("\n") == "none", "not on a US keyboard")
+    // Every printable ASCII character has a key, and no two unshifted characters share one.
+    let ascii = (0x20...0x7E).map { Character(Unicode.Scalar($0)!) }
+    check(ascii.allSatisfy { USKeyboard.key(for: $0) != nil }, "all of printable ASCII")
+    let plain = ascii.compactMap { c in USKeyboard.key(for: c).flatMap { $0.shift ? nil : $0.scan } }
+    check(Set(plain).count == plain.count && plain.count == 48, "48 distinct unshifted keys (\(plain.count))")
+    // The same scan codes as the hardware-keyboard table in DesktopView.swift for a few keys.
+    check(SpecialKey.enter.scan == (0x1C, false) && SpecialKey.backspace.scan == (0x0E, false)
+        && SpecialKey.esc.scan == (0x01, false) && SpecialKey.tab.scan == (0x0F, false), "Return, Backspace, Esc, Tab")
+    check(SpecialKey.left.scan == (0x4B, true) && SpecialKey.right.scan == (0x4D, true) && SpecialKey.up.scan == (0x48, true)
+        && SpecialKey.down.scan == (0x50, true) && SpecialKey.home.scan == (0x47, true) && SpecialKey.end.scan == (0x4F, true)
+        && SpecialKey.pageUp.scan == (0x49, true) && SpecialKey.pageDown.scan == (0x51, true)
+        && SpecialKey.delete.scan == (0x53, true) && SpecialKey.insert.scan == (0x52, true), "navigation keys are extended")
+    check(SpecialKey.f1.scan == (0x3B, false) && SpecialKey.f4.scan == (0x3E, false) && SpecialKey.f10.scan == (0x44, false)
+        && SpecialKey.f11.scan == (0x57, false) && SpecialKey.f12.scan == (0x58, false), "F keys")
+    check(KeyStroke.up == 1 && KeyStroke.extended == 2 && KeyStroke.unicode == 4, "flag values of winios_display.h")
+    if let header = text(URL(fileURLWithPath: CommandLine.arguments[2]).appendingPathComponent("App/Runtime/winios_display.h")) {
+        check(header.contains("#define WINIOS_KEY_UP              0x0001") && header.contains("#define WINIOS_KEY_EXTENDED        0x0002")
+            && header.contains("#define WINIOS_KEY_UNICODE         0x0004"), "the header still has those values")
+    }
+}
+
+group("keyboard: translator") {
+    func show(_ strokes: [KeyStroke]) -> String {
+        strokes.map { s in
+            (s.isUnicode ? "u" : "") + String(s.code, radix: 16) + (s.flags & KeyStroke.extended != 0 ? "e" : "") + (s.isUp ? "^" : "")
+        }.joined(separator: " ")
+    }
+    var t = KeyboardTranslator()
+    check(show(t.insert("a")) == "u61 u61^", "a letter is text")
+    check(show(t.insert("Hi!")) == "u48 u48^ u69 u69^ u21 u21^", "text keeps its case and symbols")
+    check(show(t.insert("é")) == "ue9 ue9^" && show(t.insert("€")) == "u20ac u20ac^", "non-ASCII text")
+    check(show(t.insert("😀")) == "ud83d ud83d^ ude00 ude00^", "surrogate pair: two units in order")
+    check(show(t.insert("\n")) == "1c 1c^" && show(t.insert("\t")) == "f f^", "Return and Tab are keys")
+    check(show(t.insert("a\nb")) == "u61 u61^ 1c 1c^ u62 u62^", "pasted lines")
+    check(show(t.deleteBackward()) == "e e^", "Backspace")
+    check(show(t.special(.left)) == "4be 4be^" && show(t.special(.f5)) == "3f 3f^" && show(t.special(.esc)) == "1 1^", "bar keys")
+
+    // Ctrl+S: modifier down, key down, key up, modifier up; then the latch is empty.
+    t.toggle(.ctrl)
+    check(t.latch.isArmed(.ctrl) && !t.latch.isArmed(.alt), "Ctrl armed")
+    check(show(t.insert("s")) == "1d 1f 1f^ 1d^", "Ctrl+S as key presses")
+    check(t.latch.isEmpty && show(t.insert("s")) == "u73 u73^", "the next letter is text again")
+    t.toggle(.alt)
+    check(show(t.insert("f")) == "38 21 21^ 38^" && t.latch.isEmpty, "Alt+F")
+    t.toggle(.ctrl); t.toggle(.ctrl)
+    check(t.latch.isEmpty && show(t.insert("z")) == "u7a u7a^", "a second tap disarms")
+    t.toggle(.shift); t.toggle(.ctrl)
+    check(show(t.insert("s")) == "1d 2a 1f 1f^ 2a^ 1d^", "Ctrl+Shift+S: pressed in a fixed order, released in reverse")
+    t.toggle(.ctrl)
+    check(show(t.insert("S")) == "1d 2a 1f 1f^ 2a^ 1d^", "Ctrl with a capital adds Shift")
+    t.toggle(.ctrl)
+    check(show(t.insert("1")) == "1d 2 2^ 1d^", "Ctrl+1")
+    t.toggle(.ctrl)
+    check(show(t.insert("+")) == "1d 2a d d^ 2a^ 1d^", "Ctrl with + is Ctrl+Shift+=")
+    t.toggle(.ctrl); t.toggle(.alt); t.toggle(.shift)
+    check(show(t.special(.delete)) == "1d 38 2a 53e 53e^ 2a^ 38^ 1d^" && t.latch.isEmpty, "Ctrl+Alt+Shift+Del")
+    t.toggle(.shift)
+    check(show(t.special(.tab)) == "2a f f^ 2a^", "Shift+Tab")
+    t.toggle(.shift)
+    check(show(t.insert("a")) == "2a 1e 1e^ 2a^", "Shift alone also presses the key")
+    t.toggle(.alt)
+    check(show(t.special(.f4)) == "38 3e 3e^ 38^", "Alt+F4")
+    t.toggle(.ctrl)
+    check(show(t.insert("ab")) == "1d 1e 1e^ 1d^ u62 u62^", "modifiers apply to the first character only")
+    t.toggle(.ctrl)
+    check(show(t.insert("\n")) == "1d 1c 1c^ 1d^" && t.latch.isEmpty, "Ctrl+Return")
+    t.toggle(.ctrl)
+    check(show(t.deleteBackward()) == "1d e e^ 1d^", "Ctrl+Backspace")
+    t.toggle(.ctrl)
+    check(show(t.insert("é")) == "ue9 ue9^" && t.latch.isEmpty, "no key for é: text, and the modifier is used up")
+    t.toggle(.shift)
+    check(show(t.insert("é")) == "uc9 uc9^", "Shift still capitalises it")
+    check(show(t.insert("")) == "", "nothing typed, nothing sent")
+
+    var latch = ModifierLatch()
+    check(latch.toggle(.alt) && latch.toggle(.ctrl) && latch.take() == [.ctrl, .alt] && latch.isEmpty && latch.take().isEmpty, "latch order and reset")
+    check(latch.toggle(.shift) && !latch.toggle(.shift) && latch.isEmpty, "toggle reports the new state")
+    // Every down has its up, in every sequence above's shape.
+    let strokes = KeyboardTranslator.press(scan: 0x1F, modifiers: [.ctrl, .alt, .shift])
+    check(strokes.filter { !$0.isUp }.count == 4 && strokes.filter(\.isUp).count == 4 && strokes.first?.code == 0x1D && strokes.last?.code == 0x1D, "balanced")
+}
+
+group("keyboard: -wine-type and -wine-chord") {
+    check(TypeCommand.parse("hello@5") == [TypeCommand(time: 5, items: [.text("hello")])], "plain text")
+    check(TypeCommand.parse("Hello, World!\\n@6.5") == [TypeCommand(time: 6.5, items: [.text("Hello, World!\n")])], "Return")
+    check(TypeCommand.parse("abc\\b\\bd@3") == [TypeCommand(time: 3, items: [.text("abc"), .backspace, .backspace, .text("d")])], "Backspace")
+    check(TypeCommand.parse("a@3;b\\tc@4.25") == [TypeCommand(time: 3, items: [.text("a")]), TypeCommand(time: 4.25, items: [.text("b\tc")])], "two entries")
+    check(TypeCommand.parse("me@example.org@7") == [TypeCommand(time: 7, items: [.text("me@example.org")])], "the last @ gives the time")
+    check(TypeCommand.parse("a\\x3bb\\\\n\\x40@1") == [TypeCommand(time: 1, items: [.text("a;b\\n@")])], "hex and backslash escapes")
+    check(TypeCommand.parse("C:\\dir\\qq@2") == [TypeCommand(time: 2, items: [.text("C:\\dir\\qq")])], "an unknown escape stays as typed")
+    check(TypeCommand.parse("tail\\@2") == [TypeCommand(time: 2, items: [.text("tail\\")])], "a backslash at the end")
+    check(TypeCommand.parse("nothing").isEmpty && TypeCommand.parse("x@soon").isEmpty && TypeCommand.parse("@4").isEmpty
+        && TypeCommand.parse("").isEmpty, "bad entries are dropped")
+    check(TypeCommand.parse("x@1;bad;y@2").map(\.time) == [1, 2], "a bad entry doesn't take the others with it")
+
+    func chord(_ s: String) -> String {
+        guard let c = ChordCommand.parse(chord: s) else { return "nil" }
+        let key: String
+        switch c.key {
+        case .character(let ch): key = "'\(ch)'"
+        case .special(let k): key = k.rawValue
+        }
+        return (c.modifiers.map(\.rawValue) + [key]).joined(separator: " ")
+    }
+    check(chord("ctrl+s") == "ctrl 's'" && chord("alt+f") == "alt 'f'" && chord("Ctrl+Shift+S") == "ctrl shift 'S'", "letters")
+    check(chord("alt+f4") == "alt f4" && chord("ctrl+home") == "ctrl home" && chord("shift+tab") == "shift tab"
+        && chord("ctrl+alt+del") == "ctrl alt delete" && chord("f5") == "f5" && chord("esc") == "esc"
+        && chord("ctrl+pgdn") == "ctrl pageDown" && chord("ctrl+PageUp") == "ctrl pageUp" && chord("enter") == "enter", "named keys")
+    check(chord("ctrl++") == "ctrl '+'" && chord("+") == "'+'" && chord("ctrl+-") == "ctrl '-'" && chord("x") == "'x'", "the plus key")
+    check(chord("ctrl+ctrl+s") == "ctrl 's'", "a modifier named twice")
+    check(chord("") == "nil" && chord("ctrl+") == "nil" && chord("hyper+s") == "nil" && chord("ctrl+nokey") == "nil" && chord("s+ctrl") == "nil", "bad chords")
+    let parsed = ChordCommand.parse("ctrl+s@9;alt+f@9.5;oops@1;f5")
+    check(parsed.count == 2 && parsed[0] == ChordCommand(time: 9, modifiers: [.ctrl], key: .character("s"))
+        && parsed[1] == ChordCommand(time: 9.5, modifiers: [.alt], key: .character("f")), "entries with times")
+
+    // What the app does with a chord (DesktopKeyboard.perform): arm, then type or press.
+    func perform(_ s: String) -> String {
+        guard let c = ChordCommand.parse(chord: s) else { return "nil" }
+        var t = KeyboardTranslator()
+        for m in c.modifiers { t.toggle(m) }
+        let strokes: [KeyStroke]
+        switch c.key {
+        case .character(let ch): strokes = t.insert(String(ch))
+        case .special(let k): strokes = t.special(k)
+        }
+        return strokes.map { String($0.code, radix: 16) + ($0.isUp ? "^" : "") }.joined(separator: " ")
+    }
+    check(perform("ctrl+s") == "1d 1f 1f^ 1d^" && perform("alt+f") == "38 21 21^ 38^" && perform("alt+f4") == "38 3e 3e^ 38^"
+        && perform("ctrl+z") == "1d 2c 2c^ 1d^" && perform("ctrl+shift+s") == "1d 2a 1f 1f^ 2a^ 1d^", "chords end as the right key presses")
+}
+
 print("\napp-flow: \(passed) checks passed, \(failed) failed")
 for s in skippedGroups { print("SKIPPED: \(s)") }
 exit(failed == 0 ? 0 : 1)

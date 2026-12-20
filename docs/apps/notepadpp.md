@@ -66,3 +66,23 @@ scripts/device-jit-test.sh $U $B [--no-debugger] -run-bottle=npp -import-from-do
 
 Known: when Notepad++ restores a saved window size that fits the desktop it is not maximized
 (`WINIOS_AUTO_MAXIMIZE=1` forces it).
+
+## On-screen keyboard and the shared folder, 2026-12-21
+
+`D:` is the app's Documents folder (the WiniOS folder in the Files app). Test, no debugger:
+
+```sh
+scripts/device-jit-test.sh $U $B --no-debugger -run-bottle=npp -run-exe='Programs\npp\notepad++.exe' \
+  '-run-args=D:\shared-test.txt' -run-screen=fit -wine-scale=2 \
+  '-wine-type=Typed on iOS: Hello, World! (1+2=3)\nsecond line\b\bNE@6' '-wine-chord=ctrl+s@10' \
+  -wine-keyboard=12 -wine-shot=9,11,16
+```
+
+| Check | Result |
+|---|---|
+| Notepad++ opens `D:\shared-test.txt` put there from the Mac | yes |
+| Text through the on-screen keyboard's code path (WM_CHAR), Return, Backspace | arrives exactly as typed |
+| Ctrl+S through the key bar's modifier path | file saved; pulled back from Documents with the new text |
+| iOS keyboard with the Esc/Tab/Ctrl/Alt/Shift bar (`notepadpp-keyboard.png`) | shows; the desktop is shrunk to fit above it (240 pt wide: too small to read, open) |
+
+Not checked by a person yet: typing on the real keyboard keys, the latching modifiers by finger.
