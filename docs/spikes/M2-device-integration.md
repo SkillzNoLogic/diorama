@@ -33,3 +33,17 @@ Run: `scripts/build-inproc-device-test.sh` then `device-jit-test.sh … --no-deb
   Log: `docs/m2/x64-first-run.log`.
 - ✅ **x64 `hello-x86_64.exe` prints `hello from x86_64`** (interpreter and dynarec; box64 patch 0007:
   `mrs CTR_EL0` traps on iOS, so the dynarec's first `ClearCache` raised SIGILL). Details: `docs/m2/x64-bringup.md`.
+
+## 2026-12-20: M2 verified by main on device (box64 0001–0008, wine m2-integrate 0001–0010)
+| Program | Mode | Result | launch → exit |
+|---|---|---|---|
+| hello-aarch64.exe | native ARM64 | ✅ `hello from aarch64` | 1.25 s (4 MB JIT pool) |
+| hello-arm64ec.exe | native ARM64EC | ✅ `hello from arm64ec` | 1.75 s |
+| hello-x86_64.exe | box64ec interpreter (`BOX64_DYNAREC=0`) | ✅ `hello from x86_64` | 1.70 s |
+| hello-x86_64.exe | box64ec dynarec | ✅ `hello from x86_64` | 1.62 s |
+| same, **with Bottle-Maker's prefix template** | dynarec | ✅ ARM64 1.30 s, x64 1.60 s / 1.42 s (warm) | |
+Root cause of the earlier x64 stack overflow: Box64 read `CTR_EL0` (traps on iOS) → patch 0007.
+Template integration fixes in `App/Runtime/wi_wine.c`: copyfile copies *into* an existing dir (create
+parent only); copy symlinks as symlinks + repair `dosdevices/c:`; no `z:` with a template; box64ec.dll
+installed into system32 (registry Wow64\amd64 = box64ec.dll, verified loaded); `USER=winios` always.
+All runs: Mac lldb attached (JIT), debugger never detached.

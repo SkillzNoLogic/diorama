@@ -40,7 +40,7 @@ Small throwaway experiments inside the app, each answering one question:
 Exit: written results in `docs/spikes/`, translator chosen, 32-bit x86 in or out
 for v1. *(2–4 weeks)*
 
-## M2 — Wine boots, headless  *(started 2026-12-20)*
+## M2 — Wine boots, headless  ✅ *done 2026-12-20 (debugger attached)*: ARM64, ARM64EC and **x64 (Box64 interpreter + JIT)** `hello.exe` print on the iPhone, from the prebuilt prefix template
 Groundwork done (details in `docs/m2/`):
 - [x] llvm-mingw 20261215 pinned; builds x64 / ARM64 / ARM64EC `.exe`s (`toolchain.md`)
 - [x] Wine 12.0-rc3 pinned; Mac host tools built; iOS cross-configure works, 15/22 ntdll unix files compile (`wine-port-map.md`)

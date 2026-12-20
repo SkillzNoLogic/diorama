@@ -104,6 +104,8 @@ enum DiagnosticReport {
     private static func wineHello() {
         let docs = out.deletingLastPathComponent()
         let prefix = docs.appendingPathComponent("wine-hello-prefix").path
+        // Never let a previous run's log be mistaken for this run's.
+        try? FileManager.default.removeItem(at: docs.appendingPathComponent("wine.log"))
         let wineLog = docs.appendingPathComponent("wine.log").path
         if args.contains("-wine-fresh") { try? FileManager.default.removeItem(atPath: prefix) }
         log("wine: runtime bundled: \(wi_wine_runtime_present())")

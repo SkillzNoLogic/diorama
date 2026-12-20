@@ -5,6 +5,7 @@
 #include "winios_host.h"
 
 #include <copyfile.h>
+#include <removefile.h>
 #include <dirent.h>
 #include <strings.h>
 #include <dlfcn.h>
@@ -133,15 +134,22 @@ int wi_wine_prepare_prefix(const char *prefix_dir, const char *exe_src, const ch
     if (!exists(p)) {
         char tmpl[1200];
         bundle_path(tmpl, sizeof tmpl, TEMPLATE_REL);
-        if (mkdirs(prefix_dir)) { set_error("mkdir %s: %s", prefix_dir, strerror(errno)); return -1; }
         if (exists(tmpl)) {
+            // copyfile(COPYFILE_RECURSIVE) copies *into* an existing destination directory
+            // (prefix/prefix-template/...), so create only the parent and let it create the prefix.
+            char parent[1200];
+            snprintf(parent, sizeof parent, "%s", prefix_dir);
+            char *slash = strrchr(parent, '/');
+            if (slash) { *slash = 0; if (mkdirs(parent)) { set_error("mkdir %s: %s", parent, strerror(errno)); return -1; } }
+            rmdir(prefix_dir);   // in case an empty one exists
             snprintf(q, sizeof q, "%s/drive_c", tmpl);
             wi_wine_log("prefix: copying template %s -> %s", tmpl, prefix_dir);
-            if (copyfile(tmpl, prefix_dir, NULL, COPYFILE_ALL | COPYFILE_RECURSIVE) != 0) {
+            if (copyfile(tmpl, prefix_dir, NULL, COPYFILE_ALL | COPYFILE_RECURSIVE | COPYFILE_NOFOLLOW) != 0) {
                 set_error("copying prefix template: %s", strerror(errno));
                 return -1;
             }
         } else {
+            if (mkdirs(prefix_dir)) { set_error("mkdir %s: %s", prefix_dir, strerror(errno)); return -1; }
             wi_wine_log("prefix: no template bundled; creating a minimal prefix in %s", prefix_dir);
             const char *dirs[] = { "drive_c/windows/system32", "drive_c/windows/temp",
                                    "drive_c/users/Public", "drive_c/Program Files", "dosdevices" };
@@ -173,15 +181,36 @@ int wi_wine_prepare_prefix(const char *prefix_dir, const char *exe_src, const ch
         closedir(d);
         if (copied) wi_wine_log("prefix: copied %d builtin DLLs into C:\\windows\\system32", copied);
     }
+    // The template registers the x64 emulator as HKLM\Software\Microsoft\Wow64\amd64 =
+    // box64ec.dll (docs/m2/prefix-template.md); the bundle ships it as xtajit64.dll (Wine's
+    // default name). Make sure both names exist in system32.
+    snprintf(q, sizeof q, "%s/drive_c/windows/system32/box64ec.dll", prefix_dir);
+    if (!exists(q)) {
+        char src[1300];
+        snprintf(src, sizeof src, "%s/xtajit64.dll", pedir);
+        if (exists(src) && copyfile(src, q, NULL, COPYFILE_DATA) == 0)
+            wi_wine_log("prefix: installed box64ec.dll (x64 emulator) into system32");
+    }
 
     // dosdevices as ntdll's setup_config_dir() would create them for a new prefix.
     snprintf(q, sizeof q, "%s/dosdevices", prefix_dir);
     mkdirs(q);
     snprintf(q, sizeof q, "%s/dosdevices/c:", prefix_dir);
     struct stat st;
+    // c: must be a symlink to ../drive_c. A recursive copy that followed links would have turned
+    // it into a separate copy of drive_c, so Windows' C: would not see files put in drive_c.
+    if (lstat(q, &st) == 0 && !S_ISLNK(st.st_mode)) {
+        wi_wine_log("prefix: dosdevices/c: is not a symlink; repairing");
+        removefile_state_t rs = removefile_state_alloc();
+        removefile(q, rs, REMOVEFILE_RECURSIVE);
+        removefile_state_free(rs);
+    }
     if (lstat(q, &st)) symlink("../drive_c", q);
+    // z: -> / only for the minimal (no-template) prefix; the template deliberately has no z:
+    // so Windows programs can't see the iOS root filesystem.
     snprintf(q, sizeof q, "%s/dosdevices/z:", prefix_dir);
-    if (lstat(q, &st)) symlink("/", q);
+    { char tmpl[1200]; bundle_path(tmpl, sizeof tmpl, TEMPLATE_REL);
+      if (!exists(tmpl) && lstat(q, &st)) symlink("/", q); }
 
     if (exe_src && exe_name) {
         snprintf(q, sizeof q, "%s/drive_c/%s", prefix_dir, exe_name);
@@ -417,7 +446,7 @@ int wi_wine_launch_ex(const wi_wine_options *o, const char *prefix_dir,
     setenv("WINEPREFIX", prefix_dir, 1);
     if (o->winedebug) setenv("WINEDEBUG", o->winedebug, 1);
     if (!getenv("LANG")) setenv("LANG", "en_US.UTF-8", 1);
-    if (!getenv("USER")) setenv("USER", "winios", 1);
+    setenv("USER", "winios", 1);   // must match the template's user profile (C:\\users\\winios)
     unsetenv("WINEDLLPATH");  // dll_dir comes from ntdll.so's location in the bundle
     unsetenv("WINELOADER");
     wi_wine_log("env: WINEPREFIX=%s WINEDEBUG=%s LANG=%s HOME=%s", prefix_dir,
