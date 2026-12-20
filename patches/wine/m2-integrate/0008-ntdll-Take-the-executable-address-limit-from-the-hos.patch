@@ -1,0 +1,237 @@
+From 1b2bf0e523422fa84e8cf7642f06cca65334c3ae Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 15:50:11 +1100
+Subject: [PATCH 08/10] ntdll: Take the executable address limit from the host
+ and keep data above it.
+
+Only memory below the debugger protocol's limit can be primed: 64 GB
+for StikDebug (36-bit addresses), and on iOS 27 the only free space
+below 64 GB is the app's own ~2 GB (0x1_0000_0000-0x1_8000_0000), shared
+with malloc and thread stacks. Free space for everything else starts at
+0x70_0000_0000.
+
+Host hooks version 2 adds exec_address_limit (0 = 64 GB, -1 = none);
+version 1 tables are still accepted. Native images, native executable
+allocations and the JIT pool must be below it. Other new views (data,
+stacks, x86-64 images) are placed above it with a kernel address hint
+when the address space has room there, so they don't use up the
+primeable range.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/unix_private.h |  1 +
+ dlls/ntdll/unix/virtual.c      | 63 +++++++++++++++++++++++++++++-----
+ dlls/ntdll/unix/winios.c       | 23 ++++++++++---
+ include/wine/winios_host.h     | 16 +++++++--
+ 4 files changed, 89 insertions(+), 14 deletions(-)
+
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index af74382..31efd93 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -315,6 +315,7 @@ extern void winios_log( int level, const char *format, ... ) __WINE_PRINTF_ATTR(
+ extern void winios_init( UINT_PTR page_size );
+ extern const struct winios_host_hooks *winios_get_hooks(void);
+ extern BOOL winios_jit_available(void);
++extern UINT_PTR winios_exec_limit(void);
+ extern BOOL winios_exec_is_primed( const void *addr );
+ extern BOOL winios_exec_any_primed( const void *start, const void *end );
+ extern BOOL winios_exec_all_primed( const void *start, const void *end );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 1c729a3..dc9bfa0 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -151,9 +151,6 @@ struct file_view
+ #define VPROT_NATIVE_CODE      0x1000  /* WiniOS: native (ARM64/ARM64EC) code here needs host PROT_EXEC */
+ #define VPROT_JIT_POOL         0x2000  /* WiniOS: block of the app's pre-primed JIT pool (rx side) */
+ 
+-/* the JIT protocol (StikDebug) can only prepare memory below 64 GB */
+-#define WINIOS_JIT_LIMIT ((ULONG_PTR)0x1000000000)
+-
+ /* Conversion from VPROT_* to Win32 flags */
+ static const BYTE VIRTUAL_Win32Flags[16] =
+ {
+@@ -2068,6 +2065,48 @@ static void *map_anon_area( size_t size, int unix_prot, size_t align_mask )
+ }
+ 
+ 
++#ifdef __WINIOS__
++
++/***********************************************************************
++ *           winios_map_data_area
++ *
++ * On iOS only the memory below the host's exec limit can be primed, and below
++ * 64 GB that is just the app's own ~2 GB. Keep memory that will never hold
++ * native code (data, stacks, x86-64 images) above the limit when there is room
++ * there, by giving the kernel a hint. Returns NULL to fall back to the normal
++ * placement.
++ */
++static void *winios_map_data_area( void *start, void *end, size_t size, int unix_prot, size_t align_mask )
++{
++    char *hint = (char *)winios_exec_limit();
++    size_t total_size = size + align_mask + 1;
++    char *ptr;
++
++    if (hint < (char *)start) hint = start;
++    if (hint >= (char *)end || (char *)end - hint < total_size) return NULL;
++    if (hint >= (char *)host_addr_space_limit) return NULL;  /* no limit, or nothing above it */
++
++    ptr = mmap( hint, total_size, unix_prot, MAP_PRIVATE | MAP_ANON, -1, 0 );
++    if (ptr == MAP_FAILED) return NULL;
++    if (ptr < hint || ptr + total_size > (char *)end)
++    {
++        munmap( ptr, total_size );
++        return NULL;
++    }
++    if ((ULONG_PTR)ptr & align_mask)
++    {
++        size_t extra = align_mask + 1 - ((ULONG_PTR)ptr & align_mask);
++        munmap( ptr, extra );
++        ptr += extra;
++        total_size -= extra;
++    }
++    if (total_size > size) munmap( ptr + size, total_size - size );
++    return ptr;
++}
++
++#endif  /* __WINIOS__ */
++
++
+ /***********************************************************************
+  *           map_reserved_area
+  *
+@@ -2317,6 +2356,14 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+         if (limit_high && (void *)limit_high < end) end = (char *)limit_high + 1;
+         if (top_down && limit_high == user_space_wow_limit) end = (char *)end - top_down_wow_offset;
+ 
++#ifdef __WINIOS__
++        if (!top_down && !((vprot & VPROT_NATIVE_CODE) && (vprot & VPROT_EXEC)) &&
++            (ptr = winios_map_data_area( start, end, host_size, unix_prot, align_mask )))
++        {
++            TRACE( "got mem above the exec limit %p-%p\n", ptr, (char *)ptr + size );
++        }
++        else
++#endif
+         if ((ptr = alloc_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
+         {
+             TRACE( "got mem in reserved area %p-%p\n", ptr, (char *)ptr + size );
+@@ -3669,11 +3716,11 @@ static NTSTATUS map_image_view( struct file_view **view_ret, struct pe_image_inf
+     if (!limit_high) limit_high = (ULONG_PTR)user_space_limit;
+ #ifdef __WINIOS__
+     /* ARM64, ARM64EC and ARM64X images contain native code: their code pages are
+-     * primed, which only works below 64 GB. Pure x86-64 images are emulated. */
++     * primed, which only works below the host's exec limit. Pure x86-64 images are emulated. */
+     if (image_info->machine == IMAGE_FILE_MACHINE_ARM64 || image_info->is_hybrid)
+     {
+         vprot |= VPROT_NATIVE_CODE;
+-        limit_high = min( limit_high, WINIOS_JIT_LIMIT - 1 );
++        limit_high = min( limit_high, winios_exec_limit() - 1 );
+         if (limit_low >= limit_high) return STATUS_CONFLICTING_ADDRESSES;
+     }
+ #endif
+@@ -5570,8 +5617,8 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+     {
+         if (vprot & VPROT_WRITE) return STATUS_DYNAMIC_CODE_BLOCKED;  /* W^X */
+         if ((type & MEM_COMMIT) && !winios_jit_available()) return STATUS_DYNAMIC_CODE_BLOCKED;
+-        /* the debugger can only prepare memory below 64 GB */
+-        if (!limit_high || limit_high > WINIOS_JIT_LIMIT - 1) limit_high = WINIOS_JIT_LIMIT - 1;
++        /* the debugger can only prepare memory below the host's limit (64 GB for StikDebug) */
++        if (!limit_high || limit_high > winios_exec_limit() - 1) limit_high = winios_exec_limit() - 1;
+     }
+ #endif
+ 
+@@ -5698,7 +5745,7 @@ NTSTATUS winios_jit_alloc( void *args )
+     ret = hooks->jit_alloc( size, host_page_size, &rx, &rw );
+     if (ret == WINIOS_JIT_UNAVAILABLE) status = STATUS_DYNAMIC_CODE_BLOCKED;
+     else if (ret != WINIOS_JIT_OK || !rx || !rw) status = STATUS_NO_MEMORY;
+-    else if ((((UINT_PTR)rx | (UINT_PTR)rw) & host_page_mask) || (UINT_PTR)rx + size > WINIOS_JIT_LIMIT)
++    else if ((((UINT_PTR)rx | (UINT_PTR)rw) & host_page_mask) || (UINT_PTR)rx + size > winios_exec_limit())
+     {
+         winios_log( WINIOS_LOG_ERROR, "jit_alloc returned an unusable block rx %p rw %p size %#zx", rx, rw, size );
+         status = STATUS_NO_MEMORY;
+diff --git a/dlls/ntdll/unix/winios.c b/dlls/ntdll/unix/winios.c
+index e9a98ff..facc778 100644
+--- a/dlls/ntdll/unix/winios.c
++++ b/dlls/ntdll/unix/winios.c
+@@ -79,8 +79,9 @@ DECLSPEC_EXPORT int __wine_winios_set_host_hooks( const struct winios_host_hooks
+     size_t size;
+ 
+     if (wine_started) return -2;
+-    if (!hooks || hooks->size < sizeof(struct winios_host_hooks)) return -1;
+-    if (hooks->version != WINIOS_HOST_HOOKS_VERSION) return -1;
++    if (!hooks || hooks->size < WINIOS_HOST_HOOKS_V1_SIZE) return -1;
++    if (hooks->version < 1 || hooks->version > WINIOS_HOST_HOOKS_VERSION) return -1;
++    if (hooks->version >= 2 && hooks->size < sizeof(struct winios_host_hooks)) return -1;
+     if (!hooks->jit_make_executable_at || !hooks->jit_release_alias || !hooks->jit_flush) return -1;
+     if (hooks->jit_alloc && !hooks->jit_free) return -1;
+ 
+@@ -141,9 +142,23 @@ void winios_init( UINT_PTR page_size )
+     if (host_hooks.host_page_size && host_hooks.host_page_size() != page_size)
+         winios_log( WINIOS_LOG_ERROR, "host page size mismatch: app says %zu, sysconf says %zu",
+                     host_hooks.host_page_size(), (size_t)page_size );
+-    winios_log( WINIOS_LOG_INFO, "host hooks v%u: jit_alloc %s, jit_available %s",
++    winios_log( WINIOS_LOG_INFO, "host hooks v%u: jit_alloc %s, jit_available %s, exec limit %p",
+                 host_hooks.version, host_hooks.jit_alloc ? "yes" : "no",
+-                host_hooks.jit_available ? (host_hooks.jit_available() ? "yes" : "no now") : "assumed" );
++                host_hooks.jit_available ? (host_hooks.jit_available() ? "yes" : "no now") : "assumed",
++                (void *)winios_exec_limit() );
++}
++
++
++/***********************************************************************
++ *           winios_exec_limit
++ *
++ * Exclusive upper bound of the addresses that can be made executable.
++ */
++UINT_PTR winios_exec_limit(void)
++{
++    if (!host_hooks_set || host_hooks.version < 2 || !host_hooks.exec_address_limit)
++        return (UINT_PTR)0x1000000000;  /* 64 GB, StikDebug's address encoding */
++    return host_hooks.exec_address_limit;
+ }
+ 
+ 
+diff --git a/include/wine/winios_host.h b/include/wine/winios_host.h
+index 4e9d74c..cd2a7a5 100644
+--- a/include/wine/winios_host.h
++++ b/include/wine/winios_host.h
+@@ -47,7 +47,8 @@
+ extern "C" {
+ #endif
+ 
+-#define WINIOS_HOST_HOOKS_VERSION 1
++#define WINIOS_HOST_HOOKS_VERSION 2
++#define WINIOS_HOST_HOOKS_V1_SIZE offsetof( struct winios_host_hooks, exec_address_limit )
+ 
+ /* jit_alloc results */
+ #define WINIOS_JIT_OK          0  /* *rx and *rw are set */
+@@ -63,7 +64,8 @@ extern "C" {
+ struct winios_host_hooks
+ {
+     /* sizeof(struct winios_host_hooks) as compiled by the app, and
+-     * WINIOS_HOST_HOOKS_VERSION. ntdll copies the table; the app may free it. */
++     * WINIOS_HOST_HOOKS_VERSION. ntdll copies the table; the app may free it.
++     * Version 1 tables (size WINIOS_HOST_HOOKS_V1_SIZE) are still accepted. */
+     unsigned int size;
+     unsigned int version;
+ 
+@@ -121,6 +123,16 @@ struct winios_host_hooks
+     /* Last error text of the calling thread's failed jit_* call, for logs
+      * (wi_jit_error). NULL: no detail. */
+     const char *(*jit_error)( void );
++
++    /* ---- version 2 ---- */
++
++    /* Exclusive upper bound of the addresses jit_make_executable_at can prime.
++     * ntdll places native images and native executable memory below it, and
++     * keeps other memory (x86-64 images, heaps, stacks) above it when the
++     * address space allows, so the primeable range isn't used up by data.
++     * 0: 0x10_0000_0000 (64 GB; StikDebug's universal.js encodes addresses with
++     * 36 bits). (size_t)-1: no limit (e.g. WiniOS's own lldb server). */
++    size_t exec_address_limit;
+ };
+ 
+ /* Exported by ntdll.so. Call once, after dlopen("ntdll.so") and before
+-- 
+2.54.0 (Apple Git-157)
+

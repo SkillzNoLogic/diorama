@@ -24,7 +24,9 @@ extern void winios_exec_add(void *, void *);
 extern void winios_exec_remove(void *, void *);
 extern void *winios_prime(void *, size_t, const char *);
 extern void winios_prime_done(void *, size_t);
-extern BOOL winios_unprime(void *, size_t, int);
+extern void winios_exec_forget(void *, void *);
+extern void *winios_alias_for(const void *);
+extern uintptr_t winios_exec_limit(void);
 extern BOOL winios_jit_available(void);
 
 // ---- stubs for what winios.c uses from the rest of ntdll.so ----
@@ -101,10 +103,16 @@ int main(void) {
     h.size = sizeof h; h.jit_alloc = (void *)1;
     CHECK(__wine_winios_set_host_hooks(&h) == -1, "jit_alloc without jit_free accepted");
     h.jit_alloc = NULL; h.jit_available = h_available; h.log = h_log; h.jit_error = h_err;
+    h.version = 1; h.size = WINIOS_HOST_HOOKS_V1_SIZE;
+    CHECK(__wine_winios_set_host_hooks(&h) == 0, "v1 table refused");
+    h.version = 2; h.size = WINIOS_HOST_HOOKS_V1_SIZE;
+    CHECK(__wine_winios_set_host_hooks(&h) == -1, "short v2 table accepted");
+    h.size = sizeof h; h.exec_address_limit = 0x7000000000;
     CHECK(__wine_winios_set_host_hooks(&h) == 0, "valid table refused");
     winios_init(PG);
     CHECK(__wine_winios_set_host_hooks(&h) == -2, "set after start accepted");
     CHECK(winios_jit_available(), "jit not available");
+    CHECK(winios_exec_limit() == 0x7000000000, "exec limit");
 
     printf("== primed range list (fuzz vs model)\n");
     fuzz_base = (char *)0x300000000;  // never dereferenced
@@ -133,23 +141,28 @@ int main(void) {
     static const unsigned int code[] = { 0x52800540 /* mov w0,#42 */, 0xd65f03c0 /* ret */ };
     memcpy((char *)alias + 100 * 4, code, sizeof code);
     winios_prime_done(mem + PG, 2 * PG);
-    CHECK(release_calls == 1 && flush_calls == 1, "done: release %d flush %d", release_calls, flush_calls);
+    CHECK(release_calls == 0 && flush_calls == 1, "done: release %d flush %d", release_calls, flush_calls);
+    CHECK(winios_alias_for(mem + PG + 400) == (char *)alias + 400, "alias kept");
+    CHECK(winios_alias_for(mem) == NULL, "alias for unprimed page");
     int (*fn)(void) = (int (*)(void))(mem + PG + 400);
     CHECK(fn() == 42, "code didn't run");
 
-    printf("== unprime: writable copy, no longer primed\n");
-    CHECK(winios_unprime(mem + PG, PG, PROT_READ | PROT_WRITE), "unprime failed");
-    CHECK(!winios_exec_is_primed(mem + PG) && winios_exec_is_primed(mem + 2 * PG), "list after unprime");
-    same = 1; for (size_t i = PG; i < 2 * PG; i++) if (i < PG + 400 || i >= PG + 408) same &= mem[i] == (char)(i * 7);
-    CHECK(same && !memcmp(mem + PG + 400, code, sizeof code), "contents lost by unprime");
-    mem[PG + 5] = 1;  // writable now
-    CHECK(mem[PG + 5] == 1, "not writable");
+    printf("== forget: primed pages unmapped, alias released\n");
+    void *saved_alias = last_alias;
+    winios_exec_forget(mem + PG, mem + 2 * PG);
+    CHECK(release_calls == 1, "release %d", release_calls);
+    CHECK(!winios_exec_is_primed(mem + PG) && winios_exec_is_primed(mem + 2 * PG), "list after forget");
+    CHECK(winios_alias_for(mem + 2 * PG) == NULL, "alias of the rest released too");
+    CHECK(mmap(mem + PG, PG, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON | MAP_FIXED, -1, 0) == mem + PG, "remap");
+    (void)saved_alias;
 
-    printf("== re-prime the written page (VirtualProtect PAGE_EXECUTE_READ on written data)\n");
+    printf("== prime written data (VirtualProtect PAGE_EXECUTE_READ on written data)\n");
+    memcpy(mem + PG + 400, code, sizeof code);
+    mem[PG + 5] = 1;
     alias = winios_prime(mem + PG, PG, "reprime");
     CHECK(alias != NULL, "reprime failed");
     winios_prime_done(mem + PG, PG);
-    CHECK(fn() == 42 && mem[PG + 5] == 1, "reprimed contents/exec");
+    CHECK(fn() == 42 && mem[PG + 5] == 1, "primed contents/exec");
     CHECK(winios_exec_all_primed(mem + PG, mem + 3 * PG), "ranges not merged");
 
     printf("== failure path: hook refuses\n");

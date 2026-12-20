@@ -1,0 +1,64 @@
+From 7eb4aea10928a3675c25ce14a1930574c3cc3aa7 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 15:50:39 +1100
+Subject: [PATCH 09/10] ntdll: Don't use the server's image ASLR addresses on
+ iOS.
+
+The server assigns EXEs addresses at 0x7ff6_0000_0000+ and DLLs at
+0x6000_0000_0000+, which don't exist in an iOS app's address space
+(max_address 0x80_0000_0000 on iOS 27). Every image then failed to map
+there, was mapped elsewhere and the server reported
+STATUS_IMAGE_NOT_AT_BASE, which init_startup_info() treats as a failure
+for the main EXE (falling back to start.exe).
+
+On iOS don't ask the server for a map address: map_image_view() tries
+the preferred base and otherwise places the image itself (native images
+below the exec limit, others above it). Since most preferred bases
+(e.g. 0x1_8000_0000) are inside the dyld shared region, also accept
+STATUS_IMAGE_NOT_AT_BASE for the main EXE; it is relocated like a DLL.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/virtual.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index dc9bfa0..8769eb9 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3809,6 +3809,10 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
+         return status;
+     }
+ 
++#ifndef __WINIOS__
++    /* On iOS the server's ASLR ranges (0x7ff6_0000_0000+ for EXEs, 0x6000_0000_0000+ for
++     * DLLs) are outside the app's address space; map_image_view() places images instead:
++     * at their preferred base if possible, native ones below the exec limit, others above. */
+     if (!pe_mapping->image.map_addr &&
+         (pe_mapping->image.image_flags & IMAGE_FLAGS_ImageDynamicallyRelocated))
+     {
+@@ -3819,6 +3823,7 @@ static NTSTATUS virtual_map_image( HANDLE mapping, void **addr_ptr, SIZE_T *size
+         }
+         SERVER_END_REQ;
+     }
++#endif
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+ 
+@@ -4205,6 +4210,13 @@ NTSTATUS virtual_map_main_module( HANDLE mapping, USHORT machine )
+         status = virtual_map_image( mapping, &main_module, &size, 0, limit_high, 0,
+                                     pe_mapping, machine, FALSE, 0 );
+         virtual_fill_image_information( &pe_mapping->image, &main_image_info );
++#ifdef __WINIOS__
++        /* Without server ASLR, and with most of the low address space taken by the
++         * dyld shared region, the main EXE often can't get its preferred base. It
++         * has been relocated (native: here, emulated: by the PE loader), so that's
++         * not an error; callers treat any non-zero status as failure. */
++        if (status == STATUS_IMAGE_NOT_AT_BASE) status = STATUS_SUCCESS;
++#endif
+     }
+     free_pe_mapping_info( pe_mapping );
+     return status;
+-- 
+2.54.0 (Apple Git-157)
+

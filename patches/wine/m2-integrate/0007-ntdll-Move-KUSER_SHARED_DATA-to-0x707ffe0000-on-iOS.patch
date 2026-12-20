@@ -1,0 +1,47 @@
+From d58f1a503d1faa01d2c98fa66e94f6ad58da56d2 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 15:49:24 +1100
+Subject: [PATCH 07/10] ntdll: Move KUSER_SHARED_DATA to 0x707ffe0000 on iOS.
+
+On the device (iOS 27.0.1) 0x7_fffe_0000 is inside the dyld shared
+region, which together with a kernel reservation covers
+0x1_8000_0000-0x70_0000_0000, so virtual_init() failed to reserve it.
+0x70_0000_0000-0x80_0000_0000 is free; use 0x70_7ffe_0000 (same low 32
+bits, WINIOS_USD_GUEST_DELTA = 0x70_0000_0000). KUSER_SHARED_DATA is
+never executable, so it doesn't have to be below 64 GB.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ include/wine/winios.h | 10 ++++++----
+ 1 file changed, 6 insertions(+), 4 deletions(-)
+
+diff --git a/include/wine/winios.h b/include/wine/winios.h
+index 53b56ff..ac716e1 100644
+--- a/include/wine/winios.h
++++ b/include/wine/winios.h
+@@ -25,16 +25,18 @@
+  * KUSER_SHARED_DATA.
+  *
+  * Windows maps it at 0x7ffe0000, but iOS can't map anything below 4 GB, so on
+- * iOS Wine maps it at 0x7_fffe_0000 (the Windows address + 0x7_8000_0000; same
+- * low 32 bits, 64 KB aligned, below the 64 GB the JIT protocol can address).
++ * iOS Wine maps it at 0x70_7ffe_0000 (the Windows address + 0x70_0000_0000; same
++ * low 32 bits, 64 KB aligned). On iOS 27 the dyld shared region and a kernel
++ * reservation cover 0x1_8000_0000-0x70_0000_0000; 0x70_0000_0000-0x80_0000_0000
++ * is free. It is never executable, so the JIT protocol's 64 GB limit doesn't apply.
+  * Wine's own code uses WINE_USER_SHARED_DATA_ADDRESS. x86-64 guest code that
+  * reads the Windows address directly must be redirected by the emulator
+  * (box64ec): guest [WINIOS_USD_WINDOWS_ADDRESS, +WINIOS_USD_SIZE) ->
+  * + WINIOS_USD_GUEST_DELTA.
+  */
+ #define WINIOS_USD_WINDOWS_ADDRESS 0x7ffe0000ull
+-#define WINIOS_USD_ADDRESS         0x7fffe0000ull
+-#define WINIOS_USD_GUEST_DELTA     (WINIOS_USD_ADDRESS - WINIOS_USD_WINDOWS_ADDRESS)  /* 0x780000000 */
++#define WINIOS_USD_ADDRESS         0x707ffe0000ull
++#define WINIOS_USD_GUEST_DELTA     (WINIOS_USD_ADDRESS - WINIOS_USD_WINDOWS_ADDRESS)  /* 0x7000000000 */
+ #define WINIOS_USD_SIZE            0x1000
+ 
+ #ifdef __WINIOS__
+-- 
+2.54.0 (Apple Git-157)
+

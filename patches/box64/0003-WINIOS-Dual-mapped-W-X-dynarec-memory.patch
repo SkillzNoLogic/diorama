@@ -1,7 +1,7 @@
 From df0b6c2e3f4d206a2aef52375b2f0c3878861bf8 Mon Sep 17 00:00:00 2001
 From: SkillzNoLogic <ar.filmstudios85@gmail.com>
 Date: Sun, 20 Dec 2026 15:07:55 +1100
-Subject: [PATCH 3/4] [WINIOS] Dual-mapped (W^X) dynarec memory
+Subject: [PATCH 3/6] [WINIOS] Dual-mapped (W^X) dynarec memory
 
 On iOS code memory can only be executed at an r-x address and written through
 a separate rw alias of the same pages (rw = rx + constant delta); a page that

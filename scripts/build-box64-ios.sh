@@ -14,7 +14,7 @@
 #
 # Usage: scripts/build-box64-ios.sh [arm64ec|ios-core|all] [--keep-going]
 # Env:   JOBS (default 4), BUILD_TYPE (default RelWithDebInfo), BOX64_FROM_TREE,
-#        WINIOS_DUALMAP, WINIOS_TEB_TSD_SLOT (see step 1)
+#        WINIOS_DUALMAP, WINIOS_TEB_TSD_SLOT, WINIOS_USD_REDIRECT, WINIOS_USD_ADDRESS (see step 3a)
 set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -98,7 +98,20 @@ build_arm64ec() {
     [[ -n "${slot}" ]] || die "cannot read WINIOS_TEB_TSD_SLOT from shared/winios_teb.h (set WINIOS_TEB_TSD_SLOT)"
     [[ "${slot}" == 0 ]] && echo "   warning: WINIOS_TEB_TSD_SLOT is 0 (placeholder in shared/winios_teb.h)"
     winios_args=(-DWINIOS=ON -DWINIOS_SHARED_DIR="${ROOT}/shared" -DWINIOS_TEB_TSD_SLOT="${slot}")
-    echo "== box64ec.dll (WiniOS: dual-mapped JIT, TEB slot ${slot}) -> ${B}"
+    # KUSER_SHARED_DATA redirect (guest 0x7ffe0000 -> Wine's WINIOS_USD_ADDRESS). The address
+    # is read from Wine's header so the two can't drift; WINIOS_USD_ADDRESS=0x... overrides it,
+    # WINIOS_USD_REDIRECT=0 builds without the redirect.
+    local usd_desc="no KUSER redirect"
+    if [[ "${WINIOS_USD_REDIRECT:-1}" == 1 ]]; then
+      local wine_h="${ROOT}/vendor/wine/include/wine/winios.h"
+      local usd="${WINIOS_USD_ADDRESS:-$(sed -n 's/^#define WINIOS_USD_ADDRESS[[:space:]]\{1,\}\(0[xX][0-9a-fA-F]\{1,\}\).*/\1/p' "${wine_h}" 2>/dev/null | head -1)}"
+      [[ -n "${usd}" ]] || die "cannot read WINIOS_USD_ADDRESS from ${wine_h} (set WINIOS_USD_ADDRESS=0x...)"
+      winios_args+=(-DWINIOS_USD_REDIRECT=ON -DWINIOS_USD_ADDRESS="${usd}")
+      usd_desc="KUSER 0x7ffe0000 -> ${usd}"
+    else
+      winios_args+=(-DWINIOS_USD_REDIRECT=OFF)
+    fi
+    echo "== box64ec.dll (WiniOS: dual-mapped JIT, TEB slot ${slot}, ${usd_desc}) -> ${B}"
   else
     B="${OUT}/arm64ec-stock"
     winios_args=(-DWINIOS=OFF)

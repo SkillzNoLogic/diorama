@@ -1,7 +1,7 @@
 From 01c0f2f49cfc00633b404a8abec9288aafbbcf8d Mon Sep 17 00:00:00 2001
 From: SkillzNoLogic <ar.filmstudios85@gmail.com>
 Date: Sun, 20 Dec 2026 15:36:06 +1100
-Subject: [PATCH 4/6] ntdll: Add the WiniOS host hooks and primed range
+Subject: [PATCH 04/10] ntdll: Add the WiniOS host hooks and primed range
  tracking.
 
 ntdll.so now exports __wine_winios_set_host_hooks(), which the iOS app

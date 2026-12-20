@@ -1,7 +1,7 @@
 From 353d5af32e23546f46fd288e26b0fe6cb6ea001d Mon Sep 17 00:00:00 2001
 From: SkillzNoLogic <ar.filmstudios85@gmail.com>
 Date: Sun, 20 Dec 2026 15:25:42 +1100
-Subject: [PATCH 1/6] include: Add the WiniOS host hooks interface for ntdll.
+Subject: [PATCH 01/10] include: Add the WiniOS host hooks interface for ntdll.
 
 On iOS only an attached debugger can make memory executable, so ntdll's
 Unix side needs the app to do it. winios_host.h defines the table of

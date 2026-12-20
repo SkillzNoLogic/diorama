@@ -1,0 +1,722 @@
+From 24f58873abe1f365dd66bb2130d5c154983be51b Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 15:54:48 +1100
+Subject: [PATCH 10/10] ntdll: Keep mixed code/data host pages executable and
+ emulate their stores on iOS.
+
+With 4 KB section alignment (every llvm-mingw/MSVC EXE and many DLLs)
+code shares a 16 KB host page with the IAT or .data. The previous
+policy let write access win and tried to replace the primed pages with
+writable copies, but iOS refuses MAP_FIXED over primed pages (EPERM on
+the device), so import resolution crashed and hung.
+
+Now a primed host page stays r-x for good, whatever the Windows
+protections of its 4 KB pages become, and the RW alias from the host
+hook is kept for as long as the pages are primed. A store that faults on
+such a page is emulated in the SIGSEGV handler when the 4 KB page it
+targets is writable: the new winios_store.c decodes the A64 store
+(STR/STUR/STRB/STRH in all addressing modes, GPR and FP/SIMD, STP/STNP,
+STLR, STXR/STXP, CAS, LSE atomics, DC ZVA), virtual_winios_write()
+checks the protections and writes through the alias, and the
+instruction is skipped. Emulated stores are serialized, so atomics stay
+atomic among themselves.
+
+When pages are unmapped or replaced, primed ones are munmap()ed first
+and their aliases released (jit_release_alias), since MAP_FIXED over
+them fails.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/ntdll/Makefile.in         |   1 +
+ dlls/ntdll/unix/signal_arm64.c |   9 ++
+ dlls/ntdll/unix/unix_private.h |   8 +-
+ dlls/ntdll/unix/virtual.c      |  97 +++++++++---
+ dlls/ntdll/unix/winios.c       | 123 ++++++++++++---
+ dlls/ntdll/unix/winios_store.c | 273 +++++++++++++++++++++++++++++++++
+ include/wine/winios_host.h     |  18 ++-
+ 7 files changed, 473 insertions(+), 56 deletions(-)
+ create mode 100644 dlls/ntdll/unix/winios_store.c
+
+diff --git a/dlls/ntdll/Makefile.in b/dlls/ntdll/Makefile.in
+index 876176d..271f22f 100644
+--- a/dlls/ntdll/Makefile.in
++++ b/dlls/ntdll/Makefile.in
+@@ -70,6 +70,7 @@ SOURCES = \
+ 	unix/thread.c \
+ 	unix/virtual.c \
+ 	unix/winios.c \
++	unix/winios_store.c \
+ 	unwind.c \
+ 	version.c \
+ 	wcstring.c
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index 7d869c9..dbcb224 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1288,6 +1288,8 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
+ }
+ 
+ 
++
++
+ /**********************************************************************
+  *		segv_handler
+  *
+@@ -1335,6 +1337,13 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+         leave_handler( data, sigcontext );
+         return;
+     }
++#ifdef __WINIOS__
++    if (rec.ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT && winios_emulate_store( sigcontext ))
++    {
++        leave_handler( data, sigcontext );
++        return;
++    }
++#endif
+     if (handle_syscall_fault( data, sigcontext, &rec )) return;
+ 
+     save_context( &context, sigcontext );
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 31efd93..d40125a 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -323,7 +323,13 @@ extern void winios_exec_add( void *start, void *end );
+ extern void winios_exec_remove( void *start, void *end );
+ extern void *winios_prime( void *addr, size_t size, const char *what );
+ extern void winios_prime_done( void *addr, size_t size );
+-extern BOOL winios_unprime( void *addr, size_t size, int unix_prot );
++extern void winios_flush( void *addr, size_t size );
++extern void *winios_alias_for( const void *addr );
++extern void winios_exec_forget( void *start, void *end );
++extern BOOL virtual_winios_write( void *addr, const void *data, size_t size, BOOL check_only );
++#if defined(__aarch64__) && defined(__APPLE__)
++extern BOOL winios_emulate_store( ucontext_t *ctx );
++#endif
+ extern NTSTATUS winios_jit_alloc( void *args );
+ extern NTSTATUS winios_jit_free( void *args );
+ extern NTSTATUS winios_host_page_size( void *args );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 8769eb9..43d7c4c 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -222,9 +222,10 @@ static struct list teb_list = LIST_INIT( teb_list );
+ #define VIRTUAL_DEBUG_DUMP_VIEW(view) do { if (TRACE_ON(virtual)) dump_view(view); } while (0)
+ 
+ #ifdef __WINIOS__
+-/* the host pages in [start, start+size) are being replaced or unmapped: they are no longer primed */
++/* the host pages in [start, start+size) are about to be replaced or unmapped: unmap the primed
++ * ones (iOS refuses MAP_FIXED over them) and forget them and their aliases */
+ #define WINIOS_FORGET_EXEC(start,size) \
+-    winios_exec_remove( ROUND_ADDR( (start), host_page_mask ), \
++    winios_exec_forget( ROUND_ADDR( (start), host_page_mask ), \
+                         (char *)ROUND_SIZE( 0, (char *)(start) + (size), host_page_mask ))
+ #else
+ #define WINIOS_FORGET_EXEC(start,size) do { } while (0)
+@@ -1808,50 +1809,98 @@ static int winios_host_prot( const char *page, BYTE set, BYTE clear, BOOL native
+  *           winios_apply_prot
+  *
+  * Apply a host protection to a run of host pages that are either all primed or
+- * all not primed. Primed pages are r-x and must never be made writable in place:
+- *  - executable, not writable: prime them if needed (contents are preserved);
+- *  - writable: if primed, replace them by writable copies (no longer executable;
+- *    priming them again later is a move-and-copy, done by the host hook);
+- *  - neither: primed pages stay r-x (readable; un-priming would cost a re-prime).
+- * Writable wins over executable: a 16 KB host page that mixes code and writable
+- * data can't run code while it is writable.
++ * all not primed:
++ *  - executable (native view), not primed: prime them; contents are preserved
++ *    (move-and-copy by the hook if they were touched). Also when the host page
++ *    is writable too (code and data sharing a 16 KB page): executable wins.
++ *  - primed: nothing. Primed pages stay r-x for good; iOS can't make them
++ *    writable or replace them in place. Stores to their writable 4 KB pages
++ *    fault and are emulated through the kept RW alias (virtual_winios_write).
++ *    No-access/guard protections aren't enforced on them.
++ *  - otherwise: mprotect.
+  */
+ static BOOL winios_prime_failed;
+ 
+ static int winios_apply_prot( char *addr, size_t size, int prot, BOOL primed )
+ {
+-    void *alias;
+-
+-    if ((prot & PROT_EXEC) && (prot & PROT_WRITE))
+-    {
+-        WARN( "write+exec requested for native code at %p-%p, dropping exec\n", addr, addr + size );
+-        prot &= ~PROT_EXEC;
+-    }
++    if (primed) return 0;
+     if (prot & PROT_EXEC)
+     {
+-        if (primed) return 0;
+-        if (!(alias = winios_prime( addr, size, "protection change" )))
++        if (!winios_prime( addr, size, "protection change" ))
+         {
+             winios_prime_failed = TRUE;
+             mprotect( addr, size, prot & ~PROT_EXEC );
+             return -1;
+         }
+         winios_prime_done( addr, size );
++        if (prot & PROT_WRITE)
++            TRACE( "%p-%p mixes code and writable data; writes will be emulated\n", addr, addr + size );
+         return 0;
+     }
+-    if (primed)
++    return mprotect( addr, size, prot );
++}
++
++
++/***********************************************************************
++ *           virtual_winios_write
++ *
++ * Perform a store that faulted on a primed (r-x) host page, through the page's
++ * RW alias, if the Windows protection of every 4 KB page it touches allows
++ * writing. Parts of the store that fall on ordinary writable pages are written
++ * directly. With check_only, only check. Called from the SIGSEGV handler.
++ */
++BOOL virtual_winios_write( void *addr, const void *data, size_t size, BOOL check_only )
++{
++    char *ptr, *end = (char *)addr + size;
++    BOOL ret = TRUE, flush = FALSE, aliased = FALSE;
++    const char *src = data;
++
++    if (!size || end < (char *)addr) return FALSE;
++    mutex_lock( &virtual_mutex );  /* no need for signal masking inside signal handler */
++    for (ptr = addr; ptr < end; ptr = (char *)ROUND_ADDR( ptr, page_mask ) + page_size)
++    {
++        BYTE vprot = get_page_vprot( ptr );
++
++        if (!(vprot & VPROT_COMMITTED) || (vprot & VPROT_GUARD) ||
++            !(vprot & (VPROT_WRITE | VPROT_WRITECOPY)))
++        {
++            ret = FALSE;
++            break;
++        }
++        if (winios_alias_for( ptr )) aliased = TRUE;
++        else if (winios_exec_is_primed( ptr ) ||
++                 !(get_unix_prot( get_host_page_vprot( ptr )) & PROT_WRITE))
++        {
++            ret = FALSE;  /* primed without an alias, or not writable on the host */
++            break;
++        }
++    }
++    if (ret && !aliased) ret = FALSE;  /* not ours: a fault on an ordinary page */
++    if (ret && !check_only)
+     {
+-        if (!(prot & PROT_WRITE)) return 0;
+-        return winios_unprime( addr, size, prot ) ? 0 : -1;
++        for (ptr = addr; ptr < end; )
++        {
++            char *next = min( end, (char *)ROUND_ADDR( ptr, page_mask ) + page_size );
++            char *dst = winios_alias_for( ptr );
++            BYTE vprot = get_page_vprot( ptr );
++
++            memcpy( dst ? dst : ptr, src, next - ptr );
++            if (vprot & VPROT_EXEC) flush = TRUE;
++            if (vprot & VPROT_WRITEWATCH) set_page_vprot_bits( ptr, next - ptr, 0, VPROT_WRITEWATCH );
++            src += next - ptr;
++            ptr = next;
++        }
++        if (flush) winios_flush( addr, size );
+     }
+-    return mprotect( addr, size, prot );
++    mutex_unlock( &virtual_mutex );
++    return ret;
+ }
+ 
+ /***********************************************************************
+  *           mprotect_range
+  *
+- * iOS version: apply the protections from the per-page bytes, priming or
+- * un-priming host pages as needed.
++ * iOS version: apply the protections from the per-page bytes, priming host
++ * pages that become executable (see winios_apply_prot).
+  */
+ static int mprotect_range( void *base, size_t size, BYTE set, BYTE clear )
+ {
+diff --git a/dlls/ntdll/unix/winios.c b/dlls/ntdll/unix/winios.c
+index facc778..bcfbf03 100644
+--- a/dlls/ntdll/unix/winios.c
++++ b/dlls/ntdll/unix/winios.c
+@@ -22,9 +22,9 @@
+  * On iOS a page can only execute if it was never touched, was made r-x, and
+  * was then written once by an attached debugger ("primed"). The app does the
+  * debugger part (struct winios_host_hooks, wine/winios_host.h); this file keeps
+- * the hook table and the list of host page ranges ntdll has primed, and has the
+- * helpers virtual.c uses to prime ranges and to turn them back into ordinary
+- * writable memory. The policy itself (which memory gets primed) is in virtual.c.
++ * the hook table, the list of host page ranges ntdll has primed and their RW
++ * aliases, and the helpers virtual.c uses to prime and forget ranges. The policy
++ * itself (which memory gets primed) is in virtual.c.
+  *
+  * All functions except __wine_winios_set_host_hooks() and winios_log() must be
+  * called with virtual_mutex held.
+@@ -68,6 +68,18 @@ struct exec_range
+ static struct exec_range *exec_ranges;
+ static unsigned int exec_count, exec_capacity;
+ 
++/* RW aliases of primed ranges, one per successful prime, kept while the pages
++ * stay primed: writes to writable 4 KB pages that share a host page with code
++ * go through them (see virtual_winios_write). Sorted, non-overlapping. */
++struct alias_range
++{
++    char *start;
++    char *end;
++    char *alias;
++};
++static struct alias_range *alias_ranges;
++static unsigned int alias_count, alias_capacity;
++
+ 
+ /***********************************************************************
+  *           __wine_winios_set_host_hooks   (ntdll.so)
+@@ -314,6 +326,32 @@ void winios_exec_add( void *start_ptr, void *end_ptr )
+ }
+ 
+ 
++/* record the alias of a newly primed range */
++static void add_alias_range( char *start, size_t size, char *alias )
++{
++    unsigned int pos;
++
++    if (alias_count == alias_capacity)
++    {
++        unsigned int new_capacity = max( 64, alias_capacity * 2 );
++        struct alias_range *new_ranges = realloc( alias_ranges, new_capacity * sizeof(*new_ranges) );
++        if (!new_ranges)
++        {
++            ERR( "out of memory for the alias list\n" );
++            return;
++        }
++        alias_ranges = new_ranges;
++        alias_capacity = new_capacity;
++    }
++    for (pos = alias_count; pos && alias_ranges[pos - 1].start > start; pos--) ;
++    memmove( &alias_ranges[pos + 1], &alias_ranges[pos], (alias_count - pos) * sizeof(*alias_ranges) );
++    alias_ranges[pos].start = start;
++    alias_ranges[pos].end = start + size;
++    alias_ranges[pos].alias = alias;
++    alias_count++;
++}
++
++
+ /***********************************************************************
+  *           winios_prime
+  *
+@@ -340,6 +378,7 @@ void *winios_prime( void *addr, size_t size, const char *what )
+     }
+     TRACE( "primed %p-%p (%s), alias %p\n", addr, (char *)addr + size, what, alias );
+     winios_exec_add( addr, (char *)addr + size );
++    add_alias_range( addr, size, alias );
+     return alias;
+ }
+ 
+@@ -347,38 +386,76 @@ void *winios_prime( void *addr, size_t size, const char *what )
+ /***********************************************************************
+  *           winios_prime_done
+  *
+- * Flush the range primed by winios_prime() and drop its alias.
++ * Flush the range primed by winios_prime() after writing through its alias.
++ * The alias stays mapped until the range is forgotten.
+  */
+ void winios_prime_done( void *addr, size_t size )
+ {
+     host_hooks.jit_flush( addr, size );
+-    if (!host_hooks.jit_release_alias( addr ))
+-        winios_log( WINIOS_LOG_WARN, "can't release the alias of %p: %s", addr, winios_hook_error() );
+ }
+ 
+ 
+ /***********************************************************************
+- *           winios_unprime
++ *           winios_flush
++ */
++void winios_flush( void *addr, size_t size )
++{
++    if (host_hooks_set) host_hooks.jit_flush( addr, size );
++}
++
++
++/***********************************************************************
++ *           winios_alias_for
+  *
+- * Replace primed pages by ordinary anonymous pages with the same contents and
+- * the given protection. The pages are no longer executable afterwards.
++ * The RW alias address of a byte in a primed range, or NULL.
+  */
+-BOOL winios_unprime( void *addr, size_t size, int unix_prot )
++void *winios_alias_for( const void *addr )
+ {
+-    void *copy = anon_mmap_alloc( size, PROT_READ | PROT_WRITE );
++    unsigned int min = 0, max = alias_count;
+ 
+-    if (copy == MAP_FAILED) return FALSE;
+-    memcpy( copy, addr, size );  /* primed pages are r-x, so readable */
+-    if (anon_mmap_fixed( addr, size, PROT_READ | PROT_WRITE, 0 ) != addr)
++    while (min < max)
++    {
++        unsigned int pos = (min + max) / 2;
++        if (alias_ranges[pos].end <= (const char *)addr) min = pos + 1;
++        else max = pos;
++    }
++    if (min < alias_count && alias_ranges[min].start <= (const char *)addr)
++        return alias_ranges[min].alias + ((const char *)addr - alias_ranges[min].start);
++    return NULL;
++}
++
++
++/***********************************************************************
++ *           winios_exec_forget
++ *
++ * The host pages in [start, end) are about to be unmapped or replaced: unmap
++ * the primed ones (iOS refuses MAP_FIXED over primed pages with EPERM, so the
++ * caller's mmap needs them gone), release the aliases that overlap the range,
++ * and forget them.
++ */
++void winios_exec_forget( void *start_ptr, void *end_ptr )
++{
++    char *start = start_ptr, *end = end_ptr;
++    unsigned int pos, i;
++
++    if (start >= end) return;
++    for (pos = find_exec_range( start ); pos < exec_count && exec_ranges[pos].start < end; pos++)
+     {
+-        winios_log( WINIOS_LOG_ERROR, "can't replace %p-%p: %s", addr, (char *)addr + size, strerror(errno) );
+-        munmap( copy, size );
+-        return FALSE;
++        char *s = max( start, exec_ranges[pos].start ), *e = min( end, exec_ranges[pos].end );
++        munmap( s, e - s );
++    }
++    winios_exec_remove( start, end );
++
++    for (i = 0; i < alias_count; )
++    {
++        if (alias_ranges[i].start < end && alias_ranges[i].end > start)
++        {
++            if (!host_hooks.jit_release_alias( alias_ranges[i].start ))
++                winios_log( WINIOS_LOG_WARN, "can't release the alias of %p: %s",
++                            alias_ranges[i].start, winios_hook_error() );
++            memmove( &alias_ranges[i], &alias_ranges[i + 1], (alias_count - i - 1) * sizeof(*alias_ranges) );
++            alias_count--;
++        }
++        else i++;
+     }
+-    memcpy( addr, copy, size );
+-    munmap( copy, size );
+-    if (unix_prot != (PROT_READ | PROT_WRITE)) mprotect( addr, size, unix_prot );
+-    winios_exec_remove( addr, (char *)addr + size );
+-    TRACE( "unprimed %p-%p\n", addr, (char *)addr + size );
+-    return TRUE;
+ }
+diff --git a/dlls/ntdll/unix/winios_store.c b/dlls/ntdll/unix/winios_store.c
+new file mode 100644
+index 0000000..6cf5caa
+--- /dev/null
++++ b/dlls/ntdll/unix/winios_store.c
+@@ -0,0 +1,273 @@
++/*
++ * WiniOS: emulation of stores to primed code pages (ARM64, Darwin)
++ *
++ * Copyright 2026 WiniOS project
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#if defined(__aarch64__) && defined(__APPLE__)
++
++#include <stdarg.h>
++#include <string.h>
++#include <pthread.h>
++#include <signal.h>
++#include <sys/ucontext.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winnt.h"
++#include "winternl.h"
++#include "unix_private.h"
++
++
++/***********************************************************************
++ *           WiniOS store emulation
++ *
++ * On iOS a host page (16 KB) that holds native code is primed r-x for good;
++ * it can never be writable at its own address. When such a page also holds
++ * writable 4 KB Windows pages (4 KB section alignment: .text next to the IAT
++ * or .data), stores to them fault. Emulate the store through the page's RW
++ * alias (virtual_winios_write) and skip the instruction. Covers the A64 store
++ * forms compilers emit: STR/STUR/STRB/STRH (all addressing modes, GPR and
++ * FP/SIMD), STP/STNP, STLR, STXR/STXP, CAS, LSE atomics (SWP, LDADD...) and
++ * DC ZVA. Every emulated store runs under one lock, and every store to such a
++ * page is emulated, so atomics stay atomic among themselves.
++ */
++static pthread_mutex_t store_mutex = PTHREAD_MUTEX_INITIALIZER;
++
++static UINT64 *winios_xptr( ucontext_t *ctx, unsigned int n )
++{
++    if (n < 29) return (UINT64 *)&ctx->uc_mcontext->__ss.__x[n];
++    if (n == 29) return (UINT64 *)&ctx->uc_mcontext->__ss.__fp;
++    return (UINT64 *)&ctx->uc_mcontext->__ss.__lr;
++}
++
++static UINT64 winios_get_x( ucontext_t *ctx, unsigned int n )  /* 31 = XZR */
++{
++    return n == 31 ? 0 : *winios_xptr( ctx, n );
++}
++
++static void winios_set_x( ucontext_t *ctx, unsigned int n, UINT64 val )
++{
++    if (n != 31) *winios_xptr( ctx, n ) = val;
++}
++
++static UINT64 winios_get_base( ucontext_t *ctx, unsigned int n )  /* 31 = SP */
++{
++    return n == 31 ? (UINT64)ctx->uc_mcontext->__ss.__sp : *winios_xptr( ctx, n );
++}
++
++static void winios_set_base( ucontext_t *ctx, unsigned int n, UINT64 val )
++{
++    if (n == 31) ctx->uc_mcontext->__ss.__sp = val;
++    else *winios_xptr( ctx, n ) = val;
++}
++
++static void winios_get_reg( ucontext_t *ctx, BOOL simd, unsigned int n, BYTE *buf, unsigned int size )
++{
++    UINT64 val;
++
++    if (simd) memcpy( buf, &ctx->uc_mcontext->__ns.__v[n], size );
++    else
++    {
++        val = winios_get_x( ctx, n );
++        memcpy( buf, &val, size );
++    }
++}
++
++static INT64 winios_sext( UINT64 val, unsigned int size )
++{
++    unsigned int shift = 64 - size * 8;
++    return (INT64)(val << shift) >> shift;
++}
++
++/* LSE atomics and CAS: read, compute, write back; returns FALSE if not emulated */
++static BOOL winios_emulate_rmw( ucontext_t *ctx, UINT32 insn, UINT64 addr, unsigned int size )
++{
++    unsigned int rs = (insn >> 16) & 31, rt = insn & 31;
++    UINT64 old = 0, operand = winios_get_x( ctx, rs ), new;
++    UINT64 mask = size == 8 ? ~(UINT64)0 : (((UINT64)1 << (size * 8)) - 1);
++
++    if (!virtual_winios_write( (void *)addr, &old, size, TRUE )) return FALSE;
++    memcpy( &old, (void *)addr, size );  /* primed pages are readable */
++    operand &= mask;
++
++    if ((insn & 0x3f000000) == 0x08000000)  /* CAS */
++    {
++        if (old == operand)
++        {
++            new = winios_get_x( ctx, rt ) & mask;
++            if (!virtual_winios_write( (void *)addr, &new, size, FALSE )) return FALSE;
++        }
++        winios_set_x( ctx, rs, old );
++        return TRUE;
++    }
++
++    if ((insn >> 15) & 1)  /* o3: SWP */
++    {
++        if ((insn >> 12) & 7) return FALSE;  /* LDAPR & co. are loads */
++        new = operand;
++    }
++    else switch ((insn >> 12) & 7)
++    {
++    case 0: new = old + operand; break;       /* LDADD */
++    case 1: new = old & ~operand; break;      /* LDCLR */
++    case 2: new = old ^ operand; break;       /* LDEOR */
++    case 3: new = old | operand; break;       /* LDSET */
++    case 4: new = winios_sext( old, size ) > winios_sext( operand, size ) ? old : operand; break;  /* LDSMAX */
++    case 5: new = winios_sext( old, size ) < winios_sext( operand, size ) ? old : operand; break;  /* LDSMIN */
++    case 6: new = old > operand ? old : operand; break;  /* LDUMAX */
++    default: new = old < operand ? old : operand; break; /* LDUMIN */
++    }
++    new &= mask;
++    if (!virtual_winios_write( (void *)addr, &new, size, FALSE )) return FALSE;
++    winios_set_x( ctx, rt, old );
++    return TRUE;
++}
++
++static BOOL emulate_store( ucontext_t *ctx );
++
++BOOL winios_emulate_store( ucontext_t *ctx )
++{
++    BOOL ret;
++
++    pthread_mutex_lock( &store_mutex );
++    ret = emulate_store( ctx );
++    pthread_mutex_unlock( &store_mutex );
++    return ret;
++}
++
++static BOOL emulate_store( ucontext_t *ctx )
++{
++    UINT32 insn = *(const UINT32 *)ctx->uc_mcontext->__ss.__pc;
++    unsigned int rn = (insn >> 5) & 31, rt = insn & 31, size = 0, status_reg = 32;
++    BOOL writeback = FALSE;
++    UINT64 addr, base, wb_val = 0;
++    BYTE buf[256];
++
++    if ((insn & 0x3a000000) == 0x28000000)  /* load/store pair */
++    {
++        unsigned int opc = insn >> 30, simd = (insn >> 26) & 1, idx = (insn >> 23) & 3, scale;
++        INT64 imm7 = ((INT32)(insn << 10)) >> 25;
++
++        if ((insn >> 22) & 1) return FALSE;  /* load */
++        if (!simd) { if (opc == 0) scale = 2; else if (opc == 2) scale = 3; else return FALSE; }
++        else { if (opc == 3) return FALSE; scale = 2 + opc; }
++        imm7 <<= scale;
++        base = winios_get_base( ctx, rn );
++        addr = idx == 1 ? base : base + imm7;
++        if (idx == 1 || idx == 3) { writeback = TRUE; wb_val = base + imm7; }
++        size = 1u << scale;
++        winios_get_reg( ctx, simd, rt, buf, size );
++        winios_get_reg( ctx, simd, (insn >> 10) & 31, buf + size, size );
++        size *= 2;
++    }
++    else if ((insn & 0x3b000000) == 0x39000000 ||  /* unsigned immediate */
++             (insn & 0x3b200000) == 0x38000000 ||  /* unscaled, pre/post-index, unprivileged */
++             (insn & 0x3b200c00) == 0x38200800)    /* register offset */
++    {
++        unsigned int sz = insn >> 30, simd = (insn >> 26) & 1, opc = (insn >> 22) & 3, scale;
++
++        if (!simd) { if (opc) return FALSE; scale = sz; }
++        else if (opc == 0) scale = sz;
++        else if (opc == 2 && sz == 0) scale = 4;
++        else return FALSE;
++        base = winios_get_base( ctx, rn );
++        if ((insn & 0x3b000000) == 0x39000000)
++            addr = base + ((UINT64)((insn >> 10) & 0xfff) << scale);
++        else if ((insn & 0x3b200c00) == 0x38200800)
++        {
++            UINT64 offset = winios_get_x( ctx, (insn >> 16) & 31 );
++            switch ((insn >> 13) & 7)
++            {
++            case 2: offset = (UINT32)offset; break;               /* UXTW */
++            case 3: case 7: break;                                /* LSL / SXTX */
++            case 6: offset = (UINT64)(INT64)(INT32)offset; break; /* SXTW */
++            default: return FALSE;
++            }
++            if ((insn >> 12) & 1) offset <<= scale;
++            addr = base + offset;
++        }
++        else
++        {
++            INT64 imm9 = ((INT32)(insn << 11)) >> 23;
++            unsigned int idx = (insn >> 10) & 3;
++            addr = idx == 1 ? base : base + imm9;
++            if (idx == 1 || idx == 3) { writeback = TRUE; wb_val = base + imm9; }
++        }
++        size = 1u << scale;
++        winios_get_reg( ctx, simd, rt, buf, size );
++    }
++    else if ((insn & 0x3f000000) == 0x08000000)  /* exclusive, ordered, CAS */
++    {
++        unsigned int sz = insn >> 30, o2 = (insn >> 23) & 1, load = (insn >> 22) & 1;
++        unsigned int o1 = (insn >> 21) & 1, rt2 = (insn >> 10) & 31;
++
++        addr = winios_get_base( ctx, rn );
++        if (o2 && o1 && rt2 == 31) return winios_emulate_rmw( ctx, insn, addr, 1u << sz ) &&
++                                          (ctx->uc_mcontext->__ss.__pc += 4, TRUE);
++        if (load) return FALSE;
++        size = 1u << sz;
++        if (!o2 && !o1)  /* STXR, STLXR */
++        {
++            winios_get_reg( ctx, FALSE, rt, buf, size );
++            status_reg = (insn >> 16) & 31;
++        }
++        else if (!o2 && o1)  /* STXP, STLXP */
++        {
++            if (sz < 2) return FALSE;
++            winios_get_reg( ctx, FALSE, rt, buf, size );
++            winios_get_reg( ctx, FALSE, rt2, buf + size, size );
++            size *= 2;
++            status_reg = (insn >> 16) & 31;
++        }
++        else if (o2 && !o1) winios_get_reg( ctx, FALSE, rt, buf, size );  /* STLR, STLLR */
++        else return FALSE;
++    }
++    else if ((insn & 0x3f200c00) == 0x38200000)  /* LSE atomic memory operations */
++    {
++        addr = winios_get_base( ctx, rn );
++        if (!winios_emulate_rmw( ctx, insn, addr, 1u << (insn >> 30) )) return FALSE;
++        ctx->uc_mcontext->__ss.__pc += 4;
++        return TRUE;
++    }
++    else if ((insn & 0xffffffe0) == 0xd50b7420)  /* DC ZVA */
++    {
++        UINT64 dczid;
++        __asm__ __volatile__( "mrs %0, dczid_el0" : "=r" (dczid) );
++        size = 4u << (dczid & 15);
++        if (size > sizeof(buf)) return FALSE;
++        addr = winios_get_x( ctx, rt ) & ~(UINT64)(size - 1);
++        memset( buf, 0, size );
++    }
++    else return FALSE;
++
++    if (!virtual_winios_write( (void *)addr, buf, size, FALSE )) return FALSE;
++    if (status_reg < 32) winios_set_x( ctx, status_reg, 0 );  /* store-exclusive succeeded */
++    if (writeback) winios_set_base( ctx, rn, wb_val );
++    ctx->uc_mcontext->__ss.__pc += 4;
++    return TRUE;
++}
++
++
++#endif  /* __aarch64__ && __APPLE__ */
+diff --git a/include/wine/winios_host.h b/include/wine/winios_host.h
+index cd2a7a5..c307e37 100644
+--- a/include/wine/winios_host.h
++++ b/include/wine/winios_host.h
+@@ -76,16 +76,18 @@ struct winios_host_hooks
+      * (PROT_NONE, r-- or rw-) and host-page aligned. Existing contents MUST be
+      * preserved (pages already touched are moved aside and copied back through
+      * the alias; untouched pages are simply primed). On return the range is r-x.
+-     * Returns NULL on failure (no debugger, detached, address >= 64 GB, ...).
+-     * ntdll writes through the alias, calls jit_flush(addr, len), then always
+-     * calls jit_release_alias(addr) before it returns to its caller. ntdll may
+-     * later unmap or replace the r-x pages without telling the app, and may call
+-     * this again for an overlapping range: the app must not keep per-range state
+-     * beyond the alias. */
++     * Returns NULL on failure (no debugger, detached, address beyond
++     * exec_address_limit, ...). ntdll writes through the alias and calls
++     * jit_flush(addr, len). It keeps the alias for as long as the pages stay
++     * primed (stores to writable 4 KB pages sharing a host page with code are
++     * emulated through it), and calls jit_release_alias(addr) right before it
++     * unmaps the r-x pages. It may then call this again for an overlapping
++     * range. */
+     void *(*jit_make_executable_at)( void *addr, size_t len );
+ 
+-    /* Drop the RW alias made by jit_make_executable_at(addr, ...); the r-x pages
+-     * stay (wi_jit_release_alias). Returns nonzero on success. */
++    /* Drop the RW alias made by jit_make_executable_at(addr, ...) (same addr);
++     * ntdll unmaps the r-x pages itself afterwards (wi_jit_release_alias).
++     * Returns nonzero on success. */
+     int (*jit_release_alias)( void *addr );
+ 
+     /* Make code written through an RW alias visible to instruction fetch at the
+-- 
+2.54.0 (Apple Git-157)
+

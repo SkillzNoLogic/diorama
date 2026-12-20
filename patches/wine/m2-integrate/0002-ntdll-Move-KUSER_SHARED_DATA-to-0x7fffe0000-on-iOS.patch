@@ -1,7 +1,7 @@
 From 4e22dc6080c4e55a388bafc354849910c5d1dfcb Mon Sep 17 00:00:00 2001
 From: SkillzNoLogic <ar.filmstudios85@gmail.com>
 Date: Sun, 20 Dec 2026 15:26:31 +1100
-Subject: [PATCH 2/6] ntdll: Move KUSER_SHARED_DATA to 0x7fffe0000 on iOS.
+Subject: [PATCH 02/10] ntdll: Move KUSER_SHARED_DATA to 0x7fffe0000 on iOS.
 
 iOS can't map anything below 4 GB, so the fixed Windows address
 0x7ffe0000 is unusable and ntdll exits while reserving it. Define the
