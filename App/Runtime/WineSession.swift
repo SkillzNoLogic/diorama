@@ -58,6 +58,8 @@ final class WineSession {
     private(set) var launchTime: Date?
     /// What the starting overlay says ("Setting up the bottle…").
     private(set) var statusText = "Starting Windows…"
+    /// The iOS keyboard is up over the desktop (set by the desktop view's DesktopKeyboard).
+    var softwareKeyboardShown = false
 
     var canStart: Bool { state == .idle }
     /// A program was started in this process (running, or its launch failed half way):
@@ -197,6 +199,10 @@ final class WineSession {
             // Not fatal: the program starts in C:\windows instead.
             NSLog("WiniOS: chdir(%@) failed: %s", cwd, strerror(errno))
         }
+        // On a desktop the size of the phone's screen, resizable main windows fill it (read by
+        // the Wine driver at start-up; unset = only windows that don't fit, as on the
+        // fixed-size desktops). A value given with -wine-env= stays.
+        if case .fixed = r.screen {} else { setenv("WINIOS_AUTO_MAXIMIZE", "1", 0) }
         var o = wi_wine_default_options()
         o.jit_mode = r.jitMode
         o.jit_reserve = r.jitReserveMB << 20

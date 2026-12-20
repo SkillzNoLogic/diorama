@@ -66,6 +66,26 @@ enum UIHook {
             DiagnosticReport.log("ui: desktop-demo: touch at \(name) (\(Int(point.x)),\(Int(point.y))) -> "
                 + (hit.map { $0 === desktop ? "WineDesktopUIView" : String(describing: type(of: $0)) } ?? "nothing"))
         }
+        // The on-screen keyboard's plumbing (there is no iOS keyboard to see on a Mac).
+        func responder() -> String {
+            desktop.isFirstResponder ? "desktop view" : desktop.keyboard.isShown ? "keyboard proxy" : "something else"
+        }
+        NotificationCenter.default.post(name: WineDesktopUIView.toggleKeyboard, object: nil)
+        DiagnosticReport.log("ui: desktop-demo: keyboard button -> first responder: \(responder()), session says shown: \(WineSession.shared.softwareKeyboardShown)")
+        desktop.keyboard.toggle(.ctrl)
+        desktop.keyboard.toggle(.shift)
+        let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+        for width in [393, 852] {
+            let image = desktop.keyboard.debugBarImage(width: CGFloat(width))
+            try? image.pngData()?.write(to: documents.appendingPathComponent("ui-bar-\(width).png"))
+        }
+        DiagnosticReport.log("ui: desktop-demo: armed \(desktop.keyboard.debugArmed)")
+        desktop.keyboard.insertText("s")
+        DiagnosticReport.log("ui: desktop-demo: after a key, armed \(desktop.keyboard.debugArmed)")
+        // -ui-keyboard-stays: leave it "up" for the -ui-shot that follows.
+        if ProcessInfo.processInfo.arguments.contains("-ui-keyboard-stays") { return }
+        NotificationCenter.default.post(name: WineDesktopUIView.toggleKeyboard, object: nil)
+        DiagnosticReport.log("ui: desktop-demo: keyboard button again -> first responder: \(responder()), session says shown: \(WineSession.shared.softwareKeyboardShown)")
     }
     #endif
 

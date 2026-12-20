@@ -593,6 +593,26 @@ static void refresh_translator(const char *prefix_dir) {
         wi_wine_log("prefix: could not update box64ec.dll in system32: %s", strerror(errno));
 }
 
+// D: is the app's Documents folder, the one the Files app shows as "On My iPhone > WiniOS": how
+// a person gets files into and out of a Windows program. The container path changes when the app
+// is reinstalled, so the link is checked at every launch.
+static void refresh_shared_drive(const char *prefix_dir) {
+    const char *home = getenv("HOME");
+    char link[1300], target[1200], cur[1200];
+    struct stat st;
+    if (!home) return;
+    snprintf(target, sizeof target, "%s/Documents", home);
+    snprintf(link, sizeof link, "%s/dosdevices/d:", prefix_dir);
+    ssize_t n = readlink(link, cur, sizeof cur - 1);
+    if (n > 0) { cur[n] = 0; if (!strcmp(cur, target)) return; }
+    if (lstat(link, &st) == 0 && !S_ISLNK(st.st_mode)) return;   // not ours: leave it alone
+    unlink(link);
+    if (symlink(target, link) == 0)
+        wi_wine_log("prefix: D: is the app's Documents folder (the WiniOS folder in the Files app)");
+    else
+        wi_wine_log("prefix: could not link D: to %s: %s", target, strerror(errno));
+}
+
 int wi_wine_launch_ex(const wi_wine_options *o, const char *prefix_dir,
                       const char *exe_windows_path, int argc, const char *const *argv) {
     if (g_launched) { set_error("Wine was already launched in this process (one run per launch)"); return -1; }
@@ -611,6 +631,7 @@ int wi_wine_launch_ex(const wi_wine_options *o, const char *prefix_dir,
         return -1;
     }
     refresh_translator(prefix_dir);
+    refresh_shared_drive(prefix_dir);
 
     // 1. Executable memory. Before stdio capture so failures show in the app's own stderr too.
     g_launch_started = true;

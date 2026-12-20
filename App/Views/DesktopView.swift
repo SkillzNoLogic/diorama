@@ -2,7 +2,12 @@ import SwiftUI
 import UIKit
 
 /// Full-screen Windows desktop: the image composed by Wine's UIKit driver, plus touch and
-/// hardware-keyboard input. Presented by RootView while WineSession is active.
+/// hardware-keyboard input, and the iOS keyboard on request (DesktopKeyboard.swift).
+/// Presented by RootView while WineSession is active.
+///
+/// The desktop view is inside the safe area, and SwiftUI counts the keyboard as part of
+/// that: while the keyboard is up the view is the area above it, and the image is fitted
+/// into that smaller view by the code that fits it into the whole one.
 struct DesktopScreen: View {
     @Environment(WineSession.self) private var session
     @State private var viewSize = CGSize.zero
@@ -54,8 +59,9 @@ struct DesktopScreen: View {
     }
 }
 
-/// The way out of the desktop: a small handle at the top (drag it out of the way) that opens
-/// three actions. Not an input device: touch and keyboard handling stay in WineDesktopUIView.
+/// The desktop's own controls: a small capsule at the top (drag it out of the way) with a
+/// keyboard button, which shows and hides the iOS keyboard, and a menu of three actions.
+/// Touch and hardware-keyboard handling stay in WineDesktopUIView.
 private struct SessionMenu: View {
     @Environment(WineSession.self) private var session
     let container: CGSize
@@ -67,28 +73,43 @@ private struct SessionMenu: View {
     private var title: String { session.request?.title ?? "Windows program" }
 
     private func clamped(_ offset: CGSize) -> CGSize {
-        let halfWidth = max(container.width / 2 - 30, 0)
+        let halfWidth = max(container.width / 2 - 54, 0)
         return CGSize(width: min(max(offset.width, -halfWidth), halfWidth),
                       height: min(max(offset.height, 0), max(container.height - 40, 0)))
     }
 
     var body: some View {
         VStack(spacing: 6) {
-            Button {
-                expanded.toggle()
-            } label: {
-                Image(systemName: expanded ? "chevron.up" : "ellipsis")
-                    .font(.system(size: 13, weight: .bold))
-                    .foregroundStyle(.white)
-                    .frame(width: 46, height: 22)
-                    .background(.black.opacity(0.55), in: Capsule())
-                    .overlay(Capsule().strokeBorder(.white.opacity(0.35), lineWidth: 1))
-                    .opacity(expanded ? 1 : 0.6)
-                    .padding(4)                      // a bigger target than the drawing
-                    .contentShape(Rectangle())
+            HStack(spacing: 0) {
+                Button {
+                    NotificationCenter.default.post(name: WineDesktopUIView.toggleKeyboard, object: nil)
+                } label: {
+                    Image(systemName: session.softwareKeyboardShown ? "keyboard.chevron.compact.down" : "keyboard")
+                        .font(.system(size: 14, weight: .semibold))
+                        .foregroundStyle(.white)
+                        .frame(width: 48, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel(session.softwareKeyboardShown ? "Hide keyboard" : "Show keyboard")
+                Rectangle().fill(.white.opacity(0.35)).frame(width: 1, height: 16)
+                Button {
+                    expanded.toggle()
+                } label: {
+                    Image(systemName: expanded ? "chevron.up" : "ellipsis")
+                        .font(.system(size: 13, weight: .bold))
+                        .foregroundStyle(.white)
+                        .frame(width: 48, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Session menu")
             }
-            .buttonStyle(.plain)
-            .accessibilityLabel("Session menu")
+            .background(.black.opacity(0.55), in: Capsule())
+            .overlay(Capsule().strokeBorder(.white.opacity(0.35), lineWidth: 1))
+            .opacity(expanded || session.softwareKeyboardShown ? 1 : 0.6)
+            .padding(4)                              // a bigger target than the drawing
+            .contentShape(Rectangle())
             .highPriorityGesture(
                 DragGesture(minimumDistance: 8)
                     .updating($drag) { value, state, _ in state = value.translation }
@@ -162,7 +183,8 @@ private struct DesktopRepresentable: UIViewRepresentable {
 /// Shows the desktop image as its layer contents and turns touches into mouse input:
 /// touch down = move there + left button down, drag = move with the button down, lift =
 /// button up, holding still for 0.6 s = right click, two-finger pan = mouse wheel.
-/// Hardware keyboard keys arrive as UIPress and are sent as PC scan codes.
+/// Hardware keyboard keys arrive as UIPress and are sent as PC scan codes. The iOS keyboard
+/// is a separate object (`keyboard`) with its own responder: this view never asks for it.
 final class WineDesktopUIView: UIView {
     /// Called after every layout with a non-empty size. The session starts Wine on the
     /// first one that has the orientation the desktop asked for, and ignores the rest.
@@ -172,6 +194,11 @@ final class WineDesktopUIView: UIView {
     private var framesWithoutImage = 0
     /// Posted when something else (a dialog) had the keyboard focus and gave it up.
     static let refocus = Notification.Name("WineDesktopUIView.refocus")
+    /// Posted by the session capsule's keyboard button.
+    static let toggleKeyboard = Notification.Name("WineDesktopUIView.toggleKeyboard")
+    /// The on-screen keyboard (DesktopKeyboard.swift).
+    let keyboard = DesktopKeyboard()
+    private var loggedSize = CGSize.zero
 
     private var primaryTouch: UITouch?
     private var touchStart = CGPoint.zero
@@ -196,6 +223,11 @@ final class WineDesktopUIView: UIView {
         NotificationCenter.default.addObserver(forName: Self.refocus, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { if self?.window != nil { self?.becomeFirstResponder() } }
         }
+        keyboard.attach(to: self)
+        keyboard.onVisibilityChange = { shown in WineSession.shared.softwareKeyboardShown = shown }
+        NotificationCenter.default.addObserver(forName: Self.toggleKeyboard, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { if self?.window != nil { self?.keyboard.toggle() } }
+        }
     }
 
     required init?(coder: NSCoder) { fatalError("not used") }
@@ -206,6 +238,7 @@ final class WineDesktopUIView: UIView {
         super.didMoveToWindow()
         displayLink?.invalidate()
         displayLink = nil
+        keyboard.syncVisibility()
         guard window != nil else { return }
         becomeFirstResponder()
         let link = CADisplayLink(target: self, selector: #selector(tick))
@@ -217,6 +250,21 @@ final class WineDesktopUIView: UIView {
         super.layoutSubviews()
         if bounds.width > 0, bounds.height > 0 { onLayout?(bounds.size) }
         updateFilters()
+        logLayout()
+    }
+
+    /// One line per size change of a running desktop (the keyboard coming and going, a
+    /// rotation): where the image is drawn, for checks without a person at the phone.
+    private func logLayout() {
+        let size = wi_display_size()
+        guard bounds.size != loggedSize, wi_display_running(), size.width > 0, size.height > 0,
+              bounds.width > 0, bounds.height > 0 else { return }
+        loggedSize = bounds.size
+        let fit = min(bounds.width / size.width, bounds.height / size.height)
+        DiagnosticReport.log(String(format: "desktop: view %.0fx%.0f pt, keyboard %@, %dx%d image drawn %.0fx%.0f pt at %.0f,%.0f",
+                                    bounds.width, bounds.height, keyboard.isShown ? "up" : "down",
+                                    Int(size.width), Int(size.height), size.width * fit, size.height * fit,
+                                    (bounds.width - size.width * fit) / 2, (bounds.height - size.height * fit) / 2))
     }
 
     /// A desktop shown at a whole number of screen pixels per Windows pixel stays crisp with
@@ -341,18 +389,20 @@ final class WineDesktopUIView: UIView {
     // MARK: hardware keyboard
 
     override func pressesBegan(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if !sendKeys(presses, up: false) { super.pressesBegan(presses, with: event) }
+        if !Self.sendKeys(presses, up: false) { super.pressesBegan(presses, with: event) }
     }
 
     override func pressesEnded(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if !sendKeys(presses, up: true) { super.pressesEnded(presses, with: event) }
+        if !Self.sendKeys(presses, up: true) { super.pressesEnded(presses, with: event) }
     }
 
     override func pressesCancelled(_ presses: Set<UIPress>, with event: UIPressesEvent?) {
-        if !sendKeys(presses, up: true) { super.pressesCancelled(presses, with: event) }
+        if !Self.sendKeys(presses, up: true) { super.pressesCancelled(presses, with: event) }
     }
 
-    private func sendKeys(_ presses: Set<UIPress>, up: Bool) -> Bool {
+    /// Also used by the on-screen keyboard's responder, so that a hardware keyboard works
+    /// the same while that one has the focus.
+    static func sendKeys(_ presses: Set<UIPress>, up: Bool) -> Bool {
         var handled = false
         for press in presses {
             guard let key = press.key, let scan = ScanCode.from(hidUsage: key.keyCode.rawValue) else { continue }
@@ -405,6 +455,15 @@ enum ScanCode {
 ///   -wine-rtap=<x>,<y>@<s>[;…]  right click
 ///   -wine-key=<hex scan>@<s>[;…] press and release a key (PC scan code, e.g. 1c = Enter)
 ///   -wine-shot=<s>[,<s>…]       save the desktop image to Documents/desktop-<n>.png
+///   -wine-type=<text>@<s>[;…]   type text through the on-screen keyboard's own path (insertText /
+///                               deleteBackward, one character every 40 ms). \n Return, \b Backspace,
+///                               \t Tab, \\ backslash, \xHH any character (\x3b = ;)
+///   -wine-chord=<mods>+<key>@<s>[;…]  arm the accessory bar's modifiers (ctrl, alt, shift) and press
+///                               a key: ctrl+s@9, alt+f@9, ctrl+shift+s@12, alt+f4@20, ctrl+home@5, f5@6
+///   -wine-keyboard=<s>[,<s>…]   show the iOS keyboard (as the capsule's keyboard button does)
+///   -wine-keyboard-hide=<s>[,<s>…]  hide it
+/// (-wine-type and -wine-chord work with the keyboard hidden too. TypeCommand / ChordCommand in
+/// Models/KeyboardInput.swift parse them.)
 @MainActor
 final class DesktopDiagnostics {
     static let shared = DesktopDiagnostics()
@@ -445,6 +504,47 @@ final class DesktopDiagnostics {
                 wi_display_key(scan, 0)
             })
             actions.append(Action(time: t + 0.08) { _ in wi_display_key(scan, UInt32(WINIOS_KEY_UP)) })
+        }
+        for argument in args where argument.hasPrefix("-wine-type=") {
+            for command in TypeCommand.parse(String(argument.dropFirst("-wine-type=".count))) {
+                actions.append(Action(time: command.time - 0.001) { _ in
+                    DiagnosticReport.log("desktop: synthetic type \(command.items)")
+                })
+                var time = command.time
+                for item in command.items {
+                    switch item {
+                    case .text(let text):
+                        for character in text {
+                            actions.append(Action(time: time) { view in view.keyboard.insertText(String(character)) })
+                            time += 0.04
+                        }
+                    case .backspace:
+                        actions.append(Action(time: time) { view in view.keyboard.deleteBackward() })
+                        time += 0.04
+                    }
+                }
+            }
+        }
+        for argument in args where argument.hasPrefix("-wine-chord=") {
+            let value = String(argument.dropFirst("-wine-chord=".count))
+            let chords = ChordCommand.parse(value)
+            if chords.count != value.split(separator: ";").count {
+                DiagnosticReport.log("desktop: -wine-chord=\(value): \(chords.count) of \(value.split(separator: ";").count) entries understood")
+            }
+            for chord in chords {
+                actions.append(Action(time: chord.time) { view in
+                    DiagnosticReport.log("desktop: synthetic chord \(chord.modifiers.map(\.rawValue)) + \(chord.key)")
+                    view.keyboard.perform(chord)
+                })
+            }
+        }
+        for spec in values("wine-keyboard", separator: ",") {
+            guard let t = Double(spec) else { continue }
+            actions.append(Action(time: t) { view in view.keyboard.show() })
+        }
+        for spec in values("wine-keyboard-hide", separator: ",") {
+            guard let t = Double(spec) else { continue }
+            actions.append(Action(time: t) { view in view.keyboard.hide() })
         }
         // Images from an earlier run would otherwise be pulled as this run's evidence.
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
