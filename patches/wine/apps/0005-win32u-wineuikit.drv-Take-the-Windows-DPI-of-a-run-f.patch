@@ -1,0 +1,54 @@
+From 9b707479b74dd5e39dd2777bdfb9546ab0fb36e7 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Sun, 20 Dec 2026 23:49:40 +1100
+Subject: [PATCH 5/5] win32u, wineuikit.drv: Take the Windows DPI of a run from
+ WINIOS_DPI.
+
+---
+ dlls/win32u/sysparams.c   | 9 +++++++++
+ dlls/wineuikit.drv/init.c | 2 ++
+ 2 files changed, 11 insertions(+)
+
+diff --git a/dlls/win32u/sysparams.c b/dlls/win32u/sysparams.c
+index a79d7ad..c586a54 100644
+--- a/dlls/win32u/sysparams.c
++++ b/dlls/win32u/sysparams.c
+@@ -6060,6 +6060,15 @@ void sysparams_init(void)
+             NtClose( hkey );
+         }
+     }
++#ifdef __WINIOS__
++    {
++        /* the app picks the Windows scale factor for each run (desktop pixels per point differ
++         * between screen modes), so it comes from the environment rather than the registry */
++        const char *env = getenv( "WINIOS_DPI" );
++        int dpi = env ? atoi( env ) : 0;
++        if (dpi >= 96 && dpi <= 480) system_dpi = dpi;
++    }
++#endif
+     if (!system_dpi) system_dpi = USER_DEFAULT_SCREEN_DPI;
+ 
+     /* FIXME: what do the DpiScalingVer flags mean? */
+diff --git a/dlls/wineuikit.drv/init.c b/dlls/wineuikit.drv/init.c
+index 370ca78..1f40ceb 100644
+--- a/dlls/wineuikit.drv/init.c
++++ b/dlls/wineuikit.drv/init.c
+@@ -133,6 +133,7 @@ static const struct user_driver_funcs uikit_drv_funcs =
+ static NTSTATUS uikit_init( void *arg )
+ {
+     struct winios_display_info info = {0};
++    const char *env;
+ 
+     if (!host_set)
+     {
+@@ -147,6 +148,7 @@ static NTSTATUS uikit_init( void *arg )
+     screen_width = info.width;
+     screen_height = info.height;
+     if (info.dpi > 0) screen_dpi = info.dpi;
++    if ((env = getenv( "WINIOS_DPI" )) && atoi( env ) >= 96 && atoi( env ) <= 480) screen_dpi = atoi( env );
+     TRACE( "desktop %dx%d, %u dpi\n", screen_width, screen_height, screen_dpi );
+ 
+     if (!uikit_init_display()) return STATUS_NO_MEMORY;
+-- 
+2.54.0 (Apple Git-157)
+
