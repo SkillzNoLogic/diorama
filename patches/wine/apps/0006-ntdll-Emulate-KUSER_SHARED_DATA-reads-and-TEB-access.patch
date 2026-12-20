@@ -1,0 +1,283 @@
+From b0299c5cdb4f8e4eacdea033f95e88e9cc263056 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 00:03:39 +1100
+Subject: [PATCH 6/6] ntdll: Emulate KUSER_SHARED_DATA reads and TEB accesses
+ through x18 of native ARM64 code on iOS.
+
+---
+ dlls/ntdll/unix/signal_arm64.c |  14 +++
+ dlls/ntdll/unix/unix_private.h |   2 +
+ dlls/ntdll/unix/winios_store.c | 200 ++++++++++++++++++++++++++++++++-
+ 3 files changed, 215 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index dbcb224..1064ed9 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -66,6 +66,7 @@
+ #include "winnt.h"
+ #include "winternl.h"
+ #include "wine/asm.h"
++#include "wine/winios.h"
+ #include "unix_private.h"
+ #include "wine/debug.h"
+ 
+@@ -1338,6 +1339,19 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+         return;
+     }
+ #ifdef __WINIOS__
++    if (rec.ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT && rec.ExceptionInformation[1] < 0x10000 &&
++        winios_emulate_teb_access( sigcontext, NtCurrentTeb() ))
++    {
++        leave_handler( data, sigcontext );
++        return;
++    }
++    if (rec.ExceptionInformation[0] == EXCEPTION_READ_FAULT &&
++        (rec.ExceptionInformation[1] & ~(ULONG_PTR)0xfff) == WINIOS_USD_WINDOWS_ADDRESS &&
++        winios_emulate_shared_data_load( sigcontext ))
++    {
++        leave_handler( data, sigcontext );
++        return;
++    }
+     if (rec.ExceptionInformation[0] != EXCEPTION_EXECUTE_FAULT && winios_emulate_store( sigcontext ))
+     {
+         leave_handler( data, sigcontext );
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index b5e55c1..c864515 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -334,6 +334,8 @@ extern BOOL winios_unsign( void *start, void *end );
+ extern BOOL virtual_winios_write( void *addr, const void *data, size_t size, BOOL check_only );
+ #if defined(__aarch64__) && defined(__APPLE__)
+ extern BOOL winios_emulate_store( ucontext_t *ctx );
++extern BOOL winios_emulate_shared_data_load( ucontext_t *ctx );
++extern BOOL winios_emulate_teb_access( ucontext_t *ctx, void *teb );
+ #endif
+ extern NTSTATUS winios_jit_alloc( void *args );
+ extern NTSTATUS winios_jit_free( void *args );
+diff --git a/dlls/ntdll/unix/winios_store.c b/dlls/ntdll/unix/winios_store.c
+index 6cf5caa..a6a0711 100644
+--- a/dlls/ntdll/unix/winios_store.c
++++ b/dlls/ntdll/unix/winios_store.c
+@@ -38,6 +38,8 @@
+ #include "winnt.h"
+ #include "winternl.h"
+ #include "unix_private.h"
++#include "wine/winios.h"
++#include "wine/winios_host.h"
+ 
+ 
+ /***********************************************************************
+@@ -262,7 +264,8 @@ static BOOL emulate_store( ucontext_t *ctx )
+     }
+     else return FALSE;
+ 
+-    if (!virtual_winios_write( (void *)addr, buf, size, FALSE )) return FALSE;
++    if (rn == 18 && winios_get_x( ctx, 18 ) >= 0x10000) memcpy( (void *)addr, buf, size );  /* the TEB (see below): ordinary memory */
++    else if (!virtual_winios_write( (void *)addr, buf, size, FALSE )) return FALSE;
+     if (status_reg < 32) winios_set_x( ctx, status_reg, 0 );  /* store-exclusive succeeded */
+     if (writeback) winios_set_base( ctx, rn, wb_val );
+     ctx->uc_mcontext->__ss.__pc += 4;
+@@ -270,4 +273,199 @@ static BOOL emulate_store( ucontext_t *ctx )
+ }
+ 
+ 
++/***********************************************************************
++ *           WiniOS shared data load emulation
++ *
++ * Nothing below 4 GB can be mapped on iOS, so KUSER_SHARED_DATA is not at
++ * 0x7ffe0000. Wine's own code and Box64 use the real address, but native ARM64
++ * programs read the Windows address directly (the MSVC runtime checks
++ * ProcessorFeatures that way at startup). Such a read faults: do the load from
++ * the real page and skip the instruction. Covers LDR/LDUR/LDRB/LDRH and their
++ * sign-extending forms in all addressing modes, GPR and FP/SIMD, and LDP.
++ */
++static BOOL winios_load_ptr( ucontext_t *ctx, UINT64 addr, unsigned int size, unsigned int rn, const BYTE **ptr )
++{
++    UINT64 teb = winios_get_x( ctx, 18 );
++
++    if (rn == 18 && teb >= 0x10000)  /* through the TEB register: see below */
++    {
++        if (addr < teb || addr + size > teb + 0x2000) return FALSE;
++        *ptr = (const BYTE *)addr;
++        return TRUE;
++    }
++    if (addr < WINIOS_USD_WINDOWS_ADDRESS || addr + size > WINIOS_USD_WINDOWS_ADDRESS + 0x1000) return FALSE;
++    *ptr = (const BYTE *)user_shared_data + (addr - WINIOS_USD_WINDOWS_ADDRESS);
++    return TRUE;
++}
++
++static void winios_set_reg( ucontext_t *ctx, BOOL simd, unsigned int n, const BYTE *src, unsigned int size,
++                            unsigned int sext_to )
++{
++    UINT64 val = 0;
++
++    if (simd)
++    {
++        memset( &ctx->uc_mcontext->__ns.__v[n], 0, sizeof(ctx->uc_mcontext->__ns.__v[n]) );
++        memcpy( &ctx->uc_mcontext->__ns.__v[n], src, size );
++        return;
++    }
++    memcpy( &val, src, size );
++    if (sext_to == 8) val = winios_sext( val, size );
++    else if (sext_to == 4) val = (UINT32)winios_sext( val, size );
++    winios_set_x( ctx, n, val );
++}
++
++BOOL winios_emulate_shared_data_load( ucontext_t *ctx )
++{
++    UINT32 insn = *(const UINT32 *)ctx->uc_mcontext->__ss.__pc;
++    unsigned int rn = (insn >> 5) & 31, rt = insn & 31, size;
++    BOOL writeback = FALSE;
++    UINT64 addr, base, wb_val = 0;
++    const BYTE *src;
++
++    if ((insn & 0x3a000000) == 0x28000000)  /* load/store pair */
++    {
++        unsigned int opc = insn >> 30, simd = (insn >> 26) & 1, idx = (insn >> 23) & 3, scale, sext = 0;
++        INT64 imm7 = ((INT32)(insn << 10)) >> 25;
++
++        if (!((insn >> 22) & 1)) return FALSE;  /* store */
++        if (!simd)
++        {
++            if (opc == 0) scale = 2;
++            else if (opc == 1) { scale = 2; sext = 8; }  /* LDPSW */
++            else if (opc == 2) scale = 3;
++            else return FALSE;
++        }
++        else { if (opc == 3) return FALSE; scale = 2 + opc; }
++        imm7 <<= scale;
++        base = winios_get_base( ctx, rn );
++        addr = idx == 1 ? base : base + imm7;
++        if (idx == 1 || idx == 3) { writeback = TRUE; wb_val = base + imm7; }
++        size = 1u << scale;
++        if (!winios_load_ptr( ctx, addr, size * 2, rn, &src )) return FALSE;
++        winios_set_reg( ctx, simd, rt, src, size, sext );
++        winios_set_reg( ctx, simd, (insn >> 10) & 31, src + size, size, sext );
++    }
++    else if ((insn & 0x3b000000) == 0x39000000 ||  /* unsigned immediate */
++             (insn & 0x3b200000) == 0x38000000 ||  /* unscaled, pre/post-index, unprivileged */
++             (insn & 0x3b200c00) == 0x38200800)    /* register offset */
++    {
++        unsigned int sz = insn >> 30, simd = (insn >> 26) & 1, opc = (insn >> 22) & 3, scale, sext = 0;
++        BOOL prefetch = FALSE;
++
++        if (!opc) return FALSE;  /* store */
++        if (!simd)
++        {
++            scale = sz;
++            if (opc == 2) { if (sz == 3) prefetch = TRUE; else sext = 8; }
++            else if (opc == 3) { if (sz > 1) return FALSE; sext = 4; }
++        }
++        else if (opc == 1) scale = sz;
++        else if (opc == 3 && sz == 0) scale = 4;
++        else return FALSE;
++        base = winios_get_base( ctx, rn );
++        if ((insn & 0x3b000000) == 0x39000000)
++            addr = base + ((UINT64)((insn >> 10) & 0xfff) << scale);
++        else if ((insn & 0x3b200c00) == 0x38200800)
++        {
++            UINT64 offset = winios_get_x( ctx, (insn >> 16) & 31 );
++            switch ((insn >> 13) & 7)
++            {
++            case 2: offset = (UINT32)offset; break;               /* UXTW */
++            case 3: case 7: break;                                /* LSL / SXTX */
++            case 6: offset = (UINT64)(INT64)(INT32)offset; break; /* SXTW */
++            default: return FALSE;
++            }
++            if ((insn >> 12) & 1) offset <<= scale;
++            addr = base + offset;
++        }
++        else
++        {
++            INT64 imm9 = ((INT32)(insn << 11)) >> 23;
++            unsigned int idx = (insn >> 10) & 3;
++            addr = idx == 1 ? base : base + imm9;
++            if (idx == 1 || idx == 3) { writeback = TRUE; wb_val = base + imm9; }
++        }
++        size = 1u << scale;
++        if (!winios_load_ptr( ctx, addr, size, rn, &src )) return FALSE;
++        if (!prefetch) winios_set_reg( ctx, simd, rt, src, size, sext );
++    }
++    else return FALSE;
++
++    if (writeback && rn != 18) winios_set_base( ctx, rn, wb_val );
++    ctx->uc_mcontext->__ss.__pc += 4;
++    return TRUE;
++}
++
++
++/***********************************************************************
++ *           WiniOS TEB register
++ *
++ * Windows ARM64 code finds its TEB in x18 (__chkstk, TLS access, NtCurrentTeb()
++ * all read it directly). iOS does not keep x18 for a thread: it reads as 0, and a
++ * value written by a signal handler is gone when the thread runs again. Wine's
++ * own code does not use it, but programs built by other compilers do. A load or
++ * store through x18 therefore faults on a low address: emulate it with the TEB
++ * as the base. When the base is a register that was just set from x18
++ * (mov xN, x18 / add xN, x18, #imm), give that register its value and run the
++ * instruction again.
++ */
++static BOOL winios_is_load_store( UINT32 insn )
++{
++    return (insn & 0x3a000000) == 0x28000000 ||  /* pair */
++           (insn & 0x3b000000) == 0x39000000 ||  /* unsigned immediate */
++           (insn & 0x3b200000) == 0x38000000 ||  /* unscaled, pre/post-index */
++           (insn & 0x3b200c00) == 0x38200800;    /* register offset */
++}
++
++BOOL winios_emulate_teb_access( ucontext_t *ctx, void *teb )
++{
++    static LONG count;
++    const UINT32 *pc = (const UINT32 *)ctx->uc_mcontext->__ss.__pc;
++    unsigned int rn;
++    BOOL ret;
++    int i;  /* signed: used as a negative index */
++    LONG n;
++
++    if (((UINT64)pc & 3) || !winios_is_load_store( *pc )) return FALSE;
++    if (ctx->uc_mcontext->__ss.__x[18] == (UINT64)teb) return FALSE;
++    rn = (*pc >> 5) & 31;
++    if (rn == 18)
++    {
++        /* the emulation reads the base from the context */
++        UINT64 prev = ctx->uc_mcontext->__ss.__x[18];
++        ctx->uc_mcontext->__ss.__x[18] = (UINT64)teb;
++        ret = winios_emulate_shared_data_load( ctx ) || winios_emulate_store( ctx );
++        ctx->uc_mcontext->__ss.__x[18] = prev;
++    }
++    else
++    {
++        UINT64 *base, imm = 0;
++
++        if (rn == 31) return FALSE;
++        base = winios_xptr( ctx, rn );
++        for (i = 1; i <= 16; i++)  /* set from x18 shortly before, in the same page */
++        {
++            if (((UINT64)(pc - i) ^ (UINT64)pc) & ~(UINT64)0xfff) return FALSE;
++            if (pc[-i] == (0xaa1203e0 | rn)) break;                 /* mov xN, x18 */
++            if ((pc[-i] & 0xffc003ff) == (0x91000240 | rn))         /* add xN, x18, #imm */
++            {
++                imm = (pc[-i] >> 10) & 0xfff;
++                break;
++            }
++        }
++        if (i > 16 || *base != imm) return FALSE;  /* also ends a retry that faults again */
++        *base = (UINT64)teb + imm;
++        ret = TRUE;
++    }
++    if (ret)
++    {
++        n = InterlockedIncrement( &count );
++        if (!(n & (n - 1)) && (n == 1 || n >= 1024))
++            winios_log( WINIOS_LOG_INFO, "x18: %d TEB accesses of native ARM64 code emulated (last at %p)", (int)n, pc );
++    }
++    return ret;
++}
++
++
+ #endif  /* __aarch64__ && __APPLE__ */
+-- 
+2.54.0 (Apple Git-157)
+

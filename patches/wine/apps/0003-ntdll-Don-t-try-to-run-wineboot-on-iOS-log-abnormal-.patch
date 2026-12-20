@@ -1,7 +1,7 @@
 From d0ea818efae2cc34e09202ff29f81afce85dbbca Mon Sep 17 00:00:00 2001
 From: WiniOS <noreply@winios.invalid>
 Date: Sun, 20 Dec 2026 22:29:55 +1100
-Subject: [PATCH 3/5] ntdll: Don't try to run wineboot on iOS, log abnormal
+Subject: [PATCH 3/6] ntdll: Don't try to run wineboot on iOS, log abnormal
  process termination.
 
 ---
