@@ -30,6 +30,11 @@ team for dev). Repo: https://github.com/SkillzNoLogic/winios (private, branch `m
   (`-wine-type=`, `-wine-chord=`, `-wine-keyboard=`), none yet by a person's fingers.
   Native ARM64 programs built with MSVC now start under JIT (x18 and KUSER emulation), but
   Notepad++ ARM64 rejects its plugins and is slow under lldb: `docs/apps/notepadpp.md`.
+  When the Windows program closes or crashes the app now stays up with an end screen
+  (`wi_wine_set_ended_callback`, host hook table version 4 for the crash path) and ends when the
+  user taps Close. Wine's accessories (Notepad, WordPad, Minesweeper, File Manager, regedit,
+  winecfg, Task Manager) ship as signed native code and run with no JIT: `docs/apps/accessories.md`.
+  SumatraPDF x64 works; 32-bit programs are refused with a clear message.
 
 ## Read in this order
 1. `docs/ROADMAP.md`: milestones and status
@@ -129,8 +134,13 @@ first in PATH (scripts handle it). The current `vendor/` checkouts already have 
   256 MB; every grow stops all threads for 0.2 to 0.4 s. Box64 has no eviction when the cache is full.
 - `-wine-chord=` takes `pgdn@8` or `ctrl+s@8`; a made-up modifier such as `none+` makes the whole
   item be ignored without a message.
-- When the Windows program exits, the iOS app exits with it (one Windows process per app run); the
-  next start shows the result on the bottle's page.
+- One Windows process per app run: after the program ends the app shows an end screen and has to
+  be closed and reopened for the next run. Test-hook runs (`-run-bottle`, `-wine-hello`) still end
+  the app at once unless `-run-stay` is given.
+- `scripts/stage-all.sh` refuses to finish when `App/Runtime/winios_host.h` or `winios_display.h`
+  differ from the committed header in `vendor/wine`: commit the Wine change first, then copy.
+- Typed characters that a US keyboard has are sent as key presses, others as WM_CHAR; programs
+  that translate keys themselves (PuTTY) only see the former.
 - An existing bottle keeps what its prefix had when it was created; only `box64ec.dll` is refreshed
   from the bundle at every launch. A changed prefix template does not reach old bottles.
 - Bottle "Windows version" setting is not applied to the registry (template says Windows 10).
