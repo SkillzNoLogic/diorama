@@ -143,3 +143,25 @@ scripts/device-jit-test.sh $U $B --no-debugger -run-bottle=npp -run-exe='Program
 | Ctrl+Alt+S, type a name, Enter | Save As dialog; file written to `D:`. In this run the typed name went in front of the suggested one (`from-phone.txtnew 2.txt`); fixed since by `patches/wine/apps/0008` (the dialog selects the suggested name as Windows does): a later run saved `D:\sel-test.txt` with the right content |
 | Alt+F4 | Notepad++ closes; the iOS app ends with it |
 | 60 Page Down at 20 per second in a 2 MB C file | every page drawn |
+
+## Dialog tour, 2026-12-21 (x64, no debugger, Wine rebuilt for A12)
+
+Driven with `-wine-chord`, one screenshot per step, ended with Alt+F4 (clean exit each time).
+
+| Step | Keys | Result |
+|---|---|---|
+| About | F1 | opens, Esc closes |
+| Open | Ctrl+O | file list of the program folder, Esc closes |
+| Replace | Ctrl+H | opens, Esc closes |
+| Go to | Ctrl+G | opens, Esc closes |
+| Settings menu | Alt+T | menu drops; Enter opens Preferences |
+| Preferences, portrait (`fit`) | Alt+T, Enter | opens but is **cut off on both sides**: the dialog is 1746 px wide at 200 %, the portrait desktop is 1206 px, and Notepad++ centres it at x = -270 |
+| Preferences, landscape (`fit-landscape`, 2250 x 960) | same | fits completely (`shots/npp-preferences-landscape.png`) |
+
+So: for wide dialogs use the bottle's landscape screen setting. What to do about windows wider
+than the portrait desktop in general (pan, zoom, lower scale, turn automatically) belongs to the
+input and display discussion; nothing was changed in the driver for it.
+
+Typed letters do not pick a menu entry (Alt+T then "p" left the menu open; Enter and the arrow
+keys work). Menu mnemonics need key presses that the menu loop sees; open item for the input work.
+

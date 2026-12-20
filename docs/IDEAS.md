@@ -272,3 +272,25 @@ and +6 % (`-mcpu=apple-a12`). A profile-guided build is the next lever (interpre
   `InstrProfilingWriter.c` (no source tarball for 23.1.8 at the usual GitHub release URL: take it
   from the llvm-project tag).
 - Training runs: `perf-x86_64.exe` and a scripted Notepad++ session (`docs/apps/notepadpp.md`).
+
+## Tried 2026-12-21, no gain: CPU ID registry values for Box64
+
+Box64's Windows build reads `CP 4030/4031/4039/403A` (the ARM ID registers) from
+`HKLM\HARDWARE\Description\System\CentralProcessor\0` to learn about FlagM, FRINTTS, AFP,
+LRCPC and friends. Wine does not write them on iOS. The launcher was changed to build them from
+`sysctl hw.optional.arm.*` and put them into the prefix's `system.reg` before start (values on the
+iPhone 18 Pro: ISAR0 0x20000000212120, ISAR1 0x100211000, MMFR1 0x100000000000, MMFR2 0x100000000).
+Dynarec benchmark, two runs each way: 99 % vs 100 % geometric mean, no test moved by more than run
+to run noise, 0 mismatches. Not known whether Box64 picked the values up (its ARM64EC build never
+prints the detected extensions). Change removed again. If someone returns to it: first make
+`box64ec_init.c` call `PrintHostCpuFeatures()`, then check the key is readable that early.
+
+## Next for speed with JIT: the cost of calling into Wine
+
+With the dynarec, a call from x64 code into a Wine DLL costs about 11 ns (`gettickcount` 91 M/s
+against 1635 M/s native), and a callback from Wine into x64 code is worse (`sort_qsort` at 10 % of
+native). Real programs make these calls constantly, so this is where the remaining JIT time goes,
+not in the translated code itself (46 % of native overall, 70 to 100 % on plain computation).
+Look at the ARM64EC entry/exit thunk path in `box64ec.dll` (`BTCpu64` dispatch, context save and
+restore) before any further tuning of the translator's settings.
+

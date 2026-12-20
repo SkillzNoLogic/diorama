@@ -155,6 +155,10 @@ first in PATH (scripts handle it). The current `vendor/` checkouts already have 
   that translate keys themselves (PuTTY) only see the former.
 - An existing bottle keeps what its prefix had when it was created; only `box64ec.dll` is refreshed
   from the bundle at every launch. A changed prefix template does not reach old bottles.
+- Windows wider than the portrait desktop are cut off (Notepad++ Preferences: 1746 px on a 1206 px
+  desktop, centred by the program at x = -270). The landscape screen setting shows it whole.
+  Policy for this (pan, zoom, lower scale, turn) is part of the input/display discussion.
+- A typed letter does not pick an entry in an open menu (Enter and arrows do).
 - Benchmarks through `-wine-hello` need `-winedebug=err+all`: that path's default has `warn+heap`,
   which makes the heap 3x slower (`docs/perf/results.md`).
 - The fault port is only active with a debugger attached; `-wine-env=WINIOS_NO_FAULT_PORT=1`
