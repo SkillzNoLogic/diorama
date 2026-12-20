@@ -98,10 +98,14 @@ does two things Wine's own code never does, both now emulated in ntdll's fault h
 | Reads `KUSER_SHARED_DATA` at 0x7ffe0000 (the C runtime checks processor features at startup) | nothing can be mapped below 4 GB; the page lives at 0x70_7ffe_0000 | the load is done from the real page |
 | Reads the TEB through x18 (`__chkstk`, thread-local storage) | iOS gives a thread no x18: it reads as 0 and a value set by a signal handler does not stay | the access is done with the TEB as base; `mov xN, x18` followed by a load is fixed up |
 
-Result: the program starts and reaches its first dialogs (6 to 9 s under USB lldb), which say
-"Cannot load ARM64 plugin" for each plugin DLL: Notepad++'s own architecture check of the DLL
-file fails. Not solved. It is also slow under lldb (each emulated store on a mixed code and data
-page goes through the debugger). The x64 build stays the one to use.
+Result: the program starts. With its plugins it shows "Cannot load ARM64 plugin" for each plugin
+DLL (6 to 9 s under USB lldb): Notepad++'s own architecture check of the DLL file fails, not
+solved. With the plugins folder emptied (bottle `npp-arm64b`) the main window comes up, but
+slowly: first window 10.7 s after the driver starts, still drawing its toolbar at 69 s. The log
+counts 4096 emulated x18 accesses in the first 40 s, and under USB lldb every one of them (and
+every emulated store on a mixed code and data page) is a round trip through the debugger, several
+milliseconds each. The x64 build stays the one to use; `docs/IDEAS.md` section 8 has the idea
+that would fix this (handle expected faults on a thread-level exception port, without the debugger).
 
 Crash tests (`tests/pe-crash`, null and seh, ARM64 and x64, no debugger) were re-run after this
 change and behave as before.
