@@ -35,6 +35,9 @@ team for dev). Repo: https://github.com/SkillzNoLogic/winios (private, branch `m
   user taps Close. Wine's accessories (Notepad, WordPad, Minesweeper, File Manager, regedit,
   winecfg, Task Manager) ship as signed native code and run with no JIT: `docs/apps/accessories.md`.
   SumatraPDF x64 works; 32-bit programs are refused with a clear message.
+  ARM64 Notepad++ now loads its plugins under JIT (allocator fix for pages iOS won't map again,
+  `patches/wine/apps/0009`); Save As selects the suggested name (`0008`).
+  Box64 dynarec settings were swept: the defaults are the best (`docs/perf/results.md`).
 
 ## Read in this order
 1. `docs/ROADMAP.md`: milestones and status

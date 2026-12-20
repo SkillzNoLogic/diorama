@@ -98,9 +98,21 @@ does two things Wine's own code never does, both now emulated in ntdll's fault h
 | Reads `KUSER_SHARED_DATA` at 0x7ffe0000 (the C runtime checks processor features at startup) | nothing can be mapped below 4 GB; the page lives at 0x70_7ffe_0000 | the load is done from the real page |
 | Reads the TEB through x18 (`__chkstk`, thread-local storage) | iOS gives a thread no x18: it reads as 0 and a value set by a signal handler does not stay | the access is done with the TEB as base; `mov xN, x18` followed by a load is fixed up |
 
-Result: the program starts. With its plugins it shows "Cannot load ARM64 plugin" for each plugin
-DLL (6 to 9 s under USB lldb): Notepad++'s own architecture check of the DLL file fails, not
-solved. With the plugins folder emptied (bottle `npp-arm64b`) the main window comes up, but
+Result: the program starts, and since `patches/wine/apps/0009` with all its plugins (bottle
+`npp-arm64`, first window 12.1 s after the driver starts under USB lldb, complete window with
+status bar at 95 s, no error dialogs).
+
+The plugin failure ("Cannot load ARM64 plugin" for each DLL) was found with
+`tests/pe-crash/mapimg.c`, which repeats Notepad++'s check step by step: it maps the DLL as an
+image to read its machine type, unmaps it, then loads it. On iOS the pages that held
+debugger-prepared code can never be mapped again once unmapped (MAP_FIXED fails with EPERM), and
+Wine's allocator stopped at the first refusal instead of looking further, so the load right after
+the check failed with "not enough memory". Now the allocator skips refused pages; each unload of
+such a DLL costs its code size in address space below 64 GB (about 80 to 130 KB per plugin).
+With no debugger the check itself still fails (an ARM64 image view needs JIT), which does not
+matter because imported ARM64 programs need JIT anyway.
+
+Before that fix, with the plugins folder emptied (bottle `npp-arm64b`) the main window came up, but
 slowly: first window 10.7 s after the driver starts, still drawing its toolbar at 69 s. The log
 counts 4096 emulated x18 accesses in the first 40 s, and under USB lldb every one of them (and
 every emulated store on a mixed code and data page) is a round trip through the debugger, several
@@ -123,6 +135,6 @@ scripts/device-jit-test.sh $U $B --no-debugger -run-bottle=npp -run-exe='Program
 | Ctrl+N, type two lines | new tab with the text |
 | Ctrl+F, type | Find dialog with "phone" in the field |
 | Alt+F | File menu opens |
-| Ctrl+Alt+S, type a name, Enter | Save As dialog; file written to `D:` (the typed name went in front of the suggested one, because Wine's dialog does not select the suggested name: file is `from-phone.txtnew 2.txt`) |
+| Ctrl+Alt+S, type a name, Enter | Save As dialog; file written to `D:`. In this run the typed name went in front of the suggested one (`from-phone.txtnew 2.txt`); fixed since by `patches/wine/apps/0008` (the dialog selects the suggested name as Windows does): a later run saved `D:\sel-test.txt` with the right content |
 | Alt+F4 | Notepad++ closes; the iOS app ends with it |
 | 60 Page Down at 20 per second in a 2 MB C file | every page drawn |

@@ -71,7 +71,14 @@ struct LastRunSection: View {
         if let duration = record.duration, record.outcome != .launchFailed {
             parts.append("ran \(RunResolver.formatDuration(duration))")
         }
-        parts.append(record.jit ? "JIT" : "no JIT (interpreter)")
+        // C:\windows\system32\notepad.exe -> windows/system32/notepad.exe (the form isWineOwn takes)
+        let relative = record.programPath.dropFirst(3).replacingOccurrences(of: "\\", with: "/")
+        if record.programPath.count > 3,
+           IncludedProgram.isWineOwn(relativePath: relative, bundleHas: Runtime.bundleHasWindowsProgram) {
+            parts.append("native code")
+        } else {
+            parts.append(record.jit ? "JIT" : "no JIT (interpreter)")
+        }
         if record.screen != "fit" { parts.append(record.screen) }
         return parts.joined(separator: " · ")
     }

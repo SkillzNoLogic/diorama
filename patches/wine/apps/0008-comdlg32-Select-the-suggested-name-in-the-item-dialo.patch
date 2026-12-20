@@ -1,0 +1,29 @@
+From b29f2175db2fcfbefbb3ec995f589a8daddf0b83 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 00:51:59 +1100
+Subject: [PATCH 8/9] comdlg32: Select the suggested name in the item dialog's
+ file name box.
+
+---
+ dlls/comdlg32/itemdlg.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/dlls/comdlg32/itemdlg.c b/dlls/comdlg32/itemdlg.c
+index d8c64a2..f3b6b84 100644
+--- a/dlls/comdlg32/itemdlg.c
++++ b/dlls/comdlg32/itemdlg.c
+@@ -2192,7 +2192,11 @@ static LRESULT on_wm_initdialog(HWND hwnd, LPARAM lParam)
+         events_OnTypeChange(This);
+ 
+     if ((hitem = GetDlgItem(This->dlg_hwnd, IDC_FILENAME)))
++    {
+         SetFocus(hitem);
++        /* as on Windows: the suggested name is selected, so typing replaces it */
++        SendMessageW(hitem, EM_SETSEL, 0, -1);
++    }
+ 
+     return FALSE;
+ }
+-- 
+2.54.0 (Apple Git-157)
+

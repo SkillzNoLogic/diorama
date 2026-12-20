@@ -70,6 +70,24 @@ Reading it:
 The ThinLTO build is now what `stage-wine-runtime.sh` stages when it exists
 (`BOX64_OUT=build/box64-ios-perf-lto BOX64_OPT="-O3 -g -DNDEBUG" BOX64_LTO=1 scripts/build-box64-ios.sh arm64ec`).
 
+### Box64 dynarec settings (2026-12-21, ThinLTO build, one run each, debugger attached)
+
+| Setting | Geometric mean vs native | Tests that moved by more than 3 points |
+|---|---|---|
+| defaults (`CALLRET=2`, `BIGBLOCK=2`, `SAFEFLAGS=1`) | 45 % | |
+| `BOX64_PROFILE=fast` | 39 % | fib_recursive 55 to 23 %, vm_indirect 56 to 16 %, vcall 54 to 33 %, vm_switch 28 to 15 %, sha256 97 to 80 % |
+| `BOX64_DYNAREC_SAFEFLAGS=0` | 45 % | none |
+| `BOX64_DYNAREC_BIGBLOCK=3` + `FORWARD=1024` | 45 % | none |
+| `BOX64_DYNAREC_CALLRET=1` | 45 % | vcall 54 to 50 % |
+
+The defaults stay. The "fast" profile is slower here; which of its settings costs the calls
+(`STRONGMEM=1` or `DIRTY=1`; the other three are ruled out by their own rows) was not separated.
+No checksum mismatches in any run. Logs: `build/perf/dyn-{base2,fast,safeflags0,big3,callret1}.log`.
+
+What the settings cannot move is the cost of leaving the emulator: `sort_qsort` (10 %),
+`memset_small` (13 %), `gettickcount` (6 %), `ntqpc` (13 %) are all calls from x64 code into
+Wine's native DLLs, about 10 ns per call.
+
 ## JIT code cache (docs/perf/jit-pool.md)
 
 | | Before | Now |

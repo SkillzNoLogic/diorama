@@ -1,0 +1,121 @@
+From e252535f1ce879e735065f9bf6ed86cb9f10e04e Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 00:51:59 +1100
+Subject: [PATCH 9/9] ntdll: Keep allocating in a reserved area when iOS
+ refuses pages that held primed code.
+
+---
+ dlls/ntdll/unix/virtual.c | 61 ++++++++++++++++++++++++++++++++++++++-
+ dlls/ntdll/unix/winios.c  |  2 +-
+ 2 files changed, 61 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 068b5b1..f136139 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -1555,6 +1555,46 @@ static void virtual_release_address_space(void)
+  * Unmap an area, or simply replace it by an empty mapping if it is
+  * in a reserved area. virtual_mutex must be held by caller.
+  */
++#ifdef __WINIOS__
++/***********************************************************************
++ *           winios_unmap_reserved
++ *
++ * Give [start, start+size) back to a reserved area when iOS refuses to replace
++ * it in one piece: page by page. Measured on iOS 27 with a debugger attached:
++ * once the primed pages of an image are unmapped (winios_exec_forget), nothing
++ * can be mapped at their addresses again (MAP_FIXED fails with EPERM, a hint
++ * is ignored). Those pages stay unmapped; the reserved area still counts them
++ * as free, and map_reserved_area() skips them when the kernel refuses.
++ */
++static void winios_unmap_reserved( char *start, size_t size )
++{
++    size_t host_page = host_page_mask + 1;
++    unsigned int replaced = 0, remapped = 0, lost = 0;
++    int first_errno = errno;
++    char *page;
++    void *ptr;
++
++    for (page = start; page < start + size; page += host_page)
++    {
++        if (anon_mmap_fixed( page, host_page, PROT_NONE, MAP_NORESERVE ) == page)
++        {
++            replaced++;
++            continue;
++        }
++        munmap( page, host_page );
++        ptr = mmap( page, host_page, PROT_NONE, MAP_PRIVATE | MAP_ANON | MAP_NORESERVE, -1, 0 );
++        if (ptr == page) remapped++;
++        else
++        {
++            if (ptr != MAP_FAILED) munmap( ptr, host_page );
++            lost++;
++        }
++    }
++    winios_log( WINIOS_LOG_INFO, "unmap %p-%p (%s): %u of %u pages can't be used again (primed code)",
++                start, start + size, strerror( first_errno ), lost, replaced + remapped + lost );
++}
++#endif
++
+ static void unmap_area( void *start, size_t size )
+ {
+     unsigned int area;
+@@ -1570,7 +1610,12 @@ static void unmap_area( void *start, size_t size )
+         size_t size = (char *)min( end, mem_area_end( area )) - (char *)start;
+ 
+         if (mem_area_state( area ) == AREA_FREE) munmap( start, size );
++#ifdef __WINIOS__
++        else if (anon_mmap_fixed( start, size, PROT_NONE, MAP_NORESERVE ) != start)
++            winios_unmap_reserved( start, size );
++#else
+         else anon_mmap_fixed( start, size, PROT_NONE, MAP_NORESERVE );
++#endif
+     }
+ }
+ 
+@@ -2198,6 +2243,9 @@ static void *map_reserved_area( void *limit_low, void *limit_high, size_t size,
+     void *start, *end, *ptr = NULL;
+     unsigned int area;
+ 
++#ifdef __WINIOS__
++again:
++#endif
+     limit_low = (void *)ROUND_SIZE( 0, limit_low, align_mask );
+     limit_high = ROUND_ADDR( limit_high, host_page_mask );
+ 
+@@ -2226,7 +2274,18 @@ static void *map_reserved_area( void *limit_low, void *limit_high, size_t size,
+             break;
+         }
+     }
+-    if (ptr && anon_mmap_fixed( ptr, size, unix_prot, 0 ) != ptr) ptr = NULL;
++    if (ptr && anon_mmap_fixed( ptr, size, unix_prot, 0 ) != ptr)
++    {
++#ifdef __WINIOS__
++        /* iOS refuses to replace some pages (see winios_unmap_reserved): look further */
++        WARN( "can't map %p-%p in the reserved area (%s), looking further\n", ptr, (char *)ptr + size, strerror(errno) );
++        if (top_down) limit_high = (char *)ptr + size - (align_mask + 1);
++        else limit_low = (char *)ptr + align_mask + 1;
++        ptr = NULL;
++        if ((char *)limit_low < (char *)limit_high) goto again;
++#endif
++        ptr = NULL;
++    }
+     return ptr;
+ }
+ 
+diff --git a/dlls/ntdll/unix/winios.c b/dlls/ntdll/unix/winios.c
+index dcb9376..08b15e3 100644
+--- a/dlls/ntdll/unix/winios.c
++++ b/dlls/ntdll/unix/winios.c
+@@ -495,7 +495,7 @@ void winios_exec_forget( void *start_ptr, void *end_ptr )
+     for (pos = find_exec_range( start ); pos < exec_count && exec_ranges[pos].start < end; pos++)
+     {
+         char *s = max( start, exec_ranges[pos].start ), *e = min( end, exec_ranges[pos].end );
+-        munmap( s, e - s );
++        if (munmap( s, e - s )) WARN( "munmap %p-%p failed: %s\n", s, e, strerror(errno) );
+     }
+     winios_exec_remove( start, end );
+ 
+-- 
+2.54.0 (Apple Git-157)
+
