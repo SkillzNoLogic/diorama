@@ -55,6 +55,16 @@ Workarounds:
   prime, then fill through the alias. Wine's image loader must follow this order (already
   noted). Never `mmap` a file directly as code.
 
+### 1b. Executable memory must be < 64 GB with StikDebug (found 2026-12-20)
+StikDebug's `universal.js` encodes addresses in 36 bits; below 64 GB the free space on iOS 27 is
+only ~0x1_0000_0000–0x1_8000_0000 (2 GB, shared with heap/stacks) + 0xF_C000_0000–0x10_0000_0000
+(the shared cache owns 0x1_8000_0000–0xF_C000_0000). Ideas:
+- Ship our own handler through StikDebug's `x16=2` "send JavaScript" command: register a 64-bit-clean
+  prepare command at startup. No StikDebug change needed if the script API allows it. *(test)*
+- Upstream a 64-bit address encoding to StikDebug (small PR).
+- Pack all native code tightly into the <64 GB windows: one pre-reserved "native image arena"
+  at startup, before the heap grows; signed-code remap (top pick #1) removes Wine's DLLs from it entirely.
+
 ## 2. x18 is zeroed by iOS
 
 **Decided:** TEB via `TPIDRRO_EL0` + TSD slot for code we compile (`shared/winios_teb.h`).

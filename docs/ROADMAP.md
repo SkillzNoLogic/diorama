@@ -58,7 +58,7 @@ Critical path, riskiest first:
 3. ~~Wine unix side compiles + links for iOS~~ **done:** 24 unix modules link as iOS dylibs, 593 PE DLLs build; `ntdll.so` dlopens on device; TEB via TSD slot 6 (x18 refs 1373→1). (`m2/wine-ios-build.md`)
 4. In-process wineserver: **passes on device** (no task-port send; iOS task ports are immovable); merged as `winios/m2-merge`. Process creation returns NOT_SUPPORTED. Pre-built prefix still to do. (`m2/inproc-server.md`)
 5. Hook `wi_jit` into ntdll `virtual.c` (`mprotect_exec` / `map_image_into_view`); move KUSER_SHARED_DATA. *(1–2 wks)*
-6. **ARM64 `hello.exe` prints on the iPhone.**
+6. **ARM64 `hello.exe` prints on the iPhone**: ✅ *first success 2026-12-20* ("hello from aarch64", Wine in-app, debugger attached) with two local fixes; clean pass needs: KUSER address 0x70_7FFE_0000, image bases iOS can map, 4 KB-section images (code+IAT in one 16 KB page). (`m2/first-device-run.md`)
 7. box64ec: ~~RW/RX split, 16 KB pages, no x18~~ **done** on Box64 main (patches 0001–0004, host-tested); needs Wine exports `__wine_winios_jit_alloc/free/host_page_size` → **x64 `hello.exe`**. (`m2/box64ec-port.md`)
 
 ## M3 — Windows on screen
