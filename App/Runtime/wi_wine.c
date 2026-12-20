@@ -557,6 +557,42 @@ int wi_wine_launch(const char *prefix_dir, const char *exe_windows_path,
     return wi_wine_launch_ex(&o, prefix_dir, exe_windows_path, argc, argv);
 }
 
+// The x64 emulator lives in the prefix as C:\windows\system32\box64ec.dll, a copy of the
+// bundle's xtajit64.dll made when the prefix was created. Its code is found in the signed pages
+// by content, so a copy from an older app build would need JIT to load and can't start at all
+// without a debugger: bring it up to date before every launch.
+static bool same_file(const char *a, const char *b) {
+    struct stat sa, sb;
+    if (stat(a, &sa) || stat(b, &sb) || sa.st_size != sb.st_size) return false;
+    int fa = open(a, O_RDONLY), fb = open(b, O_RDONLY);
+    bool same = fa >= 0 && fb >= 0;
+    if (same && sa.st_size) {
+        void *ma = mmap(NULL, (size_t)sa.st_size, PROT_READ, MAP_PRIVATE, fa, 0);
+        void *mb = mmap(NULL, (size_t)sa.st_size, PROT_READ, MAP_PRIVATE, fb, 0);
+        same = ma != MAP_FAILED && mb != MAP_FAILED && !memcmp(ma, mb, (size_t)sa.st_size);
+        if (ma != MAP_FAILED) munmap(ma, (size_t)sa.st_size);
+        if (mb != MAP_FAILED) munmap(mb, (size_t)sa.st_size);
+    }
+    if (fa >= 0) close(fa);
+    if (fb >= 0) close(fb);
+    return same;
+}
+
+static void refresh_translator(const char *prefix_dir) {
+    char src[1300], dst[1300], pedir[1200];
+    bundle_path(pedir, sizeof pedir, PEDIR_REL);
+    snprintf(src, sizeof src, "%s/xtajit64.dll", pedir);
+    snprintf(dst, sizeof dst, "%s/drive_c/windows/system32/box64ec.dll", prefix_dir);
+    if (!exists(src) || same_file(src, dst)) return;
+    bool had = exists(dst);
+    unlink(dst);
+    if (copyfile(src, dst, NULL, COPYFILE_DATA) == 0)
+        wi_wine_log("prefix: %s box64ec.dll (x64 emulator) in system32 from this app build",
+                    had ? "replaced an older" : "installed");
+    else
+        wi_wine_log("prefix: could not update box64ec.dll in system32: %s", strerror(errno));
+}
+
 int wi_wine_launch_ex(const wi_wine_options *o, const char *prefix_dir,
                       const char *exe_windows_path, int argc, const char *const *argv) {
     if (g_launched) { set_error("Wine was already launched in this process (one run per launch)"); return -1; }
@@ -574,6 +610,7 @@ int wi_wine_launch_ex(const wi_wine_options *o, const char *prefix_dir,
         set_error("the Wine runtime is not bundled (run scripts/stage-all.sh, rebuild)");
         return -1;
     }
+    refresh_translator(prefix_dir);
 
     // 1. Executable memory. Before stdio capture so failures show in the app's own stderr too.
     g_launch_started = true;

@@ -51,6 +51,10 @@ STRIP=1; ALL_NLS=1; X64=0; PREFIX_TEMPLATE=1; GUI=0; APPS=0
 GUI_DLLS="${GUI_DLLS:-user32.dll gdi32.dll win32u.dll advapi32.dll sechost.dll msvcrt.dll imm32.dll version.dll uxtheme.dll ole32.dll combase.dll rpcrt4.dll coml2.dll wineuikit.drv}"
 # Unix modules that go with them (signed by the "Bundle Wine runtime" build phase).
 GUI_UNIXLIBS="${GUI_UNIXLIBS:-win32u.so wineuikit.so}"
+# Box64: the -O3 + ThinLTO build when it exists (docs/perf/results.md: +19 % interpreted on the
+# device, dynarec unchanged), else the plain build of scripts/build-box64-ios.sh.
+BOX64EC_LTO="$ROOT/build/box64-ios-perf-lto/arm64ec/box64ec.dll"
+if [ -z "${BOX64EC:-}" ] && [ -f "$BOX64EC_LTO" ]; then BOX64EC="$BOX64EC_LTO"; fi
 BOX64EC="${BOX64EC:-$ROOT/vendor/box64-build-ios/arm64ec/box64ec.dll}"
 # Minimal set for an ARM64 console hello.exe (transitive imports + what ntdll loads
 # itself): ntdll + apisetschema (loaded by ntdll.so), kernel32 + kernelbase (process
