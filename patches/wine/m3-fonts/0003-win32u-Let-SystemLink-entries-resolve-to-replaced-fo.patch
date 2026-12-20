@@ -1,0 +1,64 @@
+From 252a32052f42d86b41dd5cd0a74b8e03e572e783 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 16:36:54 +1100
+Subject: [PATCH 3/3] win32u: Let SystemLink entries resolve to replaced font
+ families.
+
+SystemLink values name Windows font files ("SEGUISYM.TTF,Segoe UI Symbol"). When
+that family only exists through HKCU\Software\Wine\Fonts\Replacements the file
+name never matches and the link is dropped, so on a system without Microsoft's
+fonts the default links of Tahoma and Microsoft Sans Serif give no fallback at
+all. Use the first face of the replacing family in that case, as the built-in
+link lists (populate_system_links) already do. Real fonts keep the file check.
+
+WiniOS maps "Segoe UI Symbol" to the bundled DejaVu Sans and the CJK families to
+the iOS system fonts; with this they become the fallback fonts of every font.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ dlls/win32u/font.c | 22 +++++++++++++++++++++-
+ 1 file changed, 21 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/win32u/font.c b/dlls/win32u/font.c
+index 97936e9..140cfa1 100644
+--- a/dlls/win32u/font.c
++++ b/dlls/win32u/font.c
+@@ -909,6 +909,25 @@ static struct gdi_font_face *find_face_from_filename( const WCHAR *file_name, co
+     return family_find_face_from_filename( family, file_name );
+ }
+ 
++/* A SystemLink entry names a Windows font file. When its family only exists as a
++ * replacement (HKCU\Software\Wine\Fonts\Replacements) the file name can't match:
++ * use the first face of the replacing family, like populate_system_links() does. */
++static struct gdi_font_face *find_replacement_face( const WCHAR *family_name )
++{
++    struct gdi_font_family *family;
++    struct gdi_font_face *face;
++
++    if (!family_name || !(family = find_family_from_name( family_name )) || !family->replacement)
++        return NULL;
++    LIST_FOR_EACH_ENTRY( face, get_family_face_list(family), struct gdi_font_face, entry )
++    {
++        if (!face->file) continue;
++        face->refcount++;
++        return face;
++    }
++    return NULL;
++}
++
+ static BOOL add_family_replacement( const WCHAR *new_name, const WCHAR *replace )
+ {
+     struct gdi_font_family *new_family, *family;
+@@ -2058,7 +2077,8 @@ static void load_system_links(void)
+                         while (*p == ' ' || *p == '\t') p++;
+                         if (!(family_name = get_gdi_font_subst( p, -1, NULL ))) family_name = p;
+                     }
+-                    if ((face = find_face_from_filename( entry, family_name )))
++                    if ((face = find_face_from_filename( entry, family_name )) ||
++                        (face = find_replacement_face( family_name )))
+                     {
+                         add_gdi_font_link_entry( font_link, face->family->family_name, face->fs );
+                         TRACE("Adding file %s index %u\n", debugstr_w(face->file), face->face_index);
+-- 
+2.54.0 (Apple Git-157)
+

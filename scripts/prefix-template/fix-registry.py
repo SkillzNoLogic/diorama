@@ -112,6 +112,13 @@ delete_value(blocks, "Software\\\\Microsoft\\\\SQMClient", "MachineId",
 delete_value(blocks, "Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\RunServices", "winemenubuilder",
              "boot-time child process; desktop menu integration has no meaning on iOS")
 
+# mountmgr gives every volume that happens to be mounted on the Mac during wineboot (disk
+# images, the device-pairing image, USB sticks) a drive letter and records its type here;
+# the dosdevices links are removed by build-prefix-template.sh, these values were left behind.
+for letter in "defghijklmnopqrstuvwxyz":
+    delete_value(blocks, "Software\\\\Wine\\\\Drives", f"{letter}:",
+                 "drive for a volume mounted on the build Mac")
+
 # Services that services.exe would start at boot. Each runs in a child process
 # (winedevice.exe / svchost.exe / plugplay.exe). Make them demand-start.
 for i, b in enumerate(blocks):

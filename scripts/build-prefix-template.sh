@@ -8,10 +8,18 @@
 #   build/prefix-template.tar.zst     the same, archived
 #   build/prefix-template.manifest    system32 placeholder manifest + sizes
 #
-# Usage: scripts/build-prefix-template.sh [--no-build] [--full-dlls] [--box64ec <path/to/box64ec.dll>] [-jN]
+# Usage: scripts/build-prefix-template.sh [--no-build] [--full-dlls] [--no-fonts] [--box64ec <path/to/box64ec.dll>] [-jN]
 #   --no-build    reuse build/wine-host as is
 #   --full-dlls   keep wineboot's full builtin copies in system32 (default: placeholders)
+#   --no-fonts    don't import build/fonts-runtime/fonts.reg
 #   --box64ec P   also copy P into system32 (the Wow64\amd64 value names box64ec.dll either way)
+#
+# Fonts (docs/m3/fonts.md): when build/fonts-runtime/fonts.reg exists (scripts/stage-fonts.sh) it
+# is imported after wineboot: font Replacements in HKCU and FontSubstitutes in HKLM that map the
+# Windows font names to the fonts in the app bundle. The font files are not part of the template.
+#
+# PREFIX_OUT / PREFIX_WORK (environment) redirect build/prefix-template and build/prefix-work,
+# e.g. to try a change without replacing the template other scripts are staging from.
 #
 # Host Wine: vendor/wine-host-wt (git worktree of vendor/wine at c8cb728 = wine-12.0-rc3), branch
 # winios/prefix-host = patches/wine/prefix-host/* + patches/wine/ios-build/0008..0010 (TEB in TSD
@@ -21,8 +29,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 SRC="${ROOT}/vendor/wine-host-wt"
 BUILD="${ROOT}/build/wine-host"
-WORK="${ROOT}/build/prefix-work"
-OUT="${ROOT}/build/prefix-template"
+WORK="${PREFIX_WORK:-${ROOT}/build/prefix-work}"
+OUT="${PREFIX_OUT:-${ROOT}/build/prefix-template}"
+FONTS_REG="${ROOT}/build/fonts-runtime/fonts.reg"
 TOOLS="${ROOT}/vendor/wine-build-tools"
 MINGW="${ROOT}/vendor/llvm-mingw"
 HERE="${ROOT}/scripts/prefix-template"
@@ -37,9 +46,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --no-build) DO_BUILD=0 ;;
     --full-dlls) FULL_DLLS=1 ;;
+    --no-fonts) FONTS_REG="" ;;
     --box64ec) BOX64EC="$2"; shift ;;
     -j*) JOBS="$1" ;;
-    -h|--help) sed -n 2,19p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,27p "$0"; exit 0 ;;
     *) echo "unknown option $1" >&2; exit 1 ;;
   esac
   shift
@@ -105,6 +115,18 @@ SERVER="${BUILD}/server/wineserver"
 "${SERVER}" -k 2>/dev/null || true
 "${WINE}" wineboot --init > "${WORK}/wineboot.log" 2>&1 || { tail -30 "${WORK}/wineboot.log"; exit 1; }
 
+# ---------------------------------------------------------------- 2b. fonts
+# The host Wine has no FreeType, so this only writes the registry values; nothing about the
+# Mac's own fonts can leak into the template.
+FONTS_NOTE="fonts.reg: not imported"
+if [[ -n "${FONTS_REG}" && -f "${FONTS_REG}" ]]; then
+  log "importing ${FONTS_REG#${ROOT}/}"
+  "${WINE}" reg import "${FONTS_REG}" > "${WORK}/fonts-reg.log" 2>&1 || { cat "${WORK}/fonts-reg.log"; exit 1; }
+  FONTS_NOTE="fonts.reg: imported, sha256 $(shasum -a 256 "${FONTS_REG}" | cut -d' ' -f1)"
+elif [[ -n "${FONTS_REG}" ]]; then
+  echo "note: no ${FONTS_REG#${ROOT}/} (scripts/stage-fonts.sh); the template gets no font replacements"
+fi
+
 # ---------------------------------------------------------------- 3. registry
 log "registry tweaks"
 "${WINE}" wineboot --shutdown >/dev/null 2>&1 || true
@@ -140,6 +162,7 @@ MANIFEST="${WORK}/manifest.txt"
 {
   echo "# WiniOS prefix template manifest ($(date -u +%Y-%m-%dT%H:%M:%SZ))"
   echo "# wine: $(git -C "${SRC}" describe --tags --always 2>/dev/null) branch winios/prefix-host @ $(git -C "${SRC}" rev-parse --short HEAD 2>/dev/null)"
+  echo "# ${FONTS_NOTE}"
   echo "# size before placeholders: $(du -sk "${P}" | cut -f1) KiB"
 } > "${MANIFEST}"
 if [[ ${FULL_DLLS} -eq 0 ]]; then

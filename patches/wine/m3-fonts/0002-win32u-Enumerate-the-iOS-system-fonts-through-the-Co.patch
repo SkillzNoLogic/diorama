@@ -1,0 +1,160 @@
+From 3c65453fab0853274831a5149b8550373bc835fe Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 16:36:54 +1100
+Subject: [PATCH 2/3] win32u: Enumerate the iOS system fonts through the
+ CoreText font collection.
+
+load_mac_fonts() uses CTFontManagerCopyAvailableFontURLs(), which iOS doesn't have.
+On iOS take kCTFontURLAttribute of every descriptor in
+CTFontCollectionCreateFromAvailableFonts() instead; the rest (one AddFontToList()
+per file, as external fonts) is shared with macOS.
+
+Whether the app sandbox lets FreeType read those files can only be seen on a
+device, so two environment variables help there:
+  WINIOS_FONT_DIAG=1     print how many font files CoreText named, how many are
+                         unreadable and how many faces were added
+  WINIOS_SYSTEM_FONTS=0  skip the system fonts (only bundled and bottle fonts)
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ dlls/win32u/freetype.c | 92 +++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 86 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
+index f71ee82..e66d00c 100644
+--- a/dlls/win32u/freetype.c
++++ b/dlls/win32u/freetype.c
+@@ -39,6 +39,7 @@
+ #include <stdio.h>
+ #include <assert.h>
+ #include <unistd.h>
++#include <errno.h>
+ 
+ #ifdef __APPLE__
+ #include <CoreText/CoreText.h>
+@@ -1378,25 +1379,81 @@ done:
+ 
+ #elif defined(__APPLE__)
+ 
+-static void load_mac_font(const char *path)
++static int load_mac_font(const char *path)
+ {
+     const char *ext = strrchr(path, '.');
+ 
+-    if (ext && (!strcasecmp(ext, ".pfa") || !strcasecmp(ext, ".pfb"))) return;
++    if (ext && (!strcasecmp(ext, ".pfa") || !strcasecmp(ext, ".pfb"))) return 0;
+     TRACE("font file %s\n", path);
+-    AddFontToList(NULL, path, NULL, 0, ADDFONT_EXTERNAL_FONT);
++    return AddFontToList(NULL, path, NULL, 0, ADDFONT_EXTERNAL_FONT);
+ }
+ 
++#ifdef __WINIOS__
++
++/* iOS has no CTFontManagerCopyAvailableFontURLs(): take the file URL of every
++ * descriptor in the collection of available fonts instead. */
++static CFArrayRef copy_available_font_urls(void)
++{
++    CTFontCollectionRef collection;
++    CFMutableArrayRef urls = NULL;
++    CFArrayRef descs;
++    CFIndex i;
++
++    if (!(collection = CTFontCollectionCreateFromAvailableFonts( NULL ))) return NULL;
++    if ((descs = CTFontCollectionCreateMatchingFontDescriptors( collection )))
++    {
++        if ((urls = CFArrayCreateMutable( NULL, CFArrayGetCount( descs ), &kCFTypeArrayCallBacks )))
++        {
++            for (i = 0; i < CFArrayGetCount( descs ); i++)
++            {
++                CFTypeRef url = CTFontDescriptorCopyAttribute( CFArrayGetValueAtIndex( descs, i ),
++                                                               kCTFontURLAttribute );
++                if (!url) continue;
++                if (CFGetTypeID( url ) == CFURLGetTypeID()) CFArrayAppendValue( urls, url );
++                CFRelease( url );
++            }
++        }
++        CFRelease( descs );
++    }
++    CFRelease( collection );
++    return urls;
++}
++
++#else
++
++static CFArrayRef copy_available_font_urls(void)
++{
++    return CTFontManagerCopyAvailableFontURLs();
++}
++
++#endif /* __WINIOS__ */
++
+ static void load_mac_fonts(void)
+ {
+     CFMutableSetRef seen;
+     CFArrayRef urls;
+     CFIndex i;
+     char buffer[PATH_MAX];
++    unsigned int files = 0, unreadable = 0, unusable = 0, faces = 0, start = NtGetTickCount();
++    const char *diag = NULL;
++
++#ifdef __WINIOS__
++    /* WINIOS_SYSTEM_FONTS=0: only use the fonts shipped with the app and the bottle.
++     * WINIOS_FONT_DIAG=1: report what the sandbox lets us read (docs/m3/fonts.md). */
++    const char *env = getenv( "WINIOS_SYSTEM_FONTS" );
++
++    diag = getenv( "WINIOS_FONT_DIAG" );
++    if (env && !strcmp( env, "0" ))
++    {
++        if (diag) MESSAGE( "winios: system fonts: disabled by WINIOS_SYSTEM_FONTS=0\n" );
++        return;
++    }
++#endif
+ 
+-    if (!(urls = CTFontManagerCopyAvailableFontURLs()))
++    if (!(urls = copy_available_font_urls()))
+     {
+-        WARN("CTFontManagerCopyAvailableFontURLs failed\n");
++        WARN("failed to get the list of font URLs\n");
++        if (diag) MESSAGE( "winios: system fonts: CoreText returned no font list\n" );
+         return;
+     }
+ 
+@@ -1417,11 +1474,34 @@ static void load_mac_fonts(void)
+         {
+             CFSetAddValue(seen, path);
+             if (CFStringGetFileSystemRepresentation(path, buffer, sizeof(buffer)))
+-                load_mac_font(buffer);
++            {
++                files++;
++                if (access( buffer, R_OK ))
++                {
++                    if (diag && unreadable < 8)
++                        MESSAGE( "winios: system fonts: can't read %s (%s)\n", buffer, strerror(errno) );
++                    unreadable++;
++                }
++                else
++                {
++                    int ret = load_mac_font(buffer);
++                    if (!ret && unusable++ < 8 && diag)
++                        MESSAGE( "winios: system fonts: no usable face in %s\n", buffer );
++                    faces += ret;
++                }
++            }
+         }
+         CFRelease(path);
+     }
+ 
++    TRACE( "%u descriptors, %u files, %u unreadable, %u without a usable face, %u faces added\n",
++           (unsigned int)CFArrayGetCount(urls), files, unreadable, unusable, faces );
++    if (files && unreadable == files) WARN( "none of the %u system font files is readable\n", files );
++    if (diag)
++        MESSAGE( "winios: system fonts: %u descriptors, %u files, %u unreadable, %u without a usable face, "
++                 "%u faces added, %u ms\n", (unsigned int)CFArrayGetCount(urls), files, unreadable,
++                 unusable, faces, (unsigned int)(NtGetTickCount() - start) );
++
+     CFRelease(seen);
+     CFRelease(urls);
+ }
+-- 
+2.54.0 (Apple Git-157)
+

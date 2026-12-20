@@ -1,0 +1,451 @@
+From b3f1c861355e3b3897792547db44cc51f15c8220 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Sun, 20 Dec 2026 16:36:54 +1100
+Subject: [PATCH 1/3] configure: Add --with-freetype=static to link FreeType
+ into the Unix libraries.
+
+Wine dlopen()s libfreetype (SONAME_LIBFREETYPE). iOS only loads libraries that are
+signed inside the app bundle, so WiniOS links a static FreeType into win32u.so and
+dwrite.so instead. --with-freetype=static checks that FREETYPE_CFLAGS/FREETYPE_LIBS
+link, defines HAVE_FREETYPE_STATIC, substitutes FREETYPE_STATIC_LIBS and keeps
+fonts/ enabled. win32u, dwrite and sfnt2fon use the FT_* functions directly then;
+the function pointer names stay, as constants.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ configure                 | 104 +++++++++++++++++++++++++++++++++++++-
+ configure.ac              |  26 +++++++++-
+ dlls/dwrite/Makefile.in   |   1 +
+ dlls/dwrite/freetype.c    |  24 +++++++--
+ dlls/win32u/Makefile.in   |   2 +-
+ dlls/win32u/freetype.c    |  25 +++++++--
+ include/config.h.in       |   3 ++
+ tools/sfnt2fon/sfnt2fon.c |   6 +--
+ 8 files changed, 178 insertions(+), 13 deletions(-)
+
+diff --git a/configure b/configure
+index a4d4abe..b8b2d0f 100755
+--- a/configure
++++ b/configure
+@@ -660,6 +660,7 @@ FFMPEG_CFLAGS
+ PULSE_LIBS
+ PULSE_CFLAGS
+ GETTEXTPO_LIBS
++FREETYPE_STATIC_LIBS
+ FREETYPE_LIBS
+ FREETYPE_CFLAGS
+ RESOLV_LIBS
+@@ -2684,6 +2685,7 @@ Optional Packages:
+   --without-ffmpeg        do not use the FFmpeg library
+   --without-fontconfig    do not use fontconfig
+   --without-freetype      do not use the FreeType library
++                          (--with-freetype=static links it in)
+   --without-gettext       do not use gettext
+   --with-gettextpo        use the GetTextPO library to rebuild po files
+   --without-gphoto        do not use gphoto (Digital Camera support)
+@@ -18257,7 +18259,106 @@ printf '%s\n' "#define HAVE_RES_GETSERVERS 1" >>confdefs.h
+     fi
+ fi
+ 
+-if test "x$with_freetype" != "xno"
++if test "x$with_freetype" = "xstatic"
++then
++                rm -f conftest.err
++if ${FREETYPE_CFLAGS:+false} :
++then :
++  if test ${PKG_CONFIG+y}
++then :
++  FREETYPE_CFLAGS=`$PKG_CONFIG --cflags freetype2 2>conftest.err`
++fi
++fi
++
++if ${FREETYPE_LIBS:+false} :
++then :
++  if test ${PKG_CONFIG+y}
++then :
++  FREETYPE_LIBS=`$PKG_CONFIG --libs freetype2 2>/dev/null`
++fi
++fi
++
++FREETYPE_LIBS=${FREETYPE_LIBS:-"-lfreetype"}
++printf '%s\n' "$as_me:${as_lineno-$LINENO}: freetype2 cflags: $FREETYPE_CFLAGS" >&5
++printf '%s\n' "$as_me:${as_lineno-$LINENO}: freetype2 libs: $FREETYPE_LIBS" >&5
++if test -s conftest.err; then
++     printf %s "$as_me:${as_lineno-$LINENO}: freetype2 errors: " >&5
++     cat conftest.err >&5
++fi
++rm -f conftest.err
++if test -n "$FREETYPE_CFLAGS$FREETYPE_LIBS"
++then :
++  ac_save_pkg_CPPFLAGS=$CPPFLAGS
++ac_save_pkg_LIBS=$LIBS
++CPPFLAGS="$CPPFLAGS $FREETYPE_CFLAGS"
++LIBS="$FREETYPE_LIBS $LIBS"
++ac_fn_c_check_header_compile "$LINENO" "ft2build.h" "ac_cv_header_ft2build_h" "$ac_includes_default"
++if test "x$ac_cv_header_ft2build_h" = xyes
++then :
++  printf '%s\n' "#define HAVE_FT2BUILD_H 1" >>confdefs.h
++
++fi
++
++        if test "$ac_cv_header_ft2build_h" = "yes"
++        then
++            { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking whether FreeType can be linked statically" >&5
++printf %s "checking whether FreeType can be linked statically... " >&6; }
++if test ${wine_cv_freetype_static+y}
++then :
++  printf %s "(cached) " >&6
++else case e in #(
++  e) cat confdefs.h - <<_ACEOF >conftest.$ac_ext
++/* end confdefs.h.  */
++
++/* Override any GCC internal prototype to avoid an error.
++   Use char because int might match the return type of a GCC
++   builtin and then its argument prototype would still apply.
++   The 'extern "C"' is for builds by C++ compilers;
++   although this is not generally supported in C code supporting it here
++   has little cost and some practical benefit (sr 110532).  */
++#ifdef __cplusplus
++extern "C"
++#endif
++char FT_Init_FreeType (void);
++int
++main (void)
++{
++return FT_Init_FreeType ();
++  ;
++  return 0;
++}
++_ACEOF
++if ac_fn_c_try_link "$LINENO"
++then :
++  wine_cv_freetype_static=yes
++else case e in #(
++  e) wine_cv_freetype_static=no ;;
++esac
++fi
++rm -f core conftest.err conftest.$ac_objext conftest.beam \
++    conftest$ac_exeext conftest.$ac_ext ;;
++esac
++fi
++{ printf '%s\n' "$as_me:${as_lineno-$LINENO}: result: $wine_cv_freetype_static" >&5
++printf '%s\n' "$wine_cv_freetype_static" >&6; }
++        fi
++        if test "x$wine_cv_freetype_static" = xyes
++        then
++
++printf '%s\n' "#define HAVE_FREETYPE_STATIC 1" >>confdefs.h
++
++            FREETYPE_STATIC_LIBS=$FREETYPE_LIBS
++
++            ac_cv_lib_soname_freetype="static"
++        else
++            FREETYPE_CFLAGS=""
++            FREETYPE_LIBS=""
++        fi
++CPPFLAGS=$ac_save_pkg_CPPFLAGS
++LIBS=$ac_save_pkg_LIBS
++fi
++
++elif test "x$with_freetype" != "xno"
+ then
+     rm -f conftest.err
+ if ${FREETYPE_CFLAGS:+false} :
+@@ -24349,6 +24450,7 @@ GPHOTO2_PORT_LIBS = $GPHOTO2_PORT_LIBS
+ RESOLV_LIBS = $RESOLV_LIBS
+ FREETYPE_CFLAGS = $FREETYPE_CFLAGS
+ FREETYPE_LIBS = $FREETYPE_LIBS
++FREETYPE_STATIC_LIBS = $FREETYPE_STATIC_LIBS
+ GETTEXTPO_LIBS = $GETTEXTPO_LIBS
+ PULSE_CFLAGS = $PULSE_CFLAGS
+ PULSE_LIBS = $PULSE_LIBS
+diff --git a/configure.ac b/configure.ac
+index 6ac9d57..796a2a7 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -34,7 +34,7 @@ AC_ARG_WITH(cups,      AS_HELP_STRING([--without-cups],[do not use CUPS]))
+ AC_ARG_WITH(dbus,      AS_HELP_STRING([--without-dbus],[do not use DBus (dynamic device support)]))
+ AC_ARG_WITH(ffmpeg,    AS_HELP_STRING([--without-ffmpeg],[do not use the FFmpeg library]))
+ AC_ARG_WITH(fontconfig,AS_HELP_STRING([--without-fontconfig],[do not use fontconfig]))
+-AC_ARG_WITH(freetype,  AS_HELP_STRING([--without-freetype],[do not use the FreeType library]))
++AC_ARG_WITH(freetype,  AS_HELP_STRING([--without-freetype],[do not use the FreeType library (--with-freetype=static links it in)]))
+ AC_ARG_WITH(gettext,   AS_HELP_STRING([--without-gettext],[do not use gettext]))
+ AC_ARG_WITH(gettextpo, AS_HELP_STRING([--with-gettextpo],[use the GetTextPO library to rebuild po files]),
+             [if test "x$withval" = "xno"; then ac_cv_header_gettext_po_h=no; fi])
+@@ -1721,7 +1721,29 @@ then
+ fi
+ 
+ dnl **** Check for FreeType 2 ****
+-if test "x$with_freetype" != "xno"
++if test "x$with_freetype" = "xstatic"
++then
++    dnl FreeType linked into win32u.so, dwrite.so and sfnt2fon instead of being loaded with
++    dnl dlopen(). WiniOS needs this: iOS only loads libraries that are signed inside the app
++    dnl bundle. FREETYPE_CFLAGS and FREETYPE_LIBS must name the static library.
++    WINE_PACKAGE_FLAGS(FREETYPE,[freetype2],[-lfreetype],,,
++        [AC_CHECK_HEADERS([ft2build.h])
++        if test "$ac_cv_header_ft2build_h" = "yes"
++        then
++            AC_CACHE_CHECK([whether FreeType can be linked statically], wine_cv_freetype_static,
++                [AC_LINK_IFELSE([AC_LANG_CALL([], [FT_Init_FreeType])],
++                                [wine_cv_freetype_static=yes],[wine_cv_freetype_static=no])])
++        fi
++        if test "x$wine_cv_freetype_static" = xyes
++        then
++            AC_DEFINE(HAVE_FREETYPE_STATIC, 1, [Define to 1 if FreeType is linked statically.])
++            AC_SUBST(FREETYPE_STATIC_LIBS,[$FREETYPE_LIBS])
++            ac_cv_lib_soname_freetype="static"
++        else
++            FREETYPE_CFLAGS=""
++            FREETYPE_LIBS=""
++        fi])
++elif test "x$with_freetype" != "xno"
+ then
+     WINE_PACKAGE_FLAGS(FREETYPE,[freetype2],[-lfreetype],
+                        [`(${FREETYPE_CONFIG:-freetype-config} --cflags || ${FREETYPE2_CONFIG:-freetype2-config} --cflags) 2>/dev/null`],
+diff --git a/dlls/dwrite/Makefile.in b/dlls/dwrite/Makefile.in
+index 4c71d18..bc2bb0f 100644
+--- a/dlls/dwrite/Makefile.in
++++ b/dlls/dwrite/Makefile.in
+@@ -3,6 +3,7 @@ IMPORTLIB = dwrite
+ UNIXLIB   = dwrite.so
+ IMPORTS   = user32 gdi32 advapi32 kernelbase
+ UNIX_CFLAGS = $(FREETYPE_CFLAGS)
++UNIX_LIBS   = $(FREETYPE_STATIC_LIBS)
+ 
+ SOURCES = \
+ 	analyzer.c \
+diff --git a/dlls/dwrite/freetype.c b/dlls/dwrite/freetype.c
+index 13d9a07..f9647bf 100644
+--- a/dlls/dwrite/freetype.c
++++ b/dlls/dwrite/freetype.c
+@@ -43,11 +43,15 @@
+ 
+ #include "dwrite_private.h"
+ 
+-#ifdef SONAME_LIBFREETYPE
++/* HAVE_FREETYPE_STATIC (configure --with-freetype=static): FreeType is linked into
++ * dwrite.so instead of being loaded with dlopen() (see dlls/win32u/freetype.c). */
++#if defined(SONAME_LIBFREETYPE) || defined(HAVE_FREETYPE_STATIC)
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(dwrite);
+ 
++#ifndef HAVE_FREETYPE_STATIC
+ static void *ft_handle = NULL;
++#endif
+ static FT_Library library = 0;
+ typedef struct
+ {
+@@ -56,7 +60,11 @@ typedef struct
+     FT_Int patch;
+ } FT_Version_t;
+ 
++#ifdef HAVE_FREETYPE_STATIC
++#define MAKE_FUNCPTR(f) static typeof(f) * const p##f __attribute__((unused)) = f
++#else
+ #define MAKE_FUNCPTR(f) static typeof(f) * p##f = NULL
++#endif
+ MAKE_FUNCPTR(FT_Activate_Size);
+ MAKE_FUNCPTR(FT_Done_Face);
+ MAKE_FUNCPTR(FT_Done_FreeType);
+@@ -115,6 +123,13 @@ static NTSTATUS process_attach(void *args)
+ {
+     FT_Version_t FT_Version;
+ 
++#ifdef HAVE_FREETYPE_STATIC
++    if (FT_Init_FreeType(&library) != 0)
++    {
++        ERR("Can't init FreeType library\n");
++        return STATUS_UNSUCCESSFUL;
++    }
++#else
+     ft_handle = dlopen(SONAME_LIBFREETYPE, RTLD_NOW);
+     if (!ft_handle)
+     {
+@@ -160,16 +175,19 @@ static NTSTATUS process_attach(void *args)
+         ft_handle = NULL;
+         return STATUS_UNSUCCESSFUL;
+     }
++#endif /* HAVE_FREETYPE_STATIC */
+     pFT_Library_Version(library, &FT_Version.major, &FT_Version.minor, &FT_Version.patch);
+ 
+     TRACE("FreeType version is %d.%d.%d\n", FT_Version.major, FT_Version.minor, FT_Version.patch);
+     return STATUS_SUCCESS;
+ 
++#ifndef HAVE_FREETYPE_STATIC
+ sym_not_found:
+     WINE_MESSAGE("Wine cannot find certain functions that it needs from FreeType library.\n");
+     dlclose(ft_handle);
+     ft_handle = NULL;
+     return STATUS_UNSUCCESSFUL;
++#endif
+ }
+ 
+ static NTSTATUS process_detach(void *args)
+@@ -734,7 +752,7 @@ static NTSTATUS get_glyph_advance(void *args)
+     return STATUS_SUCCESS;
+ }
+ 
+-#else /* SONAME_LIBFREETYPE */
++#else /* SONAME_LIBFREETYPE || HAVE_FREETYPE_STATIC */
+ 
+ static NTSTATUS process_attach(void *args)
+ {
+@@ -793,7 +811,7 @@ static NTSTATUS get_design_glyph_metrics(void *args)
+     return STATUS_NOT_IMPLEMENTED;
+ }
+ 
+-#endif /* SONAME_LIBFREETYPE */
++#endif /* SONAME_LIBFREETYPE || HAVE_FREETYPE_STATIC */
+ 
+ const unixlib_entry_t __wine_unix_call_funcs[] =
+ {
+diff --git a/dlls/win32u/Makefile.in b/dlls/win32u/Makefile.in
+index 454fb25..9fd20c9 100644
+--- a/dlls/win32u/Makefile.in
++++ b/dlls/win32u/Makefile.in
+@@ -4,7 +4,7 @@ UNIXLIB   = win32u.so
+ IMPORTLIB = win32u
+ IMPORTS   = ntdll
+ UNIX_CFLAGS  = $(FREETYPE_CFLAGS) $(FONTCONFIG_CFLAGS)
+-UNIX_LIBS    = $(CORETEXT_LIBS) $(APPKIT_LIBS) $(PTHREAD_LIBS) -lm
++UNIX_LIBS    = $(CORETEXT_LIBS) $(APPKIT_LIBS) $(FREETYPE_STATIC_LIBS) $(PTHREAD_LIBS) -lm
+ 
+ EXTRADLLFLAGS = -nodefaultlibs
+ 
+diff --git a/dlls/win32u/freetype.c b/dlls/win32u/freetype.c
+index e353fa2..f71ee82 100644
+--- a/dlls/win32u/freetype.c
++++ b/dlls/win32u/freetype.c
+@@ -70,7 +70,10 @@
+ #include "wine/debug.h"
+ #include "wine/list.h"
+ 
+-#ifdef SONAME_LIBFREETYPE
++/* HAVE_FREETYPE_STATIC (configure --with-freetype=static): FreeType is linked into
++ * win32u.so instead of being loaded with dlopen(), which iOS only allows for libraries
++ * signed inside the app bundle. */
++#if defined(SONAME_LIBFREETYPE) || defined(HAVE_FREETYPE_STATIC)
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(font);
+ 
+@@ -85,9 +88,13 @@ static FT_Version_t FT_Version;
+ static DWORD FT_SimpleVersion;
+ #define FT_VERSION_VALUE(major, minor, patch) (((major) << 16) | ((minor) << 8) | (patch))
+ 
++#ifdef HAVE_FREETYPE_STATIC
++#define MAKE_FUNCPTR(f) static typeof(f) * const p##f __attribute__((unused)) = f
++#else
+ static void *ft_handle = NULL;
+ 
+ #define MAKE_FUNCPTR(f) static typeof(f) * p##f = NULL
++#endif
+ MAKE_FUNCPTR(FT_Done_Face);
+ MAKE_FUNCPTR(FT_Get_Char_Index);
+ MAKE_FUNCPTR(FT_Get_First_Char);
+@@ -126,6 +133,8 @@ MAKE_FUNCPTR(FT_Vector_Unit);
+ 
+ #ifdef SONAME_LIBFONTCONFIG
+ #include <fontconfig/fontconfig.h>
++#undef MAKE_FUNCPTR
++#define MAKE_FUNCPTR(f) static typeof(f) * p##f = NULL
+ MAKE_FUNCPTR(FcConfigSubstitute);
+ MAKE_FUNCPTR(FcDefaultSubstitute);
+ MAKE_FUNCPTR(FcFontList);
+@@ -1422,6 +1431,13 @@ static void load_mac_fonts(void)
+ 
+ static BOOL init_freetype(void)
+ {
++#ifdef HAVE_FREETYPE_STATIC
++    if (FT_Init_FreeType( &library ))
++    {
++        ERR( "Can't init FreeType library\n" );
++        return FALSE;
++    }
++#else
+     ft_handle = dlopen(SONAME_LIBFREETYPE, RTLD_NOW);
+     if(!ft_handle) {
+         WINE_MESSAGE(
+@@ -1475,6 +1491,7 @@ static BOOL init_freetype(void)
+         ft_handle = NULL;
+ 	return FALSE;
+     }
++#endif /* HAVE_FREETYPE_STATIC */
+     pFT_Library_Version(library,&FT_Version.major,&FT_Version.minor,&FT_Version.patch);
+ 
+     TRACE("FreeType version is %d.%d.%d\n",FT_Version.major,FT_Version.minor,FT_Version.patch);
+@@ -1493,6 +1510,7 @@ static BOOL init_freetype(void)
+ 
+     return TRUE;
+ 
++#ifndef HAVE_FREETYPE_STATIC
+ sym_not_found:
+     WINE_MESSAGE(
+       "Wine cannot find certain functions that it needs inside the FreeType\n"
+@@ -1502,6 +1520,7 @@ sym_not_found:
+     dlclose(ft_handle);
+     ft_handle = NULL;
+     return FALSE;
++#endif
+ }
+ 
+ /*************************************************************
+@@ -3876,11 +3895,11 @@ const struct font_backend_funcs *init_freetype_lib(void)
+     return &font_funcs;
+ }
+ 
+-#else /* SONAME_LIBFREETYPE */
++#else /* SONAME_LIBFREETYPE || HAVE_FREETYPE_STATIC */
+ 
+ const struct font_backend_funcs *init_freetype_lib(void)
+ {
+     return NULL;
+ }
+ 
+-#endif /* SONAME_LIBFREETYPE */
++#endif /* SONAME_LIBFREETYPE || HAVE_FREETYPE_STATIC */
+diff --git a/include/config.h.in b/include/config.h.in
+index 2f8ec5b..a2a254f 100644
+--- a/include/config.h.in
++++ b/include/config.h.in
+@@ -63,6 +63,9 @@
+ /* Define to 1 if you have the FFmpeg libraries. */
+ #undef HAVE_FFMPEG
+ 
++/* Define to 1 if FreeType is linked statically. */
++#undef HAVE_FREETYPE_STATIC
++
+ /* Define to 1 if you have the 'fstatfs' function. */
+ #undef HAVE_FSTATFS
+ 
+diff --git a/tools/sfnt2fon/sfnt2fon.c b/tools/sfnt2fon/sfnt2fon.c
+index 1d4eece..876ec91 100644
+--- a/tools/sfnt2fon/sfnt2fon.c
++++ b/tools/sfnt2fon/sfnt2fon.c
+@@ -26,7 +26,7 @@
+ #include <stdio.h>
+ #include <stdlib.h>
+ 
+-#ifdef SONAME_LIBFREETYPE
++#if defined(SONAME_LIBFREETYPE) || defined(HAVE_FREETYPE_STATIC)
+ 
+ #ifdef HAVE_FT2BUILD_H
+ #include <ft2build.h>
+@@ -1036,7 +1036,7 @@ done:
+     exit(0);
+ }
+ 
+-#else /* SONAME_LIBFREETYPE */
++#else /* SONAME_LIBFREETYPE || HAVE_FREETYPE_STATIC */
+ 
+ int main(int argc, char **argv)
+ {
+@@ -1044,4 +1044,4 @@ int main(int argc, char **argv)
+     exit(1);
+ }
+ 
+-#endif /* SONAME_LIBFREETYPE */
++#endif /* SONAME_LIBFREETYPE || HAVE_FREETYPE_STATIC */
+-- 
+2.54.0 (Apple Git-157)
+

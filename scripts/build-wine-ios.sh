@@ -11,20 +11,31 @@
 #   winios/m2-merge      = ios-build     + patches/wine/inproc-server   (in-process wineserver)
 #   winios/m2-integrate  = m2-merge      + patches/wine/m2-integrate    (host hooks, exec memory,
 #                                                                        JIT exports, KUSER move)
+#   winios/m3-display    = m2-integrate  + patches/wine/m3-display      (wineuikit.drv display
+#                                                                        driver, in-process desktop;
+#                                                                        docs/m3/display-driver.md)
 # The script builds whatever vendor/wine has checked out (normally winios/m2-integrate).
 # --apply-patches on a fresh checkout (at wine-12.0-rc3) creates the missing branches from
 # the patch series up to --series (default m2-integrate) and checks out the last one.
 #
-# Usage: scripts/build-wine-ios.sh [--clean] [--apply-patches] [--series=ios-build|m2-merge|m2-integrate]
+# Usage: scripts/build-wine-ios.sh [--clean] [--apply-patches] [--series=ios-build|m2-merge|m2-integrate|m3-display]
 #                                  [--configure-only] [-jN] [make targets...]
 #   default targets: everything (make all). Output: build/wine-ios. Keep -j at 6 or below.
+#
+# Environment: WINE_SRC (default vendor/wine) and WINE_OUT (default build/wine-ios) select
+# another checkout / build dir, e.g. a worktree of a feature branch.
+#
+# FreeType (docs/m3/fonts.md): when build/freetype-ios exists (scripts/build-freetype-ios.sh)
+# and the checkout has patches/wine/m3-fonts, configure gets --with-freetype=static, so
+# win32u.so and dwrite.so contain FreeType. fonts/ stays off here either way: the .fon files
+# need a host sfnt2fon with FreeType, which scripts/stage-fonts.sh builds itself.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-SRC="${ROOT}/vendor/wine"
+SRC="${WINE_SRC:-${ROOT}/vendor/wine}"
 TOOLS="${ROOT}/vendor/wine-build-tools"
 MINGW="${ROOT}/vendor/llvm-mingw"
-OUT="${ROOT}/build/wine-ios"
+OUT="${WINE_OUT:-${ROOT}/build/wine-ios}"
 SERIES="m2-integrate"
 JOBS="-j6"
 CONFIGURE_ONLY=0
@@ -38,7 +49,7 @@ for a in "$@"; do
     --series=*) SERIES="${a#--series=}" ;;
     --configure-only) CONFIGURE_ONLY=1 ;;
     -j*) JOBS="$a" ;;
-    -h|--help) sed -n 2,23p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,31p "$0"; exit 0 ;;
     *) TARGETS+=("$a") ;;
   esac
 done
@@ -50,7 +61,7 @@ export PATH="/opt/homebrew/opt/bison/bin:${MINGW}/bin:/opt/homebrew/bin:${PATH}"
 
 if [[ ${APPLY} -eq 1 ]]; then
   # branch:patch-dir pairs, in order; each branch starts from the previous one
-  chain=("ios-build:ios-build" "m2-merge:inproc-server" "m2-integrate:m2-integrate")
+  chain=("ios-build:ios-build" "m2-merge:inproc-server" "m2-integrate:m2-integrate" "m3-display:m3-display")
   base="wine-12.0-rc3"
   for entry in "${chain[@]}"; do
     branch="winios/${entry%%:*}"; dir="${ROOT}/patches/wine/${entry#*:}"
@@ -65,7 +76,7 @@ if [[ ${APPLY} -eq 1 ]]; then
   done
   git -C "${SRC}" checkout -q "${base}"
 fi
-echo "building vendor/wine at $(git -C "${SRC}" rev-parse --abbrev-ref HEAD) ($(git -C "${SRC}" rev-parse --short HEAD))"
+echo "building ${SRC#${ROOT}/} at $(git -C "${SRC}" rev-parse --abbrev-ref HEAD) ($(git -C "${SRC}" rev-parse --short HEAD))"
 
 # configure is generated; regenerate it if configure.ac is newer (the patch series
 # carries both, so this normally does nothing).
@@ -79,10 +90,21 @@ IOS_TARGET="arm64-apple-ios27.0"
 IOSCC="$(xcrun --sdk iphoneos -f clang)"
 IOSCXX="$(xcrun --sdk iphoneos -f clang++)"
 
+# Static FreeType for win32u.so / dwrite.so, if it has been built and this tree supports it.
+FT_ARGS=(--without-freetype)
+FT_STATE="none"
+if [[ -f "${ROOT}/build/freetype-ios/wine-flags.sh" ]] && grep -q HAVE_FREETYPE_STATIC "${SRC}/configure"; then
+  # shellcheck disable=SC1091
+  source "${ROOT}/build/freetype-ios/wine-flags.sh"
+  FT_ARGS=(--with-freetype=static --disable-fonts "FREETYPE_CFLAGS=${FREETYPE_CFLAGS}" "FREETYPE_LIBS=${FREETYPE_LIBS}")
+  FT_STATE="static $(cat "${ROOT}/build/freetype-ios/VERSION")"
+fi
+
 mkdir -p "${OUT}"
 cd "${OUT}"
 
-if [[ ! -f Makefile || "${SRC}/configure" -nt Makefile ]]; then
+# Reconfigure when configure changed or FreeType appeared / went away since the last run.
+if [[ ! -f Makefile || "${SRC}/configure" -nt Makefile || "$(cat .winios-freetype 2>/dev/null || echo none)" != "${FT_STATE}" ]]; then
   # --host=aarch64-apple-darwin (not -ios): configure keys all Darwin logic on darwin*.
   # --enable-winios then switches the macOS-only bits off (see configure.ac).
   "${SRC}/configure" \
@@ -92,7 +114,7 @@ if [[ ! -f Makefile || "${SRC}/configure" -nt Makefile ]]; then
     --enable-archs=aarch64,arm64ec \
     --with-mingw=llvm-mingw \
     --disable-tests \
-    --without-x --without-freetype --without-fontconfig --without-gnutls \
+    --without-x "${FT_ARGS[@]}" --without-fontconfig --without-gnutls \
     --without-gstreamer --without-cups --without-sane --without-gphoto \
     --without-krb5 --without-netapi --without-opencl --without-pcap \
     --without-pcsclite --without-sdl --without-usb --without-v4l2 \
@@ -104,6 +126,7 @@ if [[ ! -f Makefile || "${SRC}/configure" -nt Makefile ]]; then
     CFLAGS="-O2 -g" \
     LDFLAGS="-target ${IOS_TARGET} -isysroot ${SDK}" \
     > configure.log 2>&1 || { tail -25 configure.log; echo "error: configure failed (see ${OUT}/configure.log)" >&2; exit 1; }
+  echo "${FT_STATE}" > .winios-freetype
   grep -A30 '^configure: Finished' configure.log || true
 fi
 
