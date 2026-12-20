@@ -4,3 +4,4 @@ vendor/
 *.xcodeproj/
 DerivedData/
 *.ipa
+__pycache__/

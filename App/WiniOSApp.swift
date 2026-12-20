@@ -198,9 +198,21 @@ enum DiagnosticReport {
         log("wine: runtime bundled: \(wi_wine_runtime_present())")
         // -wine-exe=<name in wine/tests/> picks another bundled test program, e.g.
         // hello-aarch64-64k.exe (64 KB section alignment; docs/m2/first-device-run.md).
-        let hello = Bundle.main.bundlePath + "/wine/tests/" + (arg("wine-exe") ?? "hello-aarch64.exe")
+        let hello = Bundle.main.bundlePath + "/wine/tests/" + (arg("wine-app") != nil ? "hello-aarch64.exe" : arg("wine-exe") ?? "hello-aarch64.exe")
         guard wi_wine_prepare_prefix(prefix, hello, "hello.exe") == 0 else {
             log("RESULT wine: prefix setup failed: \(String(cString: wi_wine_error()))"); return
+        }
+        // -wine-app=<folder in Documents> makes that folder C:\app (a symlink, nothing is copied)
+        // and runs C:\app\<-wine-exe>: a real program folder pushed with `devicectl device copy to`.
+        var program = "C:\\hello.exe"
+        if let app = arg("wine-app") {
+            let src = documents.appendingPathComponent(app).path
+            let link = prefix + "/drive_c/app"
+            try? FileManager.default.removeItem(atPath: link)
+            do { try FileManager.default.createSymbolicLink(atPath: link, withDestinationPath: src) }
+            catch { log("RESULT wine: can't link \(link) -> \(src): \(error)"); return }
+            program = "C:\\app\\" + (arg("wine-exe") ?? "hello.exe")
+            log("wine: C:\\app -> \(src) (exists: \(FileManager.default.fileExists(atPath: src))), program \(program)")
         }
         var o = wi_wine_default_options()
         // Stay attached by default: with this ntdll every native DLL is primed on load
@@ -219,7 +231,7 @@ enum DiagnosticReport {
         }
         if args.contains("-wine-gui") {
             // The desktop view has to exist first: its size is the Windows desktop size.
-            var request = WineLaunchRequest(prefix: prefix, program: "C:\\hello.exe")
+            var request = WineLaunchRequest(prefix: prefix, program: program)
             request.winedebug = debug
             request.logPath = wineLog
             request.jitMode = o.jit_mode
@@ -234,7 +246,7 @@ enum DiagnosticReport {
                 debug.withCString { dbg in
                     o.log_path = lp
                     o.winedebug = dbg
-                    return wi_wine_launch_ex(&o, prefix, "C:\\hello.exe", 0, nil)
+                    return wi_wine_launch_ex(&o, prefix, program, 0, nil)
                 }
             }
             guard rc == 0 else { log("RESULT wine: launch failed: \(String(cString: wi_wine_error()))"); return }

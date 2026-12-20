@@ -45,7 +45,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WB="${WINE_BUILD:-$ROOT/build/wine-ios}"
 OUT="$ROOT/build/wine-runtime"
 NTDLL_BRANCH="${NTDLL_BRANCH:-HEAD}"
-STRIP=1; ALL_NLS=1; X64=0; PREFIX_TEMPLATE=1; GUI=0
+STRIP=1; ALL_NLS=1; X64=0; PREFIX_TEMPLATE=1; GUI=0; APPS=0
 # PE modules for a windowed program: user32's import closure, plus what user32/win32u load
 # on demand for a plain window or MessageBox (see +loaddll in a device run).
 GUI_DLLS="${GUI_DLLS:-user32.dll gdi32.dll win32u.dll advapi32.dll sechost.dll msvcrt.dll imm32.dll version.dll uxtheme.dll ole32.dll combase.dll rpcrt4.dll coml2.dll wineuikit.drv}"
@@ -64,6 +64,7 @@ while [ $# -gt 0 ]; do
     --dlls) DLLS="$DLLS $2"; shift ;;
     --x64) X64=1 ;;
     --gui) GUI=1 ;;
+    --apps) GUI=1; APPS=1 ;;
     --no-prefix-template) PREFIX_TEMPLATE=0 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
   esac
@@ -157,6 +158,20 @@ if [ $GUI = 1 ]; then
     cp "$p" "$OUT/wine/lib/wine/aarch64-unix/$so"
     echo "gui: $so from ${p#$ROOT/}" | tee -a "$MAN"
   done
+fi
+
+# ---- desktop application set (--apps): scripts/dll-sets/apps.txt + their unix modules -------
+if [ $APPS = 1 ]; then
+  APP_DLLS=$(grep -v '^#' "$ROOT/scripts/dll-sets/apps.txt" | tr '\n' ' ')
+  DLLS="$DLLS $APP_DLLS"
+  for d in $APP_DLLS; do
+    b="${d%.*}"
+    for p in "$WB/dlls/$b/$b.so" "$WB/dlls/$d/$b.so"; do
+      [ -f "$p" ] || continue
+      [ -f "$OUT/wine/lib/wine/aarch64-unix/$b.so" ] || { cp "$p" "$OUT/wine/lib/wine/aarch64-unix/$b.so"; echo "apps: $b.so" | tee -a "$MAN"; }
+    done
+  done
+  DLLS=$(printf '%s\n' $DLLS | awk '!seen[$0]++' | tr '\n' ' ')
 fi
 
 # ---- PE DLLs -------------------------------------------------------------------------

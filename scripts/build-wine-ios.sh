@@ -19,13 +19,15 @@
 #   winios/m3            = m3-display    + patches/wine/m3-signed       (code of PE modules from
 #                                                                        signed pages, hooks v3;
 #                                                                        docs/m3/signed-dlls.md)
-# The script builds whatever vendor/wine has checked out (normally winios/m3).
+#   winios/apps          = m3            + patches/wine/apps            (fixes found running real
+#                                                                        programs on the device)
+# The script builds whatever vendor/wine has checked out (normally winios/apps).
 # --apply-patches on a fresh checkout (at wine-12.0-rc3) creates the missing branches from
-# the patch series up to --series (default m3-signed = everything) and checks out the last
+# the patch series up to --series (default apps = everything) and checks out the last
 # one. --series takes a patch directory name or a branch name without "winios/".
 #
 # Usage: scripts/build-wine-ios.sh [--clean] [--apply-patches]
-#                                  [--series=ios-build|inproc-server|m2-integrate|m3-fonts|m3-display|m3-signed]
+#                                  [--series=ios-build|inproc-server|m2-integrate|m3-fonts|m3-display|m3-signed|apps]
 #                                  [--configure-only] [-jN] [make targets...]
 #   default targets: everything (make all). Output: build/wine-ios. Keep -j at 6 or below.
 #
@@ -43,7 +45,7 @@ SRC="${WINE_SRC:-${ROOT}/vendor/wine}"
 TOOLS="${ROOT}/vendor/wine-build-tools"
 MINGW="${ROOT}/vendor/llvm-mingw"
 OUT="${WINE_OUT:-${ROOT}/build/wine-ios}"
-SERIES="m3-signed"
+SERIES="apps"
 JOBS="-j6"
 CONFIGURE_ONLY=0
 APPLY=0
@@ -69,7 +71,7 @@ export PATH="/opt/homebrew/opt/bison/bin:${MINGW}/bin:/opt/homebrew/bin:${PATH}"
 if [[ ${APPLY} -eq 1 ]]; then
   # branch:patch-dir pairs, in order; each branch starts from the previous one
   chain=("ios-build:ios-build" "m2-merge:inproc-server" "m2-integrate:m2-integrate" "m3-fonts:m3-fonts"
-         "m3-display:m3-display" "m3:m3-signed")
+         "m3-display:m3-display" "m3:m3-signed" "apps:apps")
   known=0
   for entry in "${chain[@]}"; do
     [[ "${entry%%:*}" == "${SERIES}" || "${entry#*:}" == "${SERIES}" ]] && known=1

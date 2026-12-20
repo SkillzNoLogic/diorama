@@ -1,0 +1,107 @@
+From 7e651da078989165e5beeaadf5fe5a87176084cc Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Sun, 20 Dec 2026 22:21:13 +1100
+Subject: [PATCH] wineuikit.drv: Let the desktop thread start while the loader
+ lock is held.
+
+The first window call of a program can come from the DllMain of one of its
+imports (Notepad++ does). The in-process desktop thread then could not start
+(it needs the loader lock), win32u gave up after 5 s and the program ran
+without a desktop: nothing on screen. Release the lock in the driver's DllMain
+until the desktop window exists.
+---
+ dlls/wineuikit.drv/Makefile.in |  2 +-
+ dlls/wineuikit.drv/dllmain.c   | 32 ++++++++++++++++++++++++++++++--
+ 2 files changed, 31 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/wineuikit.drv/Makefile.in b/dlls/wineuikit.drv/Makefile.in
+index 843c7f1..4602c0a 100644
+--- a/dlls/wineuikit.drv/Makefile.in
++++ b/dlls/wineuikit.drv/Makefile.in
+@@ -1,6 +1,6 @@
+ MODULE    = wineuikit.drv
+ UNIXLIB   = wineuikit.so
+-IMPORTS   = user32 advapi32
++IMPORTS   = user32 advapi32 ntdll
+ UNIX_LIBS = -lwin32u $(PTHREAD_LIBS)
+ 
+ VER_FILEDESCRIPTION_STR = "Wine UIKit (iOS) driver"
+diff --git a/dlls/wineuikit.drv/dllmain.c b/dlls/wineuikit.drv/dllmain.c
+index 3b24872..b6b96bc 100644
+--- a/dlls/wineuikit.drv/dllmain.c
++++ b/dlls/wineuikit.drv/dllmain.c
+@@ -34,6 +34,7 @@
+ #include "wingdi.h"
+ #include "winuser.h"
+ #include "winreg.h"
++#include "winternl.h"
+ #include "unixlib.h"
+ #include "wine/debug.h"
+ 
+@@ -104,6 +105,8 @@ static void publish_graphics_driver(void)
+     RegCloseKey( hkey );
+ }
+ 
++static HANDLE desktop_ready;
++
+ static DWORD WINAPI desktop_thread( void *arg )
+ {
+     struct desktop_init_params params = {0};
+@@ -117,6 +120,7 @@ static DWORD WINAPI desktop_thread( void *arg )
+     if (!hwnd)
+     {
+         ERR( "failed to create the desktop window, error %lu\n", GetLastError() );
++        SetEvent( desktop_ready );
+         return 1;
+     }
+ 
+@@ -137,6 +141,7 @@ static DWORD WINAPI desktop_thread( void *arg )
+     RedrawWindow( hwnd, NULL, 0, RDW_INVALIDATE | RDW_ERASE | RDW_ERASENOW | RDW_NOCHILDREN );
+ 
+     TRACE( "desktop %p, %ux%u, message loop starting\n", hwnd, params.width, params.height );
++    SetEvent( desktop_ready );
+     while (GetMessageW( &msg, 0, 0, 0 )) DispatchMessageW( &msg );
+     TRACE( "desktop message loop exiting\n" );
+     return 0;
+@@ -153,13 +158,36 @@ BOOL WINAPI DllMain( HINSTANCE instance, DWORD reason, void *reserved )
+     /* fails when the app gave the driver no display: win32u then uses the null driver */
+     if (UIKITDRV_UNIX_CALL( init, NULL )) return FALSE;
+ 
+-    /* The thread can't run before the loader lock is released; win32u waits for the
+-     * desktop window after loading the driver. */
++    desktop_ready = CreateEventW( NULL, TRUE, FALSE, NULL );
+     if (!(thread = CreateThread( NULL, 0, desktop_thread, NULL, 0, NULL )))
+     {
+         ERR( "failed to create the desktop thread, error %lu\n", GetLastError() );
+         return FALSE;
+     }
+     CloseHandle( thread );
++
++    /* The desktop thread can't start while this thread owns the loader lock, and this thread
++     * owns it now: at least for this DllMain, and for everything above it when the first window
++     * call of the program comes from the DllMain of one of its imports (it waits for the desktop
++     * window right after this returns, see win32u start_inproc_desktop). There is no second
++     * process to run the desktop in, so let go of the lock until the desktop exists. Every
++     * module the desktop thread uses (user32, win32u, this driver) is attached already; modules
++     * that are in the middle of their own DllMain further up are in the state a recursive
++     * LoadLibrary from that DllMain would see. */
++    {
++        RTL_CRITICAL_SECTION *lock = NtCurrentTeb()->Peb->LoaderLock;
++        unsigned int count = 0;
++
++        while (RtlIsCriticalSectionLockedByThread( lock ))
++        {
++            RtlLeaveCriticalSection( lock );
++            count++;
++        }
++        if (WaitForSingleObject( desktop_ready, 20000 ) != WAIT_OBJECT_0)
++            ERR( "the desktop thread did not come up (loader lock released %u time(s))\n", count );
++        else
++            TRACE( "desktop is up (loader lock released %u time(s))\n", count );
++        while (count--) RtlEnterCriticalSection( lock );
++    }
+     return TRUE;
+ }
+-- 
+2.54.0 (Apple Git-157)
+
