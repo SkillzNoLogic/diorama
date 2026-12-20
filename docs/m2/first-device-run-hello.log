@@ -1,0 +1,264 @@
+[winios   0.000s] launch: prefix /var/mobile/Containers/Data/Application/0C466066-7B00-4528-938F-89AE5CB69D30/Documents/wine-hello-prefix, program C:\hello.exe (+0 args), log /var/mobile/Containers/Data/Application/0C466066-7B00-4528-938F-89AE5CB69D30/Documents/wine.log
+[winios   1.794s] jit: 32 MB code cache primed in 1.75 s (server ext 1)
+[winios   1.861s] ntdll.so loaded from /private/var/containers/Bundle/Application/B2EE156E-638C-4D65-926E-89AE5E00598A/WiniOS.app/wine/lib/wine/aarch64-unix/ntdll.so
+[winios   1.861s] hooks: installed (version 1)
+[winios   1.861s] env: WINEPREFIX=/var/mobile/Containers/Data/Application/0C466066-7B00-4528-938F-89AE5CB69D30/Documents/wine-hello-prefix WINEDEBUG=err+all,warn+all,+loaddll,+module,+process LANG=en_US.UTF-8 HOME=/private/var/mobile/Containers/Data/Application/0C466066-7B00-4528-938F-89AE5CB69D30
+[winios   1.944s] wineserver: running in-process, client fd 3, WINESERVERSOCKET=3 WINESERVERMACHPORT=21267
+[winios   1.944s] vm (before __wine_main): min_address 0x1044d4000 max_address 0x8000000000, footprint 49 MB
+[winios   1.944s] vm   0x001051a8000-0x001091ac000      64 MB prot 3/3
+[winios   1.946s] vm   0x0010b6e8000-0x00111e28000     103 MB prot 1/3
+[winios   1.960s] vm   0x0015bd00000-0x0015bd04000       0 MB prot 3/7
+[winios   1.960s] vm   0x0015c000000-0x0015c400000       4 MB prot 3/7
+[winios   1.960s] vm   0x0015c400000-0x0015c800000       4 MB prot 3/7
+[winios   1.960s] vm   0x0015c800000-0x0015cc00000       4 MB prot 3/7
+[winios   1.960s] vm   0x0015cc00000-0x0015d000000       4 MB prot 3/7
+[winios   1.960s] vm   0x0015d000000-0x0015d400000       4 MB prot 3/7
+[winios   1.960s] vm   0x0016b82c000-0x0016b830000       0 MB prot 0/7
+[winios   1.960s] vm   0x0016b830000-0x0016b92c000       0 MB prot 3/7
+[winios   1.960s] vm   0x0016b92c000-0x0016b930000       0 MB prot 0/7
+[winios   1.960s] vm   0x0016b930000-0x0016b9b8000       0 MB prot 3/7
+[winios   1.960s] vm   0x0016b9b8000-0x0016b9bc000       0 MB prot 0/7
+[winios   1.960s] vm   0x0016b9bc000-0x0016ba44000       0 MB prot 3/7
+[winios   1.960s] vm   0x0016ba44000-0x0016ba48000       0 MB prot 0/7
+[winios   1.960s] vm   0x0016ba48000-0x0016bad0000       0 MB prot 3/7
+[winios   1.960s] vm   0x0016bad0000-0x0016bad4000       0 MB prot 0/7
+[winios   1.960s] vm   0x0016bad4000-0x0016bb5c000       0 MB prot 3/7
+[winios   1.960s] vm   0x0016bb5c000-0x0016bb60000       0 MB prot 0/7
+[winios   1.960s] vm   0x0016bb60000-0x0016bbe8000       0 MB prot 3/7
+[winios   1.960s] vm   0x0016bbe8000-0x0016bbec000       0 MB prot 0/7
+[winios   1.960s] vm   0x0016bbec000-0x0016bc74000       0 MB prot 3/7
+[winios   1.960s] vm   0x0016bd8c000-0x0016bd90000       0 MB prot 0/7
+[winios   1.960s] vm   0x0016bd90000-0x0016be18000       0 MB prot 3/7
+[winios   1.960s] vm   0x0016be18000-0x0016be1c000       0 MB prot 0/7
+[winios   1.960s] vm   0x0016be1c000-0x0016c624000       8 MB prot 3/7
+[winios   1.960s] vm   0x00180000000-0x0019a000000     416 MB prot 1/1 submap
+[winios   1.960s] vm   0x0019e000000-0x001fa000000    1472 MB prot 1/1 submap
+[winios   1.960s] vm   0x00200000000-0x00202000000      32 MB prot 1/1 submap
+[winios   1.960s] vm   0x00202000000-0x002021b0000       1 MB prot 1/1 submap
+[winios   1.960s] vm   0x002021b0000-0x002021d4000       0 MB prot 1/3
+[winios   1.961s] vm   0x002021d4000-0x00204408000      34 MB prot 3/3
+[winios   1.962s] vm   0x00204408000-0x0020b4e0000     112 MB prot 1/3
+[winios   1.962s] vm   0x0020b4e0000-0x0020c000000      11 MB prot 1/1 submap
+[winios   1.962s] vm   0x0020c000000-0x00282000000    1888 MB prot 1/1 submap
+[winios   1.962s] vm   0x00282000000-0x00283520000      21 MB prot 1/1 submap
+[winios   1.962s] vm   0x00283520000-0x0028542c000      31 MB prot 1/3
+[winios   1.962s] vm   0x0028542c000-0x00286000000      11 MB prot 1/1 submap
+[winios   1.962s] vm   0x00286000000-0x0028a000000      64 MB prot 1/1 submap
+[winios   1.962s] vm   0x0028a000000-0x0028bafc000      26 MB prot 1/1 submap
+[winios   1.962s] vm   0x0028bafc000-0x0028bb00000       0 MB prot 1/3
+[winios   1.962s] vm   0x0028bb00000-0x0028d53c000      26 MB prot 3/3
+[winios   1.962s] vm   0x0028d53c000-0x0029308c000      91 MB prot 1/3
+[winios   1.962s] vm   0x0029308c000-0x00294000000      15 MB prot 1/1 submap
+[winios   1.962s] vm   0x00294000000-0x002da000000    1120 MB prot 1/1 submap
+[winios   1.962s] vm   0x002da000000-0x002da81c000       8 MB prot 1/1 submap
+[winios   1.962s] vm   0x002da81c000-0x002da820000       0 MB prot 5/7
+[winios   1.962s] vm   0x002da820000-0x002da824000       0 MB prot 5/7
+[winios   1.962s] vm   0x002da824000-0x002dc000000      23 MB prot 1/1 submap
+[winios   1.962s] vm   0x002dc000000-0x002e2000000      96 MB prot 1/1 submap
+[winios   1.962s] vm   0x002e2000000-0x002e34d0000      20 MB prot 1/1 submap
+[winios   1.963s] vm   0x002e34d0000-0x002e5218000      29 MB prot 1/3
+[winios   1.963s] vm   0x002e5218000-0x002e6000000      13 MB prot 1/1 submap
+[winios   1.963s] vm   0x002e6000000-0x002e8000000      32 MB prot 1/1 submap
+[winios   1.963s] vm   0x002e8000000-0x002e9a6c000      26 MB prot 1/1 submap
+[winios   1.963s] vm   0x002e9a6c000-0x002e9a70000       0 MB prot 1/3
+[winios   1.963s] vm   0x002e9a70000-0x002ea994000      15 MB prot 3/3
+[winios   1.963s] vm   0x002ea994000-0x002ee110000      55 MB prot 1/3
+[winios   1.963s] vm   0x002ee110000-0x002f0000000      30 MB prot 1/1 submap
+[winios   1.963s] vm   0x002f0000000-0x00fc0000000   52480 MB prot 1/1 submap
+[winios   1.963s] vm   0x00fc0000000-0x01000000000    1024 MB prot 0/0
+[winios   1.963s] vm   0x01000000000-0x07000000000  393216 MB prot 0/0
+[winios   1.963s] vm (before __wine_main): 4241 regions
+[winios   1.963s] vm probe: vm_allocate FIXED 64 KB at 0x140000000 -> (os/kern) successful
+[winios   1.963s] vm probe: vm_allocate FIXED 64 KB at 0x7fffe0000 -> (os/kern) no space available
+[winios   1.963s] vm probe: vm_allocate FIXED 64 KB at 0x17ffe0000 -> (os/kern) successful
+[winios   1.963s] vm probe: vm_allocate FIXED 64 KB at 0xf7ffe0000 -> (os/kern) no space available
+[winios   1.963s] vm probe: vm_allocate FIXED 64 KB at 0x107ffe0000 -> (os/kern) no space available
+[winios   1.963s] vm probe: vm_allocate FIXED 64 KB at 0x707ffe0000 -> (os/kern) successful
+[winios   1.963s] vm probe: vm_allocate FIXED 64 KB at 0x7f7ffe0000 -> (os/kern) successful
+[winios   1.963s] vm probe: mmap(NULL, 64 GB, PROT_NONE) -> 0x7000000000
+[winios   1.964s] calling __wine_main(2, {"wine", "C:\hello.exe", ...}) on thread 0x16d62b000
+[spike] wine: launched (jit attached, WINEDEBUG=err+all,warn+all,+loaddll,+module,+process); log /var/mobile/Containers/Data/Application/0C466066-7B00-4528-938F-89AE5CB69D30/Documents/wine.log
+[winios   1.966s] ntdll[2]: host hooks v1: jit_alloc yes, jit_available yes
+[winios   1.967s] ntdll[2]: KUSER_SHARED_DATA at 0x707ffe0000
+0024:err:process:NtCreateUserProcess cannot create process L"C:\\windows\\system32\\wineboot.exe": not supported with the in-process wineserver
+0024:err:environ:run_wineboot failed to start wineboot c00000bb
+0024:trace:module:get_load_order got main exe default n,b for L"\\??\\C:\\hello.exe"
+0024:trace:module:get_load_order got main exe default n,b for L"\\??\\C:\\hello.exe"
+0024:trace:module:winios_prime_image L"\\??\\C:\\hello.exe": 1 code run(s) primed
+0024:trace:module:map_image_into_view_impl mapping PE file L"\\??\\C:\\hello.exe" at 0x116720000-0x1167f0000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section .text at 0x116730000 off 400 size e00 virt cd4 flags 60000020
+0024:trace:module:map_image_into_view_impl clearing 0x116730e00 - 0x116740000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section .rdata at 0x116740000 off 1200 size c00 virt a80 flags 40000040
+0024:trace:module:map_image_into_view_impl clearing 0x116740c00 - 0x116750000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section .buildid at 0x116750000 off 1e00 size 200 virt 35 flags 40000040
+0024:trace:module:map_image_into_view_impl clearing 0x116750200 - 0x116760000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section .data at 0x116760000 off 2000 size 200 virt 98 flags c0000040
+0024:trace:module:map_image_into_view_impl clearing 0x116760200 - 0x116770000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section .pdata at 0x116770000 off 2200 size 200 virt 88 flags 40000040
+0024:trace:module:map_image_into_view_impl clearing 0x116770200 - 0x116780000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section .reloc at 0x116780000 off 2400 size 200 virt 40 flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x116780200 - 0x116790000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section /4 at 0x116790000 off 2600 size 1200 virt 10d7 flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x116791200 - 0x1167a0000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section /43 at 0x1167a0000 off 3800 size 2e00 virt 2c98 flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x1167a2e00 - 0x1167b0000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section /55 at 0x1167b0000 off 6600 size 1a00 virt 19f1 flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x1167b1a00 - 0x1167c0000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section /67 at 0x1167c0000 off 8000 size 1000 virt eb8 flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x1167c1000 - 0x1167d0000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section /18 at 0x1167d0000 off 9000 size 200 virt 190 flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x1167d0200 - 0x1167e0000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\hello.exe" section /32 at 0x1167e0000 off 9200 size 2c00 virt 2a41 flags 42000040
+0024:trace:module:map_image_into_view_impl clearing 0x1167e2c00 - 0x1167f0000
+0024:trace:module:map_image_into_view_impl relocating L"\\??\\C:\\hello.exe" dynamic base 140000000 -> 116720000 mapped at 0x116720000
+0024:trace:module:winios_prime_image L"\\??\\C:\\windows\\system32\\ntdll.dll": 1 code run(s) primed
+0024:trace:module:map_image_into_view_impl mapping PE file L"\\??\\C:\\windows\\system32\\ntdll.dll" at 0x117260000-0x117450000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .text at 0x117270000 off 10000 size 100000 virt f1da5 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .hexpthk at 0x117370000 off 110000 size 10000 virt 3560 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .rdata at 0x117380000 off 120000 size 60000 virt 52654 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .buildid at 0x1173e0000 off 180000 size 10000 virt 35 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .data at 0x1173f0000 off 190000 size 10000 virt 88c8 flags c0000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .pdata at 0x117400000 off 1a0000 size 10000 virt fbac flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .a64xrm at 0x117410000 off 1b0000 size 10000 virt 2308 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .eh_fram at 0x117420000 off 1c0000 size 10000 virt c18 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .rsrc at 0x117430000 off 1d0000 size 10000 virt 3cc flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ntdll.dll" section .reloc at 0x117440000 off 1e0000 size 10000 virt 9d8 flags 42000040
+0024:trace:module:map_image_into_view_impl relocating L"\\??\\C:\\windows\\system32\\ntdll.dll" dynamic base 180000000 -> 117260000 mapped at 0x117260000
+0024:trace:module:load_apiset_dll loaded L"\\??\\C:\\windows\\system32\\apisetschema.dll" apiset at 0x7000560000
+0024:err:virtual:try_map_free_area mmap() error Cannot allocate memory, range 0x100000000-0x100110000, unix_prot 0x3.
+0024:trace:process:NtQueryInformationProcess (0xffffffffffffffff,0x00000025,0x700054fb70,0x00000040,0x0)
+0024:trace:module:build_module loaded L"\\??\\C:\\hello.exe" 0000007000694E50 0000000116720000
+0024:trace:loaddll:build_module Loaded L"C:\\hello.exe" at 0000000116720000: native
+0024:trace:loaddll:build_ntdll_module Loaded L"C:\\windows\\system32\\ntdll.dll" at 0000000117260000: builtin
+0024:trace:module:load_dll looking for L"kernel32.dll" in (null)
+0024:warn:file:NtCreateFile L"\\??\\C:\\kernel32.dll" not found (c0000034)
+0024:trace:module:get_load_order got hardcoded default for L"\\??\\C:\\windows\\system32\\kernel32.dll"
+0024:trace:module:find_builtin_dll looking for "kernel32.dll" for file L"\\??\\C:\\windows\\system32\\kernel32.dll"
+0024:trace:module:winios_prime_image L"\\??\\C:\\windows\\system32\\kernel32.dll": 1 code run(s) primed
+0024:trace:module:map_image_into_view_impl mapping PE file L"\\??\\C:\\windows\\system32\\kernel32.dll" at 0x117450000-0x117590000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .text at 0x117460000 off 10000 size 70000 virt 637c6 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .hexpthk at 0x1174d0000 off 80000 size 10000 virt 1780 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .rdata at 0x1174e0000 off 90000 size 40000 virt 33d78 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .buildid at 0x117520000 off d0000 size 10000 virt 35 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .data at 0x117530000 off e0000 size 10000 virt 7c0 flags c0000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .pdata at 0x117540000 off f0000 size 10000 virt 941c flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .a64xrm at 0x117550000 off 100000 size 10000 virt bc8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .eh_fram at 0x117560000 off 110000 size 10000 virt ab8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .rsrc at 0x117570000 off 120000 size 10000 virt 5458 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernel32.dll" section .reloc at 0x117580000 off 130000 size 10000 virt 10b8 flags 42000040
+0024:trace:module:map_image_into_view_impl relocating L"\\??\\C:\\windows\\system32\\kernel32.dll" dynamic base 180000000 -> 117450000 mapped at 0x117450000
+0024:trace:module:load_dll looking for L"kernelbase.dll" in (null)
+0024:warn:file:NtCreateFile L"\\??\\C:\\kernelbase.dll" not found (c0000034)
+0024:trace:module:get_load_order got hardcoded default for L"\\??\\C:\\windows\\system32\\kernelbase.dll"
+0024:trace:module:find_builtin_dll looking for "kernelbase.dll" for file L"\\??\\C:\\windows\\system32\\kernelbase.dll"
+0024:trace:module:winios_prime_image L"\\??\\C:\\windows\\system32\\kernelbase.dll": 1 code run(s) primed
+0024:trace:module:map_image_into_view_impl mapping PE file L"\\??\\C:\\windows\\system32\\kernelbase.dll" at 0x117590000-0x117970000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .text at 0x1175a0000 off 10000 size 100000 virt fa3d6 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .hexpthk at 0x1176a0000 off 110000 size 10000 virt 4f80 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .rdata at 0x1176b0000 off 120000 size 70000 virt 62da0 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .buildid at 0x117720000 off 190000 size 10000 virt 35 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .data at 0x117730000 off 1a0000 size 10000 virt 9394 flags c0000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .pdata at 0x117740000 off 1b0000 size 10000 virt d198 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .a64xrm at 0x117750000 off 1c0000 size 10000 virt 27c8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .eh_fram at 0x117760000 off 1d0000 size 10000 virt 838 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .rsrc at 0x117770000 off 1e0000 size 1f0000 virt 1ee01c flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\kernelbase.dll" section .reloc at 0x117960000 off 3d0000 size 10000 virt c7c flags 42000040
+0024:trace:module:map_image_into_view_impl relocating L"\\??\\C:\\windows\\system32\\kernelbase.dll" dynamic base 180000000 -> 117590000 mapped at 0x117590000
+0024:trace:module:load_dll looking for L"ntdll.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ntdll.dll" for L"ntdll.dll" at 0000000117260000, count=2
+0024:trace:module:build_module loaded L"\\??\\C:\\windows\\system32\\kernelbase.dll" 00000070006958D0 0000000117590000
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\kernelbase.dll" at 0000000117590000: builtin
+0024:trace:module:load_dll Loaded module L"\\??\\C:\\windows\\system32\\kernelbase.dll" at 0000000117590000
+0024:trace:module:load_dll looking for L"ntdll.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ntdll.dll" for L"ntdll.dll" at 0000000117260000, count=3
+0024:trace:module:build_module loaded L"\\??\\C:\\windows\\system32\\kernel32.dll" 00000070006954A0 0000000117450000
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at 0000000117450000: builtin
+0024:trace:module:load_dll Loaded module L"\\??\\C:\\windows\\system32\\kernel32.dll" at 0000000117450000
+0024:warn:file:NtCreateFile L"\\??\\C:\\hello.exe.manifest" not found (c0000034)
+0024:trace:module:needs_elevation image requested run level 0
+0024:trace:module:build_import_name found L"ucrtbase.dll" for L"api-ms-win-crt-stdio-l1-1-0.dll"
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in (null)
+0024:warn:file:NtCreateFile L"\\??\\C:\\ucrtbase.dll" not found (c0000034)
+0024:trace:module:get_load_order got hardcoded default for L"\\??\\C:\\windows\\system32\\ucrtbase.dll"
+0024:trace:module:find_builtin_dll looking for "ucrtbase.dll" for file L"\\??\\C:\\windows\\system32\\ucrtbase.dll"
+0024:trace:module:winios_prime_image L"\\??\\C:\\windows\\system32\\ucrtbase.dll": 1 code run(s) primed
+0024:trace:module:map_image_into_view_impl mapping PE file L"\\??\\C:\\windows\\system32\\ucrtbase.dll" at 0x117970000-0x117bb0000
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .text at 0x117980000 off 10000 size 140000 virt 136b98 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .hexpthk at 0x117ac0000 off 150000 size 10000 virt 8a80 flags 60000020
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .rdata at 0x117ad0000 off 160000 size 60000 virt 54050 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .buildid at 0x117b30000 off 1c0000 size 10000 virt 35 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .data at 0x117b40000 off 1d0000 size 10000 virt 7440 flags c0000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .pdata at 0x117b50000 off 1e0000 size 20000 virt 14ea4 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .a64xrm at 0x117b70000 off 200000 size 10000 virt 4548 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .eh_fram at 0x117b80000 off 210000 size 10000 virt 20d8 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .rsrc at 0x117b90000 off 220000 size 10000 virt 3f0 flags 40000040
+0024:trace:module:map_image_into_view_impl mapping L"\\??\\C:\\windows\\system32\\ucrtbase.dll" section .reloc at 0x117ba0000 off 230000 size 10000 virt c48 flags 42000040
+0024:trace:module:map_image_into_view_impl relocating L"\\??\\C:\\windows\\system32\\ucrtbase.dll" dynamic base 180000000 -> 117970000 mapped at 0x117970000
+0024:trace:module:load_dll looking for L"ntdll.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ntdll.dll" for L"ntdll.dll" at 0000000117260000, count=4
+0024:trace:module:load_dll looking for L"kernel32.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\kernel32.dll" for L"kernel32.dll" at 0000000117450000, count=2
+0024:trace:module:build_module loaded L"\\??\\C:\\windows\\system32\\ucrtbase.dll" 00000070006968B0 0000000117970000
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ucrtbase.dll" at 0000000117970000: builtin
+0024:trace:module:load_dll Loaded module L"\\??\\C:\\windows\\system32\\ucrtbase.dll" at 0000000117970000
+0024:trace:module:build_import_name found L"ucrtbase.dll" for L"api-ms-win-crt-locale-l1-1-0.dll"
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ucrtbase.dll" for L"ucrtbase.dll" at 0000000117970000, count=2
+0024:trace:module:build_import_name found L"ucrtbase.dll" for L"api-ms-win-crt-runtime-l1-1-0.dll"
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ucrtbase.dll" for L"ucrtbase.dll" at 0000000117970000, count=3
+0024:trace:module:build_import_name found L"ucrtbase.dll" for L"api-ms-win-crt-heap-l1-1-0.dll"
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ucrtbase.dll" for L"ucrtbase.dll" at 0000000117970000, count=3
+0024:trace:module:build_import_name found L"ucrtbase.dll" for L"api-ms-win-crt-private-l1-1-0.dll"
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ucrtbase.dll" for L"ucrtbase.dll" at 0000000117970000, count=3
+0024:trace:module:build_import_name found L"ucrtbase.dll" for L"api-ms-win-crt-string-l1-1-0.dll"
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ucrtbase.dll" for L"ucrtbase.dll" at 0000000117970000, count=3
+0024:trace:module:load_dll looking for L"KERNEL32.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\kernel32.dll" for L"KERNEL32.dll" at 0000000117450000, count=3
+0024:trace:module:build_import_name found L"ucrtbase.dll" for L"api-ms-win-crt-math-l1-1-0.dll"
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ucrtbase.dll" for L"ucrtbase.dll" at 0000000117970000, count=3
+0024:trace:module:build_import_name found L"ucrtbase.dll" for L"api-ms-win-crt-environment-l1-1-0.dll"
+0024:trace:module:load_dll looking for L"ucrtbase.dll" in (null)
+0024:trace:module:load_dll Found L"C:\\windows\\system32\\ucrtbase.dll" for L"ucrtbase.dll" at 0000000117970000, count=3
+0024:trace:module:process_attach (L"ntdll.dll",000000700054FC70) - START
+0024:trace:module:MODULE_InitDLL (0000000117260000 L"ntdll.dll",PROCESS_ATTACH,000000700054FC70) - CALL
+0024:trace:module:MODULE_InitDLL (0000000117260000,PROCESS_ATTACH,000000700054FC70) - RETURN 1
+0024:trace:module:process_attach (L"ntdll.dll",000000700054FC70) - END
+0024:trace:module:process_attach (L"kernel32.dll",000000700054FC70) - START
+0024:trace:module:process_attach (L"kernelbase.dll",000000700054FC70) - START
+0024:trace:module:MODULE_InitDLL (0000000117590000 L"kernelbase.dll",PROCESS_ATTACH,000000700054FC70) - CALL
+0024:trace:process:NtQueryInformationProcess (0xffffffffffffffff,0x0000001a,0x700054f848,0x00000008,0x0)
+0024:trace:process:GetEnvironmentVariableW (L"WINEUNIXCP" 000000700054F560 85)
+0024:trace:module:MODULE_InitDLL (0000000117590000,PROCESS_ATTACH,000000700054FC70) - RETURN 1
+0024:trace:module:process_attach (L"kernelbase.dll",000000700054FC70) - END
+0024:trace:module:MODULE_InitDLL (0000000117450000 L"kernel32.dll",PROCESS_ATTACH,000000700054FC70) - CALL
+0024:warn:globalmem:KernelBaseGetGlobalData semi-stub!
+0024:trace:module:MODULE_InitDLL (0000000117450000,PROCESS_ATTACH,000000700054FC70) - RETURN 1
+0024:trace:module:process_attach (L"kernel32.dll",000000700054FC70) - END
+0024:trace:module:process_attach (L"ucrtbase.dll",000000700054FC70) - START
+0024:trace:module:MODULE_InitDLL (0000000117970000 L"ucrtbase.dll",PROCESS_ATTACH,000000700054FC70) - CALL
+0024:trace:module:LdrGetDllFullName module 0000000000000000, name 000000700054F670.
+0024:trace:module:GetModuleFileNameW L"C:\\hello.exe"
+0024:trace:module:LdrGetDllFullName module 0000000000000000, name 000000700054F6A0.
+0024:trace:module:GetModuleFileNameW L"C:\\hello.exe"
+0024:trace:module:MODULE_InitDLL (0000000117970000,PROCESS_ATTACH,000000700054FC70) - RETURN 1
+0024:trace:module:process_attach (L"ucrtbase.dll",000000700054FC70) - END
+0024:trace:process:NtQueryInformationProcess (0xffffffffffffffff,0x00000007,0x700054fb00,0x00000008,0x0)
+hello from aarch64
+0024:trace:module:LdrGetDllHandleEx flags 0x1, load_path 0000000000000000, dll_characteristics 0000000000000000, name 000000700054FF20, base 000000700054FF48.
+0024:trace:module:find_dll_file Skipping file search for L"mscoree.dll".
+0024:trace:module:LdrGetDllHandleEx L"mscoree" -> 0000000000000000 (load path (null))
+0024:trace:module:LdrShutdownProcess ()
+0024:trace:module:MODULE_InitDLL (0000000117970000 L"ucrtbase.dll",PROCESS_DETACH,0000000000000001) - CALL
+0024:trace:module:MODULE_InitDLL (0000000117970000,PROCESS_DETACH,0000000000000001) - RETURN 1
+0024:trace:module:MODULE_InitDLL (0000000117450000 L"kernel32.dll",PROCESS_DETACH,0000000000000001) - CALL
+0024:trace:module:MODULE_InitDLL (0000000117450000,PROCESS_DETACH,0000000000000001) - RETURN 1
+0024:trace:module:MODULE_InitDLL (0000000117590000 L"kernelbase.dll",PROCESS_DETACH,0000000000000001) - CALL
+0024:trace:module:MODULE_InitDLL (0000000117590000,PROCESS_DETACH,0000000000000001) - RETURN 1
+0024:trace:module:MODULE_InitDLL (0000000117260000 L"ntdll.dll",PROCESS_DETACH,0000000000000001) - CALL
+0024:trace:module:MODULE_InitDLL (0000000117260000,PROCESS_DETACH,0000000000000001) - RETURN 1
+[winios   5.045s] exit() called: the Windows process ended (or Wine hit a fatal error); app terminates

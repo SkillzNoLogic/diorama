@@ -88,7 +88,11 @@ Makefile.
 
 Prefix (`wi_wine_prepare_prefix`): copies `WiniOS.app/wine/prefix-template` if staged
 (agent B's `build/prefix-template/`), else creates `drive_c/windows/{system32,temp}`,
-`dosdevices/c: -> ../drive_c`, `z: -> /`; then copies hello.exe to `C:\hello.exe`.
+`dosdevices/c: -> ../drive_c`, `z: -> /`, and **copies the bundled builtin DLLs into
+`C:\windows\system32`**: without wineboot there are no placeholder DLLs, and outside bootstrap
+mode the PE loader only loads a builtin if a file of that name exists in the search path
+(`dlls/ntdll/loader.c` `find_builtin_without_file` returns early unless
+`is_prefix_bootstrap`). Then copies the test exe to `C:\hello.exe`.
 
 ## 4. Device runs
 
@@ -143,3 +147,54 @@ Owner: **agent A** (`include/wine/winios.h` `WINE_USER_SHARED_DATA_ADDRESS`, reb
 - ntdll's `reserve_area` ("most free space below 8 GB") will take the rest of the app's 2 GB,
   i.e. malloc's growth area; malloc then falls back to 0x70_…, which works, but the app and
   Wine compete for the only primeable range.
+
+## 5. Run 5+: hello.exe prints on the iPhone (with two local Wine fixes)
+
+Agent A's final `winios/m2-integrate` build (b2c20c1, hooks + USD + real VM limit), staged
+unmodified: hooks install (`ntdll[2]: host hooks v1: jit_alloc yes, jit_available yes`), then
+**`cannot reserve KUSER_SHARED_DATA at 0x7fffe0000: File exists`** (§4 run 4). To see past it,
+`scripts/stage-wine-experiment.sh` (temporary; reads vendor/ only) re-links ntdll.so with two
+one-line Unix-side changes, below as blockers 1 and 2.
+
+**Result, 2026-12-20 04:44 UTC, lldb attached, `-wine-hello -wine-exe=hello-aarch64-64k.exe`:**
+```
+[winios   1.964s] calling __wine_main(2, {"wine", "C:\hello.exe", ...}) on thread 0x16d62b000
+[winios   1.968s] ntdll[2]: KUSER_SHARED_DATA at 0x707ffe0000
+0024:err:process:NtCreateUserProcess cannot create process L"C:\\windows\\system32\\wineboot.exe": not supported with the in-process wineserver
+0024:err:environ:run_wineboot failed to start wineboot c00000bb
+0024:trace:module:winios_prime_image L"\\??\\C:\\hello.exe": 1 code run(s) primed
+0024:trace:module:winios_prime_image L"\\??\\C:\\windows\\system32\\ntdll.dll": 1 code run(s) primed
+0024:trace:loaddll:build_module Loaded L"C:\\hello.exe" at 0000000116730000: native
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\kernelbase.dll" at …: builtin
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\kernel32.dll" at …: builtin
+0024:trace:loaddll:build_module Loaded L"C:\\windows\\system32\\ucrtbase.dll" at 0000000117970000: builtin
+0024:trace:module:process_attach (L"ucrtbase.dll",000000700054FC70) - END
+hello from aarch64
+0024:trace:module:LdrShutdownProcess ()
+0024:trace:module:MODULE_InitDLL (0000000117260000,PROCESS_DETACH,0000000000000001) - RETURN 1
+[winios   5.045s] exit() called: the Windows process ended (or Wine hit a fatal error); app terminates
+```
+Full log: `build/wine-hello-success.log`. lldb primed 6 ranges: the 32 MB code cache (1.72 s)
+and 5 image code runs (hello 64 KB, ntdll 1088 KB, kernel32 512 KB, kernelbase 1088 KB,
+ucrtbase 1344 KB: 256 pages, 0.22 s, 0.7–1.1 ms/page). `__wine_main` → exit: 3.1 s. Signals
+passed through with no stop. The process exit ends the app as expected (atexit line flushed).
+
+The stock `hello-aarch64.exe` (4 KB section alignment) gets through all DLL loads too, then
+hits blocker 3 and hangs.
+
+## 6. Blockers and owners
+
+| # | Blocker | Owner | Evidence / where |
+|---|---|---|---|
+| 1 | **KUSER_SHARED_DATA address**: 0x7_fffe_0000 is inside iOS 27's dyld shared region (0x1_8000_0000–0xF_C000_0000); `virtual_init` exits. Free candidates with the same low 32 bits: **0x70_7ffe_0000** (used by the experiment; USD needs no priming, so the 64 GB limit doesn't apply) or 0x1_7ffe_0000. Needs `include/wine/winios.h` + PE rebuild (ntdll, kernel32, kernelbase, win32u) and box64ec's `WINIOS_USD_GUEST_DELTA`. | **Wine (A)** | §4 run 4 map + probes. In the experiment the PE side still had 0x7fffe0000 compiled in; hello never read it, but `GetTickCount` & co. would fault. |
+| 2 | **Main EXE "not at base" → start.exe fallback.** Every dynamic-base EXE gets a server ASLR address in 0x7ff6_0000_0000–0x7ff8_0000_0000 (`server/mapping.c` `assign_exe_map_address`), which iOS can't map (max_address 0x80_0000_0000). `map_image_view` falls back to another address, the server's `map_image_view` handler returns `STATUS_IMAGE_NOT_AT_BASE`, and `init_startup_info()`/`build_initial_params` (`dlls/ntdll/unix/env.c`, `if (status)` after `load_main_exe`) treats it as failure → `wine: failed to load start.exe: c0000135`. Same for DLLs: the 64-bit DLL ASLR range (`free_map_addr(0x600000000000, …)`) is unmappable, so every builtin is relocated (works, but wasted work). Fix: on iOS pick the ranges inside the app's map (or no server ASLR), and/or accept NOT_AT_BASE in env.c (experiment does the latter). Clearing DYNAMIC_BASE in the exe is not a workaround: the server rejects ARM64 images without it (`mapping.c` ~956). | **Wine (A)** | +virtual run: `relocating L"\\??\\C:\\hello.exe" dynamic base 140000000 -> 1088c0000`, then start.exe |
+| 3 | **4 KB-aligned native images**: code and data share a 16 KB host page. Writing hello.exe's IAT (`.rdata` at +0x2000, same host page as `.text` at +0x1000) → `winios_apply_prot write+exec requested for native code at 0x102fe0000-0x102fe4000, dropping exec`, then `ntdll[0]: can't replace 0x102fe0000-0x102fe4000: Permission denied`, `EXCEPTION_ACCESS_VIOLATION`, then a hang (no exit in 90 s). All llvm-mingw/MSVC EXEs use 4 KB sections. Needs writes to such pages to go through the RW alias (image writer for import resolution / relocations, or a fault-and-write-through-alias path), keeping the page r-x. Workaround for now: `hello-aarch64-64k.exe` (`-Wl,--section-alignment,0x10000`, built by the stage script). | **Wine (A)** | `virtual.c` `winios_apply_prot`; log lines 199–201 of that run |
+| 4 | `run_wineboot` → `NtCreateUserProcess` not supported: no registry/prefix init. Harmless for hello; needs agent B's prefix template (not yet in `build/prefix-template/`). | **B** / app consumes | `err:environ:run_wineboot failed to start wineboot c00000bb` |
+| 5 | `err:virtual:try_map_free_area mmap() error Cannot allocate memory, range 0x100000000-0x100110000` (one-off, non-fatal) — ntdll probes the app's own low area. | Wine (A), low | |
+| 6 | Only addresses < 64 GB can be primed (StikDebug encoding); below 64 GB only the app's own 2 GB (0x1_0000_0000–0x1_8000_0000) is free. All native images + the JIT cache share it with malloc and stacks. | architecture (A + app) | §4 run 4 table |
+| 7 | Sideloadly may not re-sign `WiniOS.app/wine/lib/wine/aarch64-unix/ntdll.so` (outside Frameworks/). Untested. If it fails: ask A for a `WINEDLLDIR`-style override so ntdll.so can live in Frameworks/. | app (test) / A | §2 |
+| 8 | Process exit = app exit (`exit()`); no exit code captured (atexit can't see it). | app, M5 | |
+
+App-side problems found and fixed on the way: `${datadir}` unexpanded in the rebuilt ntdll.so
+(nls not found), empty system32 (kernel32 not found), project.yml folder references failing
+the build when nothing is staged (now a build-phase script).

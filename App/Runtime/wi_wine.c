@@ -5,6 +5,8 @@
 #include "winios_host.h"
 
 #include <copyfile.h>
+#include <dirent.h>
+#include <strings.h>
 #include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -149,6 +151,29 @@ int wi_wine_prepare_prefix(const char *prefix_dir, const char *exe_src, const ch
             }
         }
     }
+    // Without wineboot there are no placeholder DLLs in system32, and outside bootstrap mode
+    // the PE loader only loads a builtin when a file of that name exists in the search path
+    // (dlls/ntdll/loader.c find_builtin_without_file). Copy the bundled builtins in; ntdll sees
+    // the builtin marker and maps them like wineboot's fake DLLs. A prefix template replaces this.
+    char pedir[1200];
+    bundle_path(pedir, sizeof pedir, PEDIR_REL);
+    DIR *d = opendir(pedir);
+    if (d) {
+        struct dirent *e;
+        int copied = 0;
+        while ((e = readdir(d))) {
+            size_t l = strlen(e->d_name);
+            if (l < 5 || strcasecmp(e->d_name + l - 4, ".dll")) continue;
+            snprintf(q, sizeof q, "%s/drive_c/windows/system32/%s", prefix_dir, e->d_name);
+            if (exists(q)) continue;
+            char src[1300];
+            snprintf(src, sizeof src, "%s/%s", pedir, e->d_name);
+            if (copyfile(src, q, NULL, COPYFILE_DATA) == 0) copied++;
+        }
+        closedir(d);
+        if (copied) wi_wine_log("prefix: copied %d builtin DLLs into C:\\windows\\system32", copied);
+    }
+
     // dosdevices as ntdll's setup_config_dir() would create them for a new prefix.
     snprintf(q, sizeof q, "%s/dosdevices", prefix_dir);
     mkdirs(q);

@@ -105,7 +105,8 @@ enum DiagnosticReport {
         let wineLog = docs.appendingPathComponent("wine.log").path
         if args.contains("-wine-fresh") { try? FileManager.default.removeItem(atPath: prefix) }
         log("wine: runtime bundled: \(wi_wine_runtime_present())")
-        // -wine-exe=<name in wine/tests/> picks another bundled test program.
+        // -wine-exe=<name in wine/tests/> picks another bundled test program, e.g.
+        // hello-aarch64-64k.exe (64 KB section alignment; docs/m2/first-device-run.md).
         let hello = Bundle.main.bundlePath + "/wine/tests/" + (arg("wine-exe") ?? "hello-aarch64.exe")
         guard wi_wine_prepare_prefix(prefix, hello, "hello.exe") == 0 else {
             log("RESULT wine: prefix setup failed: \(String(cString: wi_wine_error()))"); return

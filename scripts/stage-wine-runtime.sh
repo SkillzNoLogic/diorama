@@ -165,6 +165,10 @@ fi
 # ---- test program + prefix template ------------------------------------------------------
 HELLO="$ROOT/tests/pe-hello/build/hello-aarch64.exe"
 [ -f "$HELLO" ] && cp "$HELLO" "$OUT/tests/"
+# Variant with 64 KB section alignment (like Wine's own DLLs): code and data never share a
+# 16 KB host page, which ntdll can't make both writable and executable (first-device-run.md).
+"$LLVM/aarch64-w64-mingw32-clang" -O2 -Wl,--section-alignment,0x10000 \
+  -o "$OUT/tests/hello-aarch64-64k.exe" "$ROOT/tests/pe-hello/hello.c"
 if [ -d "$ROOT/build/prefix-template/drive_c" ]; then
   cp -R "$ROOT/build/prefix-template" "$OUT/prefix-template"
   echo "prefix template: build/prefix-template" >> "$MAN"
