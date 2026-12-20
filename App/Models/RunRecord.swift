@@ -112,6 +112,23 @@ struct RunEvent: Equatable {
     }
 }
 
+/// What happens when the Windows program closes. Wine ends by calling exit(); the app can
+/// stay up to say "<program> closed" (runs started in the UI) or end with it at once (runs
+/// started by launch arguments: the Mac scripts wait for the process to go).
+enum EndScreenPolicy {
+    /// Launch argument that makes a scripted run behave like one started in the UI.
+    static let stayArgument = "-run-stay"
+
+    static func staysUp(requested: Bool, launchArguments: [String]) -> Bool {
+        requested || launchArguments.contains(stayArgument)
+    }
+
+    static func title(programName: String?) -> String {
+        let name = programName?.trimmingCharacters(in: .whitespaces) ?? ""
+        return (name.isEmpty ? "The Windows program" : name) + " closed"
+    }
+}
+
 enum RunResolver {
     /// Lines that mean Wine or the program gave up. The last match in the log tail is shown.
     static let errorSignatures = ["Unhandled exception", "Unhandled page fault", "unimplemented function",

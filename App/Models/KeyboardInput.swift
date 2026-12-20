@@ -205,7 +205,8 @@ struct KeyboardTranslator {
     }
 
     /// UIKeyInput.insertText: what the software keyboard typed (also a paste or a dictation).
-    /// Return and Tab are keys. Armed modifiers apply to the first character only.
+    /// Return, Tab and every character a US keyboard has are key presses; other characters
+    /// arrive as WM_CHAR. Armed modifiers apply to the first character only.
     mutating func insert(_ text: String) -> [KeyStroke] {
         var out: [KeyStroke] = []
         for c in text {
@@ -214,7 +215,14 @@ struct KeyboardTranslator {
             } else if c == "\t" {
                 out += special(.tab)
             } else if latch.isEmpty {
-                out += Self.unicode(String(c))
+                // A key of the US keyboard is pressed as that key, so programs that translate
+                // key presses themselves get it too (PuTTY's terminal ignored text sent only as
+                // WM_CHAR; seen on the device 2026-12-21). Anything else goes as text.
+                if let key = USKeyboard.key(for: c) {
+                    out += Self.press(scan: key.scan, modifiers: key.shift ? [.shift] : [])
+                } else {
+                    out += Self.unicode(String(c))
+                }
             } else {
                 var modifiers = latch.take()
                 if let key = USKeyboard.key(for: c) {

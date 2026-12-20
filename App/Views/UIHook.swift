@@ -36,6 +36,16 @@ enum UIHook {
         let mode = show.split(separator: ":").dropFirst().first.flatMap { ScreenMode(text: String($0)) } ?? .fit
         afterFirstTransition {
             WineSession.shared.debugPresentRunningDesktop(screen: mode)
+            if ProcessInfo.processInfo.arguments.contains("-ui-ended") {
+                // The end screen, as if the program had closed: what it looks like and that
+                // the desktop no longer gets touches.
+                DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
+                    MainActor.assumeIsolated {
+                        WineSession.shared.programEnded()
+                        DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { MainActor.assumeIsolated { logEndScreenHits() } }
+                    }
+                }
+            }
             DispatchQueue.main.asyncAfter(deadline: .now() + 2.0) { MainActor.assumeIsolated { logDesktopHits() } }
         }
     }
@@ -85,6 +95,19 @@ enum UIHook {
         report("keyboard over 40 %, last touch at 20 %")
         NotificationCenter.default.post(name: UIResponder.keyboardWillHideNotification, object: nil)
         report("keyboard gone")
+    }
+
+    private static func logEndScreenHits() {
+        let windows = UIApplication.shared.connectedScenes.compactMap { $0 as? UIWindowScene }.flatMap(\.windows)
+        for window in windows {
+            for (name, point) in [("centre", CGPoint(x: window.bounds.midX, y: window.bounds.midY)),
+                                  ("top", CGPoint(x: window.bounds.midX, y: 60)),
+                                  ("lower left", CGPoint(x: 40, y: window.bounds.maxY - 60))] {
+                let hit = window.hitTest(point, with: nil)
+                DiagnosticReport.log("ui: end screen: state \(WineSession.shared.state), keyboard shown \(WineSession.shared.softwareKeyboardShown), "
+                    + "touch at \(name) -> " + (hit.map { $0 is WineDesktopUIView ? "WineDesktopUIView (WRONG)" : String(describing: type(of: $0)) } ?? "nothing"))
+            }
+        }
     }
 
     private static func logDesktopHits() {

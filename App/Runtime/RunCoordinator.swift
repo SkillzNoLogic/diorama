@@ -18,6 +18,9 @@ struct RunOptions {
     var dpi = 0
     /// A second name (hard link) for the run's log, e.g. Documents/wine.log for the Mac scripts.
     var mirrorLogTo: URL?
+    /// Show the end screen when the program closes (WineLaunchRequest.stayAfterEnd). The
+    /// -run-bottle launch arguments turn it off.
+    var stayAfterEnd = true
 }
 
 @MainActor
@@ -97,6 +100,7 @@ enum RunStarter {
         request.screen = screen
         request.record = record
         request.title = program.name
+        request.stayAfterEnd = options.stayAfterEnd
         session.begin(request)
         return nil
     }
@@ -110,6 +114,36 @@ private func appendRunEvent(_ name: RunEvent.Name, _ text: String = "") {
     guard runEventsFD >= 0 else { return }
     let line = RunEvent(name: name, time: Date(), text: text).line
     _ = line.withCString { write(runEventsFD, $0, strlen($0)) }
+}
+
+/// Whether the app stays up when the program closes. Global and unlocked for the same reason.
+nonisolated(unsafe) private var staysUpAfterEnd = false
+
+/// The launcher's "ended" callback (wi_wine.h): runs on the Wine thread that called exit(),
+/// inside exit(), when the Windows process ended normally. true keeps the app alive (that
+/// thread never returns). Nothing here may wait or touch the UI.
+private func wineProgramEnded() -> Bool {
+    guard staysUpAfterEnd else { return false }      // as before: the process ends, RunTracker's exit handler notes it
+    // The exit handlers after this one never run when the app stays: note the end here, so
+    // the run counts as finished even if the app is swiped away from the end screen.
+    appendRunEvent(.exit)
+    DispatchQueue.main.async { MainActor.assumeIsolated { WineSession.shared.programEnded() } }
+    return true
+}
+
+/// What the app does when the Windows program closes (EndScreenPolicy says which).
+enum EndOfProgram {
+    /// Before Wine starts, on the launch thread.
+    static func install(stay: Bool) {
+        staysUpAfterEnd = stay
+        wi_wine_set_ended_callback(wineProgramEnded)
+    }
+
+    /// Before an exit() of the app's own (End Session): that must end the app.
+    static func disarm() {
+        staysUpAfterEnd = false
+        wi_wine_set_ended_callback(nil)
+    }
 }
 
 /// Keeps the last-run record of the bottle whose program runs in this process: writes it
@@ -168,6 +202,26 @@ enum RunTracker {
         store.setLastRun(record)
         current = nil
         if runEventsFD >= 0 { close(runEventsFD); runEventsFD = -1 }
+    }
+
+    /// The program closed and the app stays up (the end screen): the record is completed now
+    /// instead of at the next app start. Returns it; nil for a run without a record.
+    @discardableResult
+    static func programEnded() -> RunRecord? {
+        stopWatching()
+        guard let record = current else { return nil }
+        let store = BottleStore.shared
+        let layout = store.layout(forID: record.bottleID)
+        var events = RunEvent.parse((try? String(contentsOf: layout.lastRunEvents, encoding: .utf8)) ?? "")
+        if !events.contains(where: { $0.name == .exit }) { events.append(RunEvent(name: .exit, time: Date(), text: "")) }
+        let tail = store.logURL(for: record).map { RunResolver.tail(of: $0, maxBytes: 32 * 1024) } ?? ""
+        var resolved = RunResolver.resolve(record, events: events, logTail: tail)
+        // The end screen says that it closed; an error is worth showing again at the next start.
+        resolved.seen = resolved.outcome == .exited
+        store.setLastRun(resolved)
+        current = nil
+        if runEventsFD >= 0 { close(runEventsFD); runEventsFD = -1 }
+        return resolved
     }
 
     /// "End session": written before exit() so the next start knows it was on purpose.

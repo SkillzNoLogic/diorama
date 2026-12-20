@@ -271,15 +271,33 @@ int wi_wine_prepare_prefix(const char *prefix_dir, const char *exe_src, const ch
 }
 
 // ---- logging / exit ------------------------------------------------------------------------
+static bool (*g_ended_callback)(void);
+
+void wi_wine_set_ended_callback(bool (*callback)(void)) { g_ended_callback = callback; }
+
+void wi_wine_quit(void) {
+    if (g_log_fd >= 0) fsync(g_log_fd);
+    _exit(0);
+}
+
 static void at_exit(void) {
-    // ntdll ends the Windows process with exit(); everything after it is gone.
+    // ntdll ends the Windows process with exit(). Wine can't be started twice in one process,
+    // so the app has to end too; but the app may ask to stay up to tell the user first.
+    static bool once;
+    if (once) return;   // a second exit(), from the app itself
+    once = true;
     fflush(stdout);
     fflush(stderr);
-    wi_wine_log("exit() called: the Windows process ended (or Wine hit a fatal error); app terminates");
+    bool stay = g_ended_callback && g_ended_callback();
+    wi_wine_log("exit() called: the Windows process ended (or Wine hit a fatal error); %s",
+                stay ? "the app stays up until the user closes it" : "app terminates");
     char jit[640];
     wi_jit_status_line(jit, sizeof jit);   // never blocks for long
     wi_wine_log("jit: final: %s", jit);
     if (g_log_fd >= 0) fsync(g_log_fd);
+    // Never return: returning would finish exit(). This is the thread that called it, a Wine
+    // thread; the UI runs on. wi_wine_quit() ends the process.
+    if (stay) for (;;) pause();
 }
 
 static int open_log(const char *path) {

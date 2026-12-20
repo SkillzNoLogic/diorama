@@ -19,6 +19,9 @@ import Foundation
 ///   -run-screen=<mode>           fit | fit-landscape | <W>x<H> (e.g. 1024x768) for this run;
 ///                                default: the bottle's setting
 ///   -run-none                    stop after the import (no program is started)
+///   -run-stay                    when the program closes, stay up and show the end screen as a
+///                                run from the UI does (default: the app ends with the program,
+///                                which is what the scripts wait for). Also for -wine-hello.
 ///
 /// Composes with the diagnostics arguments (WiniOSApp.swift): needs -selftest (or starts it
 /// itself), waits for a debugger unless -no-wait, and honours -winedebug=, -wine-env=K=V,
@@ -142,6 +145,9 @@ enum RunHook {
         options.scale = Double(arg("wine-scale") ?? "") ?? 0
         options.dpi = Int(arg("wine-dpi") ?? "") ?? 0
         options.mirrorLogTo = DiagnosticReport.wineLog
+        // The scripts wait for the process to end with the program; -run-stay (read by
+        // WineSession) asks for the UI's end screen instead.
+        options.stayAfterEnd = false
         // Unix env is inherited by the Windows process environment (and read by box64ec).
         for kv in args where kv.hasPrefix("-wine-env=") {
             let pair = kv.dropFirst("-wine-env=".count)
@@ -167,6 +173,10 @@ enum RunHook {
             sleep(announced ? 5 : 1)
             let state = onMain { WineSession.shared.state }
             if case .failed(let message) = state { log("RESULT run: launch failed: \(message)"); return }
+            if state == .ended {
+                log(String(format: "RESULT run: the program ended after %.0f s; the end screen is up (-run-stay)", Date().timeIntervalSince(start)))
+                return
+            }
             if state == .running, !announced {
                 announced = true
                 let size = onMain { WineSession.shared.desktopSize }

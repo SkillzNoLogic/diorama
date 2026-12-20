@@ -452,6 +452,43 @@ group("run record") {
     check(RunResolver.tail(of: work.appendingPathComponent("nope.log")).isEmpty, "missing log")
 }
 
+group("end screen: policy and record") {
+    check(EndScreenPolicy.staysUp(requested: true, launchArguments: ["WiniOS"]), "a run from the UI stays up")
+    check(!EndScreenPolicy.staysUp(requested: false, launchArguments: ["WiniOS", "-selftest", "-run-bottle=npp"]), "a scripted run ends with the program")
+    check(EndScreenPolicy.staysUp(requested: false, launchArguments: ["WiniOS", "-run-bottle=npp", "-run-stay"]), "-run-stay")
+    check(!EndScreenPolicy.staysUp(requested: false, launchArguments: ["WiniOS", "-run-stay=1", "-run-stays", "run-stay"]), "only the exact argument")
+    check(EndScreenPolicy.title(programName: "notepad++") == "notepad++ closed", "title with the program's name")
+    check(EndScreenPolicy.title(programName: nil) == "The Windows program closed" && EndScreenPolicy.title(programName: "  ") == "The Windows program closed", "title without a name")
+
+    // What the app writes down while the end screen is up, and what the next start makes of
+    // it if the record was not completed in time (RunTracker.programEnded does the same
+    // resolution at once).
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    let record = RunRecord(bottleID: UUID(), bottleName: "npp", programName: "notepad++", programPath: "C:\\Programs\\npp\\notepad++.exe")
+    func event(_ name: RunEvent.Name, _ t: Double, _ text: String = "") -> RunEvent { RunEvent(name: name, time: start.addingTimeInterval(t), text: text) }
+    func outcome(_ events: [RunEvent], log: String = "") -> RunRecord.Outcome? {
+        var r = record
+        r.startedAt = start
+        return RunResolver.resolve(r, events: events, logTail: log).outcome
+    }
+    let ran = [event(.start, 0), event(.launched, 2), event(.alive, 5), event(.alive, 10), event(.exit, 12)]
+    check(outcome(ran) == .exited, "closed: finished")
+    check(outcome(ran + [event(.terminate, 40)]) == .exited, "swiped away from the end screen: still finished")
+    check(outcome(ran + [event(.background, 20)]) == .exited, "killed in the background on the end screen: still finished")
+    check(outcome(ran + [event(.background, 20), event(.foreground, 90), event(.memoryWarning, 95)]) == .exited, "back from the background: still finished")
+    check(outcome(ran, log: "0024:err:seh:NtRaiseException Unhandled exception code c0000005") == .exitedWithError, "ended with an error in the log")
+    check(outcome([event(.start, 0), event(.launched, 2), event(.alive, 5)]) == .stopped, "no exit noted: stopped unexpectedly, as before")
+    check(outcome([event(.start, 0), event(.launched, 2), event(.userEnd, 9), event(.exit, 9)]) == .endedByUser, "End Session is still the user's doing")
+    var r = record
+    r.startedAt = start
+    let resolved = RunResolver.resolve(r, events: ran + [event(.terminate, 40)], logTail: "")
+    check(resolved.outcome == .exited && resolved.endedAt != nil, "resolved with an end time")
+    // Completed at once: the end is the exit, not what came later.
+    let atOnce = RunResolver.resolve(r, events: ran, logTail: "")
+    check(atOnce.duration.map { Int($0.rounded()) } == 12, "duration up to the exit when completed at once")
+    check(RunResolver.resolve(atOnce, events: ran + [event(.terminate, 400)], logTail: "").duration == atOnce.duration, "a completed record is not resolved again")
+}
+
 // MARK: on-screen keyboard (Models/KeyboardInput.swift)
 
 group("keyboard: US layout") {
@@ -499,12 +536,12 @@ group("keyboard: translator") {
         }.joined(separator: " ")
     }
     var t = KeyboardTranslator()
-    check(show(t.insert("a")) == "u61 u61^", "a letter is text")
-    check(show(t.insert("Hi!")) == "u48 u48^ u69 u69^ u21 u21^", "text keeps its case and symbols")
+    check(show(t.insert("a")) == "1e 1e^", "a letter is its key")
+    check(show(t.insert("Hi!")) == "2a 23 23^ 2a^ 17 17^ 2a 2 2^ 2a^", "capitals and shifted symbols hold Shift")
     check(show(t.insert("é")) == "ue9 ue9^" && show(t.insert("€")) == "u20ac u20ac^", "non-ASCII text")
     check(show(t.insert("😀")) == "ud83d ud83d^ ude00 ude00^", "surrogate pair: two units in order")
     check(show(t.insert("\n")) == "1c 1c^" && show(t.insert("\t")) == "f f^", "Return and Tab are keys")
-    check(show(t.insert("a\nb")) == "u61 u61^ 1c 1c^ u62 u62^", "pasted lines")
+    check(show(t.insert("a\nb")) == "1e 1e^ 1c 1c^ 30 30^", "pasted lines")
     check(show(t.deleteBackward()) == "e e^", "Backspace")
     check(show(t.special(.left)) == "4be 4be^" && show(t.special(.f5)) == "3f 3f^" && show(t.special(.esc)) == "1 1^", "bar keys")
 
@@ -512,11 +549,11 @@ group("keyboard: translator") {
     t.toggle(.ctrl)
     check(t.latch.isArmed(.ctrl) && !t.latch.isArmed(.alt), "Ctrl armed")
     check(show(t.insert("s")) == "1d 1f 1f^ 1d^", "Ctrl+S as key presses")
-    check(t.latch.isEmpty && show(t.insert("s")) == "u73 u73^", "the next letter is text again")
+    check(t.latch.isEmpty && show(t.insert("s")) == "1f 1f^", "the next letter is a plain key again")
     t.toggle(.alt)
     check(show(t.insert("f")) == "38 21 21^ 38^" && t.latch.isEmpty, "Alt+F")
     t.toggle(.ctrl); t.toggle(.ctrl)
-    check(t.latch.isEmpty && show(t.insert("z")) == "u7a u7a^", "a second tap disarms")
+    check(t.latch.isEmpty && show(t.insert("z")) == "2c 2c^", "a second tap disarms")
     t.toggle(.shift); t.toggle(.ctrl)
     check(show(t.insert("s")) == "1d 2a 1f 1f^ 2a^ 1d^", "Ctrl+Shift+S: pressed in a fixed order, released in reverse")
     t.toggle(.ctrl)
@@ -534,7 +571,7 @@ group("keyboard: translator") {
     t.toggle(.alt)
     check(show(t.special(.f4)) == "38 3e 3e^ 38^", "Alt+F4")
     t.toggle(.ctrl)
-    check(show(t.insert("ab")) == "1d 1e 1e^ 1d^ u62 u62^", "modifiers apply to the first character only")
+    check(show(t.insert("ab")) == "1d 1e 1e^ 1d^ 30 30^", "modifiers apply to the first character only")
     t.toggle(.ctrl)
     check(show(t.insert("\n")) == "1d 1c 1c^ 1d^" && t.latch.isEmpty, "Ctrl+Return")
     t.toggle(.ctrl)
@@ -551,6 +588,41 @@ group("keyboard: translator") {
     // Every down has its up, in every sequence above's shape.
     let strokes = KeyboardTranslator.press(scan: 0x1F, modifiers: [.ctrl, .alt, .shift])
     check(strokes.filter { !$0.isUp }.count == 4 && strokes.filter(\.isUp).count == 4 && strokes.first?.code == 0x1D && strokes.last?.code == 0x1D, "balanced")
+}
+
+group("keyboard: slide") {
+    func slide(_ viewHeight: Double, _ overlap: Double, _ y: Double?) -> Double {
+        KeyboardSlide.amount(viewHeight: viewHeight, overlap: overlap, interestY: y)
+    }
+    // The phone in portrait: a 778 pt view, the keyboard and its bar cover the lower 313 pt
+    // (its top is at 465).
+    check(slide(778, 313, nil) == 0, "nothing touched yet: the top stays")
+    check(slide(778, 313, 100) == 0 && slide(778, 313, 425) == 0, "a point already 40 pt above the keyboard: no slide")
+    check(slide(778, 313, 426) == 1 && slide(778, 313, 465) == 40, "inside the margin: just enough")
+    check(slide(778, 313, 600) == 175, "a covered point ends 40 pt above the keyboard (600 - 175 = 425)")
+    check(slide(778, 313, 738) == 313 && slide(778, 313, 778) == 313 && slide(778, 313, 5000) == 313, "never further than the keyboard covers")
+    check(slide(778, 0, 700) == 0 && slide(778, -20, 700) == 0, "keyboard down: no slide")
+    check(slide(778, 313, -50) == 0, "a point above the view")
+    check(slide(778, 2000, 400) == 440 && slide(778, 2000, 0) == 40 && slide(778, 2000, 778) == 778, "an overlap larger than the view counts as the whole view")
+    check(slide(0, 313, 10) == 0, "no view")
+    check(slide(778, 313.4, 600.3) == 176 && slide(778, 313, 600.4) == 175, "whole points")
+    check(KeyboardSlide.amount(viewHeight: 778, overlap: 313, interestY: 600, margin: 0) == 135, "margin 0: the point sits on the keyboard's top")
+    // Landscape: 393 high, 250 covered.
+    check(slide(393, 250, 300) == 197 && slide(393, 250, 90) == 0 && slide(393, 250, 380) == 250, "landscape")
+    // The result is always within 0 ... overlap, and the point is visible with the margin
+    // unless the limit was hit.
+    var ok = true
+    for h in stride(from: 100.0, through: 900, by: 133) {
+        for o in stride(from: 0.0, through: h, by: 47) {
+            for y in stride(from: 0.0, through: h, by: 13) {
+                let s = slide(h, o, y)
+                if s < 0 || s > o.rounded() + 0.5 { ok = false }
+                if s < o.rounded() - 0.5, y - s > h - o - KeyboardSlide.margin + 0.5 { ok = false }
+                if s > 0, y - s < h - o - KeyboardSlide.margin - 0.5 { ok = false }      // not more than needed
+            }
+        }
+    }
+    check(ok, "bounds hold over a sweep of sizes")
 }
 
 group("keyboard: -wine-type and -wine-chord") {

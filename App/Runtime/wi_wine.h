@@ -53,6 +53,15 @@ wi_wine_options wi_wine_default_options(void);
 
 /// True if the bundle contains ntdll.so, the PE DLLs and the server library.
 bool wi_wine_runtime_present(void);
+
+/// Called (on a Wine thread, inside exit()) when the Windows process has ended normally. Return
+/// true to keep the app running, for example to show that the program closed; the app must
+/// then end with wi_wine_quit(), since Wine can't be launched again in this process. Return
+/// false, or set no callback, and the app terminates at once as before. Not called when the
+/// Windows process is ended abnormally (those paths use _exit()).
+void wi_wine_set_ended_callback(bool (*callback)(void));
+/// Ends the app after the Windows process has ended.
+void wi_wine_quit(void);
 /// True if the bundle has signed code for Wine's PE modules (scripts/stage-all.sh),
 /// which is what a launch without a debugger needs.
 bool wi_wine_signed_code_present(void);

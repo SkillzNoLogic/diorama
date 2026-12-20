@@ -53,6 +53,30 @@ struct DesktopScreen: View {
             .padding(24)
             .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16))
             .padding()
+        case .ended:
+            // The last frame stays, dimmed; the dimming takes the touches. One way on.
+            ZStack {
+                Color.black.opacity(0.55).ignoresSafeArea()
+                VStack(spacing: 14) {
+                    Text(verbatim: EndScreenPolicy.title(programName: session.request?.title))
+                        .font(.title3.weight(.semibold)).multilineTextAlignment(.center)
+                    Text("WiniOS has to restart before it can run another program.")
+                        .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    if let note = session.endNote {
+                        Text(verbatim: note).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(4)
+                    }
+                    Button { session.closeApp() } label: {
+                        Text("Close WiniOS").fontWeight(.semibold).frame(maxWidth: .infinity)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.large)
+                    .padding(.top, 4)
+                }
+                .padding(24)
+                .frame(maxWidth: 340)
+                .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 20))
+                .padding()
+            }
         default:
             EmptyView()
         }
@@ -403,6 +427,7 @@ final class WineDesktopUIView: UIView {
     }
 
     func sendPointer(desktopX x: Int32, desktopY y: Int32, _ flags: Int32, wheel: Int32 = 0) {
+        guard WineSession.shared.state != .ended else { return }     // nobody is listening any more
         pointOfInterestDesktopY = y      // touches and -wine-tap alike
         wi_display_pointer(x, y, UInt32(flags), wheel)
     }
@@ -489,6 +514,7 @@ final class WineDesktopUIView: UIView {
     /// Also used by the on-screen keyboard's responder, so that a hardware keyboard works
     /// the same while that one has the focus.
     static func sendKeys(_ presses: Set<UIPress>, up: Bool) -> Bool {
+        guard WineSession.shared.state != .ended else { return false }
         var handled = false
         for press in presses {
             guard let key = press.key, let scan = ScanCode.from(hidUsage: key.keyCode.rawValue) else { continue }
@@ -651,7 +677,8 @@ final class DesktopDiagnostics {
 
     /// Called every frame by the desktop view.
     func tick(view: WineDesktopUIView) {
-        guard wi_display_running() else { return }
+        // Once started, the schedule runs on after the program's end (a -wine-shot then).
+        guard runningSince != nil || wi_display_running() else { return }
         if runningSince == nil { runningSince = Date() }
         if !loggedRunning {
             loggedRunning = true

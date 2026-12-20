@@ -31,6 +31,9 @@ struct WineLaunchRequest {
     var record: RunRecord?
     /// Shown while starting and in the desktop's session menu.
     var title: String?
+    /// When the program closes, keep the app up and say so (the end screen) instead of
+    /// ending with it. Runs from the UI; -run-stay turns it on for any run.
+    var stayAfterEnd = false
 }
 
 /// One Windows program on screen. Wine can start once per app process, and the desktop size
@@ -48,6 +51,7 @@ final class WineSession {
         case starting                // prefix copy, JIT priming, Wine boot
         case running
         case failed(String)
+        case ended                   // the program closed; the app stays up to say so (end screen)
     }
 
     private(set) var state: State = .idle
@@ -63,6 +67,8 @@ final class WineSession {
     private(set) var statusText = "Starting Windows…"
     /// The iOS keyboard is up over the desktop (set by the desktop view's DesktopKeyboard).
     var softwareKeyboardShown = false
+    /// With `.ended`: the error line of the log, if the program didn't just close.
+    private(set) var endNote: String?
 
     var canStart: Bool { state == .idle }
     /// A program was started in this process (running, or its launch failed half way):
@@ -76,6 +82,9 @@ final class WineSession {
 
     func begin(_ request: WineLaunchRequest) {
         guard canStart else { return }
+        var request = request
+        request.stayAfterEnd = EndScreenPolicy.staysUp(requested: request.stayAfterEnd,
+                                                       launchArguments: ProcessInfo.processInfo.arguments)
         self.request = request
         statusText = "Starting Windows…"
         lastViewSize = .zero
@@ -142,6 +151,7 @@ final class WineSession {
             }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
+                    guard self.state == .starting else { return }   // the program is over already
                     self.state = error.map { .failed($0) } ?? .running
                     if request.record != nil {
                         if let error { RunTracker.launchFailed(error) } else { RunTracker.launched() }
@@ -186,7 +196,28 @@ final class WineSession {
     /// unloaded). The run record and the log are completed first.
     func endSession() -> Never {
         RunTracker.userEnded()
+        EndOfProgram.disarm()     // this exit() is the app's own, not the program closing
         exit(0)
+    }
+
+    /// The Windows program closed and the app stays up (EndOfProgram in RunCoordinator.swift
+    /// decided that on the Wine thread that called exit()). From here on there is the end
+    /// screen and its one button: Wine can't start again in this process.
+    func programEnded() {
+        guard state == .running || state == .starting else { return }
+        let record = RunTracker.programEnded()       // the run is on record as finished from now on
+        endNote = record?.outcome == .exitedWithError ? record?.detail : nil
+        state = .ended
+        // The keyboard goes down: the desktop view takes the focus back.
+        NotificationCenter.default.post(name: WineDesktopUIView.refocus, object: nil)
+        isPresented = true                           // also when the desktop was hidden
+        DiagnosticReport.log("desktop: program ended, end screen shown")
+    }
+
+    /// The end screen's button.
+    func closeApp() -> Never {
+        wi_wine_quit()
+        _exit(0)      // not reached
     }
 
     #if DEBUG
@@ -235,6 +266,7 @@ final class WineSession {
         if case .fixed = r.screen {} else { setenv("WINIOS_AUTO_MAXIMIZE", "1", 0) }
         // The Windows scale factor of this run (win32u and the display driver read it).
         if r.dpi > 96 { setenv("WINIOS_DPI", String(r.dpi), 0) }
+        EndOfProgram.install(stay: r.stayAfterEnd)
         var o = wi_wine_default_options()
         o.jit_mode = r.jitMode
         o.jit_reserve = r.jitReserveMB << 20
