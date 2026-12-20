@@ -256,14 +256,15 @@ No Mac needed, no JIT needed.
    WiniOS folder in the Files app.
 5. Settings, Preferences in portrait: the dialog is cut off on both sides (known, see
    `docs/apps/notepadpp.md`). Change the bottle's screen to landscape, run again: it fits.
-6. Close the program (X or File, Exit): the end screen shows "ended normally". **Close WiniOS**
-   button: never pressed by a finger so far.
-7. Bottle page, scroll down to **Included programs**: Minesweeper, Notepad, WordPad, Registry
-   Editor, Task Manager, Wine configuration, Wine File Manager, Clock, About Wine. Each starts in
-   well under a second. Scrolling this page was only checked on the Mac build.
+6. Close the program (X or File, Exit): the end screen appears ("WiniOS has to restart before it
+   can run another program."). Its **Close WiniOS** button was never pressed by a finger so far.
+7. Bottle page, scroll down to **Included programs**: Notepad, WordPad, Minesweeper, File
+   Manager, Registry Editor, Task Manager, Wine Configuration, Clock, Control Panel. Each has its
+   first window 0.01 to 0.10 s after the display starts. Scrolling this page was only checked on
+   the Mac build.
 8. **Windows version** on the bottle page (new, the picker itself was never touched by a finger):
-   set Windows 7, run *About Wine* or any program; from the Mac the setting is known to reach
-   the program (Windows 6.1 build 7601).
+   set Windows 7 and run a program; from the Mac the setting is known to reach the program
+   (RtlGetVersion says 6.1 build 7601 for Windows 7, 10.0.22000 for 11, 5.2 for XP).
 9. A crash on purpose (needs the Mac): `-wine-env=WINIOS_CRASH=gui -run-stay` with
    `crash-x86_64.exe` shows "The Windows program stopped / It tried to use memory it does not own".
 
