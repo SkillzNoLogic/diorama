@@ -9,8 +9,10 @@ team for dev). Repo: https://github.com/SkillzNoLogic/winios (private, branch `m
   **x86-64** (Box64 interpreter + dynarec) console `hello.exe` print, booting from a
   prebuilt prefix template. All runs had the Mac lldb attached (= JIT). Evidence:
   `docs/spikes/M2-device-integration.md` (last section).
-- **Next: M3, Windows on screen.** Nothing started (two agents were stopped at launch,
-  no changes made). Plan below.
+- **M3 built, host-verified, NOT yet run on device (2026-12-20):** display driver `wineuikit.drv`
+  (virtual desktop, touch/keys), fonts (static FreeType + bundled fonts), signed DLL code
+  (no-debugger loading), in-app diagnostics. Wine branch `winios/m3`. **Next step: run
+  `docs/m3/device-test-plan.md` on the phone.** StikDebug 3.4.0 is installed and attaches to WiniOS.
 
 ## Read in this order
 1. `docs/ROADMAP.md`: milestones and status
@@ -45,7 +47,7 @@ team for dev). Repo: https://github.com/SkillzNoLogic/winios (private, branch `m
 |---|---|
 | `App/` | SwiftUI app (bottles, .exe import), `App/Runtime/` C runtime: `wi_jit` (JIT), `wi_wine` (launch Wine in-process), spikes/diagnostics |
 | `App/WiniOSApp.swift` | `DiagnosticReport`: launch-arg driven device tests (`-wine-hello`, `-wine-exe=`, `-winedebug=`, `-wine-env=K=V`, `-wine-jit-mb=`, `-wine-fresh`, `-spike=…`, `-env`, `-x18`, …) |
-| `patches/wine/{ios-build,inproc-server,m2-integrate,prefix-host}/` | Wine port as patch series (applied in that order for iOS; prefix-host = macOS host build for the template) |
+| `patches/wine/{ios-build,inproc-server,m2-integrate,m3-fonts,m3-display,m3-signed}/` + `prefix-host/` | Wine port as patch series (applied in that order for iOS = branch `winios/m3`; prefix-host = macOS host build for the template) |
 | `patches/box64/0001–0008` | box64ec port (W^X dual map, 16 KB pages, TEB, KUSER redirect, CTR_EL0) |
 | `shared/winios_teb.h` | TEB access contract (slot 6) |
 | `scripts/` | bootstrap-*/build-* (toolchain, Wine iOS, Wine tools, Box64, prefix template), `stage-wine-runtime.sh --x64`, `device-build.sh`, `device-jit-test.sh`, `lldb_wait_attach.py` (Mac-side JIT server, `--pass-signals`) |
@@ -55,7 +57,7 @@ team for dev). Repo: https://github.com/SkillzNoLogic/winios (private, branch `m
 
 Rebuild from a clean clone: `scripts/bootstrap-toolchain.sh`, `bootstrap-wine.sh`,
 `bootstrap-box64.sh`, `build-wine-tools.sh`, `build-wine-ios.sh`, `build-box64-ios.sh`,
-`build-prefix-template.sh`, then `stage-wine-runtime.sh --x64`. Homebrew bison must be
+`build-prefix-template.sh`, then `stage-all.sh --x64` (runtime + fonts + signed code). Homebrew bison must be
 first in PATH (scripts handle it). The current `vendor/` checkouts already have everything built.
 
 ## Device loop

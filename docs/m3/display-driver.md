@@ -3,13 +3,15 @@
 Goal: a windowed Windows program draws on the iPhone screen inside WiniOS and gets taps.
 
 **Status (2026-12-20):** everything is written, builds, is staged and is in the signed app
-bundle, with the fonts branch merged in. On the Mac, the driver runs end to end under the
+bundle, with the fonts and signed-code branches integrated (Wine branch `winios/m3`). On the Mac, the driver runs end to end under the
 host Wine (real win32u, user32, wineserver, real Windows programs): a MessageBox and a GDI
 test window are drawn with text, clicks, drags, wheel and keys reach the program, a tap on
 OK dismisses the MessageBox (§7; pictures: `host-wine-msgbox.png`, `host-wine-wingui-2.png`).
 **Nothing here has run on the phone yet**: the phone was unplugged before the first run with
 the driver. The last device run is the baseline without a driver (§8). §9 lists the exact
-commands for the first device session, §10 a template bug to fix before it.
+commands for the first device session; the whole device plan, with the JIT, font and
+signed-code runs, is `docs/m3/device-test-plan.md`. The template bug this work found (148 px
+title bars) is fixed (§10).
 
 Contents: 1 architecture, 2 what replaces explorer / rpcss / services, 3 driver ↔ app
 interface, 4 app side, 5 input, 6 build / stage / patches, 7 host-side test, 8 timings,
@@ -157,7 +159,8 @@ Reaching it:
 
 - **Bottle UI**: the Run button in `BottleDetailView` starts a `WineSession` for the
   program; `RootView` presents `DesktopScreen` as a full-screen cover. Without a debugger
-  serving the JIT protocol the launch fails with a message on that screen.
+  Wine starts in its no-JIT mode (signed code, Box64 interpreter; docs/m3/signed-dlls.md):
+  x86-64 programs run slowly, and the Run button refuses ARM64 programs, which need JIT.
 - **Diagnostics**: `-wine-hello -wine-gui -wine-exe=<exe>` (plus the M2 arguments), with
   `-wine-scale=<f>` for Windows pixels per point.
 
@@ -210,17 +213,23 @@ UIKit's touch delivery; the gesture code itself needs a finger.
   2. `wineuikit.drv: Add a display driver for iOS.`
   3. `win32u: Start the desktop in-process on iOS instead of explorer.exe.`
 - Patches: `patches/wine/m3-display/` (`git format-patch winios/m3-fonts..winios/m3-display`).
-  `scripts/build-wine-ios.sh --apply-patches --series=m3-display` applies
+  `scripts/build-wine-ios.sh --apply-patches --series=m3-display` (stop at this series) applies
   ios-build → inproc-server → m2-integrate → m3-fonts → m3-display.
 - The driver builds only with `--enable-winios` (`enable_wineuikit_drv`).
-- `scripts/stage-wine-runtime.sh --x64 --gui` adds user32, gdi32, win32u, advapi32, sechost,
-  msvcrt, imm32, version, uxtheme, `wineuikit.drv`, the Unix libs `win32u.so` and
-  `wineuikit.so`, and the GUI test programs. Then `scripts/stage-fonts.sh --into
-  build/wine-runtime` (docs/m3/fonts.md).
+- `scripts/stage-all.sh --x64` stages everything (it runs the three steps in order). Its
+  first step, `scripts/stage-wine-runtime.sh --x64 --gui`, adds user32, gdi32, win32u,
+  advapi32, sechost, msvcrt, imm32, version, uxtheme, `wineuikit.drv`, the Unix libs
+  `win32u.so` and `wineuikit.so`, and the GUI test programs. Then come
+  `scripts/stage-fonts.sh --into build/wine-runtime` (docs/m3/fonts.md) and
+  `scripts/stage-signed-dll-code.sh` (docs/m3/signed-dlls.md).
+- The signed-code series sits on top: branch `winios/m3` = `winios/m3-display` + 3 commits,
+  `patches/wine/m3-signed/`. `scripts/build-wine-ios.sh --apply-patches` applies ios-build →
+  inproc-server → m2-integrate → m3-fonts → m3-display → m3-signed.
 - The Unix libs are signed by the existing "Bundle Wine runtime" build phase (it signs every
   `*.so` under `wine/`); `project.yml` did not change.
 - Test programs: `tests/pe-gui/build.sh` → `wingui-{x86_64,aarch64}.exe`,
-  `msgbox-aarch64.exe`. `wingui` draws with GDI, has a Close button and a 250 ms timer, and
+  `msgbox-aarch64.exe`, and `wingui-aarch64-64k.exe` (64 KB section alignment: its code is
+  in the signed dylib, so it is the native GUI program that can run without a debugger). `wingui` draws with GDI, has a Close button and a 250 ms timer, and
   prints one `[wingui] …` line per event, so a run can be judged from `wine.log`.
 
 ## 7. Host-side tests
@@ -254,9 +263,13 @@ driver its host table before Wine starts, plays scripted clicks and keys, saves 
 
 | Run | Checks | Result |
 |---|---|---|
-| `wingui-aarch64.exe` | created, painted, left click at client 150,120, right click at 250,120, 10 `WM_MOUSEMOVE` during a drag, wheel -120, key A (`vk 41 scan 1e`, `char 61`), tap on the Close button → `button clicked`, `bye`, exit 0 | pass |
+| `wingui-aarch64.exe` | window geometry `client 350x273 at screen 23,69` (26 px caption), created, painted, left click at client 150,120, right click at 250,120, 10 `WM_MOUSEMOVE` during a drag, wheel -120, key A (`vk 41 scan 1e`, `char 61`), tap on the Close button → `button clicked`, `bye`, exit 0 | pass |
 | `msgbox-aarch64.exe`, Enter | MessageBox on screen with icon, text, OK; Enter ends it, exit 0 | pass |
-| `msgbox-aarch64.exe`, tap | tap at 204,419 (the OK button) ends it, exit 0 | pass |
+| `msgbox-aarch64.exe`, tap | tap at 204,423 (the OK button, 177,410-231,435) ends it, exit 0 | pass |
+
+The test prefixes are unmodified copies of `build/prefix-template`, the template the app
+bundles, so wrong window metrics in the template fail the first check (it did fail with the
+template of §10: `client 350x151 at screen 23,191`).
 
 Pictures: `docs/m3/host-wine-wingui-1.png`, `host-wine-wingui-2.png`, `host-wine-msgbox.png`.
 Logs: `build/display-test/*.log`. `--trace` adds `+uikit`.
@@ -295,9 +308,9 @@ and frame pacing on the device.
 ## 9. First device session
 
 Ready: the app in `build/DeviceData` is built from the current tree with the GUI DLL set,
-`wineuikit.{drv,so}`, FreeType in `win32u.so`, the fonts and the test programs. Fix the
-template first (§10, first item) or the title bars are 148 px tall and the coordinates
-below are off.
+`wineuikit.{drv,so}`, FreeType in `win32u.so`, the fonts, the signed code and the test
+programs, with the fixed template (§10): title bars are 26 px, and the coordinates below
+are for that. This section is step 4 of `docs/m3/device-test-plan.md`.
 
 ```sh
 U=00008160-001529522180000A; B=dev.winios.app.46656N78RW
@@ -306,16 +319,17 @@ T() { name=$1; shift; SHOTS="8 12" SHOT_DIR=docs/m3 SHOT_NAME=$name scripts/devi
         -wine-hello -wine-fresh -wine-gui -winedebug=+uikit,err+all "$@"; }
 
 # 1. Native ARM64 test window (driver without box64ec in the way), then the same in x64.
-#    build/wine.log must have "[wingui] window 20,40-376,345 client 350x280 at screen 23,62".
+#    build/wine.log must have "[wingui] window 20,40-376,345 client 350x273 at screen 23,69".
 T wingui-arm64 -wine-exe=wingui-aarch64.exe -wine-timeout=20 -wine-shot=2 \
-  "-wine-tap=173,182@3;83,303@7" -wine-rtap=273,182@4 -wine-key=1e@5 -wine-shot=6
+  "-wine-tap=173,189@3;83,310@7" -wine-rtap=273,189@4 -wine-key=1e@5 -wine-shot=6
 T wingui-x64   -wine-exe=wingui-x86_64.exe  -wine-timeout=20 -wine-shot=2 \
-  "-wine-tap=173,182@3;83,303@7" -wine-rtap=273,182@4 -wine-key=1e@5 -wine-shot=6
+  "-wine-tap=173,189@3;83,310@7" -wine-rtap=273,189@4 -wine-key=1e@5 -wine-shot=6
 
-# 2. The MessageBox: Enter dismisses it; then a tap on OK. OK is at about 204,419 on a
-#    402 x 780 desktop; check docs/m3/hello-gui-desktop-1.png before trusting that.
+# 2. The MessageBox: Enter dismisses it; then a tap on OK. OK is at about 204,423 on a
+#    402 x 780 desktop (the box is centred, so it moves with the desktop size); check
+#    docs/m3/hello-gui-desktop-1.png before trusting that.
 T hello-gui     -wine-exe=hello-gui-x86_64.exe -wine-timeout=25 -wine-shot=2 -wine-key=1c@8
-T hello-gui-tap -wine-exe=hello-gui-x86_64.exe -wine-timeout=25 -wine-shot=2 -wine-tap=204,419@8
+T hello-gui-tap -wine-exe=hello-gui-x86_64.exe -wine-timeout=25 -wine-shot=2 -wine-tap=204,423@8
 
 # 3. Fonts on the device (docs/m3/fonts.md §9)
 scripts/device-jit-test.sh $U $B -wine-hello -wine-fresh -wine-jit-mb=16 \
@@ -337,15 +351,25 @@ presenting the cover when the request comes right at launch (no `display:` line 
 
 ## 10. Known gaps
 
-- **Template bug, to fix before the device run** (owner: prefix template,
-  `scripts/prefix-template/fix-registry.py`): `build/prefix-template/user.reg` has
-  `"CaptionHeight"="147"`, `"SmCaptionHeight"="147"`, `"MenuHeight"="147"` under
-  `[Control Panel\\Desktop\\WindowMetrics]`. win32u raises these to the font height when
-  the theme is applied, and the host Wine that builds the template has no fonts, so it
-  baked in garbage. Every title bar is 148 px tall and the client area shrinks to match
-  (`wingui` then reports `client 350x151 at screen 23,191` instead of `350x280 at 23,62`).
-  Deleting the three values is enough: win32u then computes them with the real fonts
-  (19 px caption). `run-wine.sh` does that in its test prefixes and prints a note.
+- **Template bug, fixed** (`scripts/prefix-template/fix-registry.py`): the template's
+  `user.reg` had `"CaptionHeight"="147"`, `"SmCaptionHeight"="147"`, `"MenuHeight"="147"`
+  under `[Control Panel\\Desktop\\WindowMetrics]`, so every title bar was 148 px tall
+  (`wingui` reported `client 350x151 at screen 23,191`). Cause: the host Wine that runs
+  wineboot has no FreeType, so no font can be selected; win32u's
+  `normalize_nonclientmetrics()` then takes `max(height, 2 + tmHeight)` with `tmHeight` from
+  a `TEXTMETRICW` that `NtGdiGetTextMetricsW` never filled in (stack garbage: 147, 114 and
+  210 in three wineboot runs), and uxtheme writes what it read back to the registry when it
+  activates the theme. The same garbage was in uxtheme's backup of the pre-theme metrics
+  (`ThemeManager\\NonClientMetrics`). `fix-registry.py` now puts back what a wineboot with
+  fonts writes (checked with the font-enabled host Wine, and the same as a CrossOver
+  bottle): caption 25, small caption 17, menu 18 (the theme's `CaptionBarHeight = 25` and
+  `SMCaptionBarHeight = 17` from `dlls/aero.msstyles`, win32u's default menu height), and
+  18 / 15 / 18 in the backup. It also fails the template build if any window metric or
+  metric font is implausible. Nothing else in the registry differs between a font-less and
+  a font-enabled wineboot, apart from the font file lists win32u rewrites at every start.
+  Title bars are now 26 px (`SM_CYCAPTION`), not the 19 px the first host runs had after
+  simply deleting the values; the tap coordinates in §7b and §9 are for 26 px.
+  `run-wine.sh` no longer patches its prefixes and checks the window geometry.
 - **Not run on the device** (see Status).
 - **Loader lock**: if a program's first window call comes from a `DllMain`, the desktop
   thread cannot start in time; after 5 s the process gets a thread-less desktop and the

@@ -16,11 +16,16 @@
 #   winios/m3-display    = m3-fonts      + patches/wine/m3-display      (wineuikit.drv display
 #                                                                        driver, in-process desktop;
 #                                                                        docs/m3/display-driver.md)
-# The script builds whatever vendor/wine has checked out (normally winios/m2-integrate).
+#   winios/m3            = m3-display    + patches/wine/m3-signed       (code of PE modules from
+#                                                                        signed pages, hooks v3;
+#                                                                        docs/m3/signed-dlls.md)
+# The script builds whatever vendor/wine has checked out (normally winios/m3).
 # --apply-patches on a fresh checkout (at wine-12.0-rc3) creates the missing branches from
-# the patch series up to --series (default m2-integrate) and checks out the last one.
+# the patch series up to --series (default m3-signed = everything) and checks out the last
+# one. --series takes a patch directory name or a branch name without "winios/".
 #
-# Usage: scripts/build-wine-ios.sh [--clean] [--apply-patches] [--series=ios-build|m2-merge|m2-integrate|m3-fonts|m3-display]
+# Usage: scripts/build-wine-ios.sh [--clean] [--apply-patches]
+#                                  [--series=ios-build|inproc-server|m2-integrate|m3-fonts|m3-display|m3-signed]
 #                                  [--configure-only] [-jN] [make targets...]
 #   default targets: everything (make all). Output: build/wine-ios. Keep -j at 6 or below.
 #
@@ -38,7 +43,7 @@ SRC="${WINE_SRC:-${ROOT}/vendor/wine}"
 TOOLS="${ROOT}/vendor/wine-build-tools"
 MINGW="${ROOT}/vendor/llvm-mingw"
 OUT="${WINE_OUT:-${ROOT}/build/wine-ios}"
-SERIES="m2-integrate"
+SERIES="m3-signed"
 JOBS="-j6"
 CONFIGURE_ONLY=0
 APPLY=0
@@ -51,7 +56,7 @@ for a in "$@"; do
     --series=*) SERIES="${a#--series=}" ;;
     --configure-only) CONFIGURE_ONLY=1 ;;
     -j*) JOBS="$a" ;;
-    -h|--help) sed -n 2,33p "$0"; exit 0 ;;
+    -h|--help) sed -n 2,38p "$0"; exit 0 ;;
     *) TARGETS+=("$a") ;;
   esac
 done
@@ -64,7 +69,12 @@ export PATH="/opt/homebrew/opt/bison/bin:${MINGW}/bin:/opt/homebrew/bin:${PATH}"
 if [[ ${APPLY} -eq 1 ]]; then
   # branch:patch-dir pairs, in order; each branch starts from the previous one
   chain=("ios-build:ios-build" "m2-merge:inproc-server" "m2-integrate:m2-integrate" "m3-fonts:m3-fonts"
-         "m3-display:m3-display")
+         "m3-display:m3-display" "m3:m3-signed")
+  known=0
+  for entry in "${chain[@]}"; do
+    [[ "${entry%%:*}" == "${SERIES}" || "${entry#*:}" == "${SERIES}" ]] && known=1
+  done
+  [[ ${known} -eq 1 ]] || { echo "error: unknown --series=${SERIES}" >&2; exit 1; }
   base="wine-12.0-rc3"
   for entry in "${chain[@]}"; do
     branch="winios/${entry%%:*}"; dir="${ROOT}/patches/wine/${entry#*:}"
@@ -75,7 +85,7 @@ if [[ ${APPLY} -eq 1 ]]; then
       git -C "${SRC}" am -q "${dir}"/*.patch
     fi
     base="${branch}"
-    [[ "${entry%%:*}" == "${SERIES}" ]] && break
+    [[ "${entry%%:*}" == "${SERIES}" || "${entry#*:}" == "${SERIES}" ]] && break
   done
   git -C "${SRC}" checkout -q "${base}"
 fi

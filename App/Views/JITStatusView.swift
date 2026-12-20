@@ -6,7 +6,9 @@ struct JITBanner: View {
         Label {
             VStack(alignment: .leading) {
                 Text(jit.debuggerAttached ? "JIT available" : "JIT not enabled")
-                Text(jit.debuggerAttached ? "Debugger attached" : "Tap for setup steps")
+                Text(jit.debuggerAttached ? "Debugger attached"
+                     : Runtime.hasSignedCode ? "Programs run in the slow mode. Tap for setup and tests"
+                     : "Tap for setup steps")
                     .font(.caption).foregroundStyle(.secondary)
             }
         } icon: {
@@ -16,30 +18,115 @@ struct JITBanner: View {
     }
 }
 
+/// JIT status, and the checks that can be run on the phone without a Mac.
 struct JITStatusView: View {
     @Environment(JITMonitor.self) private var jit
     @Environment(\.dismiss) private var dismiss
+    @State private var runNote: String?
+    @State private var runStarted = false
+    @State private var logs: [DiagnosticLogs] = []
+
+    private var attachedText: String {
+        jit.debuggerAttached ? "Yes" : jit.wasDebugged ? "No (was attached, has left)" : "No"
+    }
+
+    private var modeText: String {
+        if jit.debuggerAttached { return "JIT" }
+        return Runtime.hasSignedCode ? "No JIT (interpreter)" : "Can't run programs"
+    }
 
     var body: some View {
         List {
-            Section("Status") {
-                LabeledContent("Debugger attached", value: jit.debuggerAttached ? "Yes" : "No")
-                LabeledContent("Code-sign flags", value: String(format: "0x%08X", jit.codesignFlags))
-                LabeledContent("Page size", value: "\(getpagesize() / 1024) KB")
-                Button("Refresh") { jit.refresh() }
-            }
             Section {
-                Button("Run JIT self-test") { jit.runSelfTest() }
-                if let result = jit.selfTest { Text(result) }
-            } header: { Text("Self-test") } footer: {
-                Text("Writes a tiny ARM64 function to memory and runs it. On some newer devices this can close the app even with a debugger attached. That's useful to know too.")
+                LabeledContent("Debugger attached", value: attachedText)
+                LabeledContent("Programs start with", value: modeText)
+                LabeledContent("Code-sign flags", value: String(format: "0x%08X", jit.codesignFlags))
+                if !jit.debuggerAttached {
+                    Button("Enable JIT via StikDebug") { jit.requestJITFromStikDebug() }
+                }
+                if let note = jit.stikDebugNote { Text(note).font(.footnote).foregroundStyle(.secondary) }
+            } header: { Text("Status") } footer: {
+                Text("Updates by itself. Without a debugger only WiniOS's own signed code runs: x86 programs go through the slow interpreter, and ARM64 programs you import can't start.")
             }
+
+            Section {
+                Button(jit.jitTestRunning ? "Testing…" : "JIT test") { jit.runJITTest() }
+                    .disabled(jit.jitTestRunning || runStarted)
+                if let result = jit.jitTest { Text(result).font(.footnote) }
+                Button("Run hello (ARM64)") { runHello("hello-aarch64-64k.exe") }.disabled(runStarted || jit.jitTestRunning)
+                Button("Run hello (x64)") { runHello("hello-x86_64.exe") }.disabled(runStarted || jit.jitTestRunning)
+                if let runNote { Text(runNote).font(.footnote) }
+            } header: { Text("Run diagnostics") } footer: {
+                Text("The JIT test only runs generated code when a debugger is attached and has prepared the memory. The hello programs print one line. When a Windows program exits it calls exit(), which closes WiniOS: reopen it and look at Last run. Logs are kept in Documents (selftest.txt, wine.log; Files app or devicectl).")
+            }
+
+            Section(runStarted ? "This run" : "Last run") {
+                if logs.isEmpty {
+                    Text("No logs yet.").foregroundStyle(.secondary)
+                }
+                ForEach(logs) { log in
+                    VStack(alignment: .leading, spacing: 4) {
+                        Text("\(log.name) · \(log.date.formatted(date: .abbreviated, time: .standard))")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Text(log.tail).font(.system(size: 10, design: .monospaced)).textSelection(.enabled)
+                    }
+                }
+            }
+
             Section("Why JIT is needed") {
-                Text("Windows programs and Wine's DLLs aren't signed by Apple, and the x86 translator generates code as it runs. iOS only lets a sideloaded app run such code while a debugger is attached.")
-                Text("1. Install StikDebug (or another JIT enabler) and pair it with this device.\n2. Open it and enable JIT for WiniOS.\n3. Come back here. The status above should say Yes.")
+                Text("The x86 translator generates code as it runs, and Windows programs aren't signed by Apple. iOS only lets a sideloaded app run such code while a debugger is attached.")
+                Text("1. Install StikDebug and pair it with this device.\n2. Tap Enable JIT via StikDebug above, or open StikDebug and enable JIT for WiniOS (script: universal.js).\n3. Come back here. Debugger attached should say Yes.")
             }
         }
         .navigationTitle("JIT")
         .toolbar { Button("Done") { dismiss() } }
+        .onAppear {
+            jit.refresh()
+            logs = DiagnosticLogs.read()
+        }
+        .task {
+            // Follow the logs of a run started here; the previous run's logs don't change.
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard runStarted || jit.jitTestRunning || jit.jitTest != nil else { continue }
+                let current = DiagnosticLogs.read()
+                if current != logs { logs = current }
+                // A run that failed before Wine touched the process can be tried again.
+                if runStarted && !DiagnosticReport.isBusy && !wi_wine_launch_started() { runStarted = false }
+            }
+        }
+    }
+
+    private func runHello(_ exe: String) {
+        guard Runtime.isInstalled else { runNote = "This build has no Wine runtime bundled (scripts/stage-all.sh)."; return }
+        jit.refresh()
+        // A fresh prefix and a small code cache: the same run as the Mac's device test.
+        guard DiagnosticReport.startInApp(["-wine-hello", "-wine-fresh", "-wine-jit-mb=8", "-wine-exe=\(exe)"]) else {
+            runNote = "Another diagnostic run is in progress."
+            return
+        }
+        runStarted = true
+        runNote = "Started \(exe) \(jit.debuggerAttached ? "with JIT" : "without JIT"). If it works, WiniOS closes by itself; reopen it and look at Last run. If it is still open after a minute, see the log below."
+    }
+}
+
+/// Tails of the diagnostic logs in Documents, for the "Last run" section.
+struct DiagnosticLogs: Identifiable, Equatable {
+    let name: String
+    let date: Date
+    let tail: String
+    var id: String { name }
+
+    static func read() -> [DiagnosticLogs] {
+        [(DiagnosticReport.out, 12), (DiagnosticReport.wineLog, 24)].compactMap { url, lines in
+            guard let handle = try? FileHandle(forReadingFrom: url) else { return nil }
+            defer { try? handle.close() }
+            let size = (try? handle.seekToEnd()) ?? 0
+            try? handle.seek(toOffset: size > 6000 ? size - 6000 : 0)
+            let text = String(decoding: (try? handle.readToEnd()) ?? Data(), as: UTF8.self)
+            let date = (try? url.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
+            let tail = text.split(separator: "\n", omittingEmptySubsequences: true).suffix(lines).joined(separator: "\n")
+            return DiagnosticLogs(name: url.lastPathComponent, date: date, tail: tail.isEmpty ? "(empty)" : tail)
+        }
     }
 }

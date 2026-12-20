@@ -2,6 +2,7 @@
 // See wi_wine.h and docs/m2/first-device-run.md.
 #include "wi_wine.h"
 #include "wi_jit.h"
+#include "wi_signed.h"
 #include "wi_display.h"
 #include "winios_host.h"
 
@@ -46,6 +47,7 @@ static char g_log_path[1024];
 static int g_log_fd = -1;
 static struct timeval g_t0;
 static bool g_launched;
+static bool g_launch_started;
 
 static void set_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void set_error(const char *fmt, ...) {
@@ -57,6 +59,7 @@ static void set_error(const char *fmt, ...) {
 }
 
 const char *wi_wine_error(void) { return g_error; }
+bool wi_wine_launch_started(void) { return g_launch_started; }
 const char *wi_wine_log_path(void) { return g_log_path; }
 
 void wi_wine_log(const char *fmt, ...) {
@@ -97,6 +100,7 @@ static bool exists(const char *path) {
 #define NLS_REL    "wine/share/wine/nls"
 #define SERVER_REL "Frameworks/libwineserver_inproc.dylib"
 #define TEMPLATE_REL "wine/prefix-template"
+#define SIGNED_IDX_REL UNIXDIR_REL "/winedllcode.idx"
 
 bool wi_wine_runtime_present(void) {
     const char *rels[] = { NTDLL_REL, PEDIR_REL "/ntdll.dll", PEDIR_REL "/kernel32.dll",
@@ -107,6 +111,12 @@ bool wi_wine_runtime_present(void) {
         if (!exists(p)) return false;
     }
     return true;
+}
+
+bool wi_wine_signed_code_present(void) {
+    char p[1200];
+    bundle_path(p, sizeof p, SIGNED_IDX_REL);
+    return exists(p);
 }
 
 wi_wine_options wi_wine_default_options(void) {
@@ -314,24 +324,47 @@ static void server_exited(int status, const char *message, void *ctx) {
 }
 
 // ---- JIT ---------------------------------------------------------------------------------
+// How this launch gets executable memory. Decided once, before Wine starts:
+//   jit attached        a debugger serves the JIT protocol: code cache for Box64's dynarec,
+//                       unsigned native code is primed on demand
+//   no-jit signed-only  no debugger: only the signed code in the bundle runs (Wine's own
+//                       modules and box64ec, docs/m3/signed-dlls.md); x86-64 programs go
+//                       through the Box64 interpreter (docs/m2/box64ec-port.md section 6)
+static bool g_no_jit;       // no debugger was attached when Wine was launched
+static bool g_no_dynarec;   // no code cache: BOX64_DYNAREC=0
+
 static int setup_jit(const wi_wine_options *o) {
-    if (o->jit_mode == WI_WINE_JIT_NONE) {
-        wi_wine_log("jit: none (debugger attached: %d)", wi_jit_debugger_attached());
+    if (!wi_jit_debugger_attached()) {
+        // Never touch wi_jit here: there is nobody to prime a pool. Whatever mode was asked for.
+        g_no_jit = g_no_dynarec = true;
+        wi_wine_log("mode: no-jit signed-only (no debugger attached; requested jit mode %d ignored)", o->jit_mode);
         return 0;
     }
-    if (!wi_jit_debugger_attached()) {
-        set_error("jit: mode %d needs an attached debugger serving the JIT protocol", o->jit_mode);
-        return -1;
+    if (o->jit_mode == WI_WINE_JIT_NONE) {
+        g_no_dynarec = true;
+        wi_wine_log("mode: jit attached, no code cache (jit mode none): native code is primed on demand, "
+                    "Box64 runs its interpreter");
+        return 0;
     }
     size_t reserve = o->jit_reserve ? o->jit_reserve : (32u << 20);
-    const char *err = wi_jit_init(reserve);
-    if (err) { set_error("jit: wi_jit_init(%zu MB): %s", reserve >> 20, err); return -1; }
+    if (wi_jit_is_initialized()) {
+        // Somebody else set up a code cache in this process; there can be only one.
+        wi_wine_log("jit: using the existing code cache (%zu MB asked for)", reserve >> 20);
+    } else {
+        const char *err = wi_jit_init(reserve);
+        if (err) { set_error("jit: wi_jit_init(%zu MB): %s", reserve >> 20, err); return -1; }
+    }
     wi_jit_status s = wi_jit_get_status();
     wi_wine_log("jit: %zu MB code cache primed in %.2f s (server ext %d)", s.reserve >> 20,
                 s.prime_seconds, s.server_extensions);
     if (o->jit_mode == WI_WINE_JIT_DETACH) {
         if (!wi_jit_detach(true)) { set_error("jit: detach: %s", wi_jit_error()); return -1; }
         wi_wine_log("jit: debugger detached (signals no longer go through it)");
+        wi_wine_log("mode: jit detached (%zu MB code cache for the Box64 dynarec; nothing new can be primed)",
+                    s.reserve >> 20);
+    } else {
+        wi_wine_log("mode: jit attached (%zu MB code cache for the Box64 dynarec; native code is primed on demand)",
+                    s.reserve >> 20);
     }
     return 0;
 }
@@ -368,16 +401,31 @@ static int setup_host_hooks(void *ntdll) {
                     "(native PE images can't become executable)");
         return 0;
     }
+    // Signed code of the bundled PE modules (docs/m3/signed-dlls.md). Before the table is
+    // installed; 0 or -1 mean no signed code, and the hooks then never find anything.
+    int signed_images = wi_signed_init(NULL);
+    if (signed_images < 0) wi_wine_log("signed: unusable (%s); native PE images are primed by the debugger", wi_signed_error());
+    if (g_no_jit && signed_images <= 0) {
+        set_error("no debugger is attached and the app has no signed code for Wine's modules "
+                  "(scripts/stage-all.sh), so nothing can run: enable JIT, or rebuild with signed code");
+        return -1;
+    }
     static const struct winios_host_hooks hooks = {
         .size = sizeof(hooks), .version = WINIOS_HOST_HOOKS_VERSION,
         .jit_make_executable_at = h_make_exec, .jit_release_alias = h_release, .jit_flush = h_flush,
         .jit_available = h_available, .jit_alloc = h_alloc, .jit_free = h_free,
         .host_page_size = h_page, .log = h_log, .jit_error = wi_jit_error,
+        .signed_image_find = wi_signed_find, .signed_image_map = wi_signed_map,
     };
     int rc = set(&hooks);
-    if (rc) { set_error("__wine_winios_set_host_hooks returned %d", rc); return -1; }
+    if (rc) {
+        set_error("__wine_winios_set_host_hooks returned %d%s", rc,
+                  rc == -1 ? " (ntdll.so is older than hook table version 3: rebuild and restage Wine)" : "");
+        return -1;
+    }
     g_hooks_set = true;
-    wi_wine_log("hooks: installed (version %d)", WINIOS_HOST_HOOKS_VERSION);
+    wi_wine_log("hooks: installed (version %d, signed code for %d images)", WINIOS_HOST_HOOKS_VERSION,
+                signed_images > 0 ? signed_images : 0);
     return 0;
 }
 
@@ -462,11 +510,12 @@ int wi_wine_launch_ex(const wi_wine_options *o, const char *prefix_dir,
     bundle_path(server_path, sizeof server_path, SERVER_REL);
     bundle_path(nls_dir, sizeof nls_dir, NLS_REL);
     if (!wi_wine_runtime_present()) {
-        set_error("the Wine runtime is not bundled (run scripts/stage-wine-runtime.sh, rebuild)");
+        set_error("the Wine runtime is not bundled (run scripts/stage-all.sh, rebuild)");
         return -1;
     }
 
     // 1. Executable memory. Before stdio capture so failures show in the app's own stderr too.
+    g_launch_started = true;
     if (setup_jit(o)) return -1;
 
     // 2. ntdll.so (signed dylib in the bundle). Only dlopen here; __wine_main runs later.
@@ -492,8 +541,12 @@ int wi_wine_launch_ex(const wi_wine_options *o, const char *prefix_dir,
     setenv("USER", "winios", 1);   // must match the template's user profile (C:\\users\\winios)
     unsetenv("WINEDLLPATH");  // dll_dir comes from ntdll.so's location in the bundle
     unsetenv("WINELOADER");
-    wi_wine_log("env: WINEPREFIX=%s WINEDEBUG=%s LANG=%s HOME=%s", prefix_dir,
-                getenv("WINEDEBUG") ? getenv("WINEDEBUG") : "(unset)", getenv("LANG"), getenv("HOME"));
+    // Without a code cache box64ec must not start its dynarec. It would fall back by itself
+    // when its first allocation is refused; this skips the attempt (box64ec-port.md section 6).
+    if (g_no_dynarec) setenv("BOX64_DYNAREC", "0", 1);
+    wi_wine_log("env: WINEPREFIX=%s WINEDEBUG=%s LANG=%s HOME=%s BOX64_DYNAREC=%s", prefix_dir,
+                getenv("WINEDEBUG") ? getenv("WINEDEBUG") : "(unset)", getenv("LANG"), getenv("HOME"),
+                getenv("BOX64_DYNAREC") ? getenv("BOX64_DYNAREC") : "(unset: dynarec on)");
 
     // 4. From here on, Wine and the server write to fds 1/2: capture them into the log.
     if (o->capture_stdio) capture_stdio();

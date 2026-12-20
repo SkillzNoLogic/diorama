@@ -21,11 +21,12 @@ typedef enum {
     WI_JIT_WRONG_RESULT = 4,
 } wi_jit_result;
 
-/// Writes a tiny ARM64 function into fresh memory, makes it executable and
-/// calls it. Only attempted when the process is CS_DEBUGGED, because executing
-/// unsigned pages otherwise gets the app killed by the kernel. On some newer
-/// devices (with TXM) a debugger alone may not be enough and this can still
-/// crash, so the UI only runs it when the user asks.
+/// The M0 self-test: writes a tiny ARM64 function into fresh memory, mprotects it
+/// r-x and calls it. Only attempted when the process is CS_DEBUGGED. On devices
+/// with TXM (every iPhone on iOS 27) this crashes even when JIT works, because the
+/// page was written before it became executable (docs/m2/jit-protocol.md 2.1).
+/// Not used by the UI any more (that is wi_diag_jit_test, wi_diag.h); kept behind
+/// the launch argument -jit-mprotect to demonstrate the difference.
 wi_jit_result wi_jit_selftest(void);
 
 /// Debugger-assisted JIT (needed on devices with TXM, where mprotect-to-exec

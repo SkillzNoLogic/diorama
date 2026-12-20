@@ -64,6 +64,11 @@ typedef struct {
 const char *wi_jit_init(size_t reserve);
 const char *wi_jit_init_ex(const wi_jit_options *opts);
 bool wi_jit_is_initialized(void);
+/// Gives the code cache back: every block from wi_jit_alloc becomes invalid, and
+/// wi_jit_init can be called again (the prime time in the status starts at 0).
+/// Ranges from wi_jit_make_executable_at are not affected. For the diagnostics
+/// JIT test, which must not leave a small pool behind; never while Wine runs.
+void wi_jit_shutdown(void);
 
 /// Allocates `size` bytes aligned to `align` (power of two, >= 16) from the code
 /// cache. On failure returns a block with rx == NULL.

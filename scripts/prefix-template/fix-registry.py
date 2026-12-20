@@ -5,7 +5,7 @@ Usage: fix-registry.py <prefix> <user> <computername> <forbidden-string>...
 
 Edits system.reg / user.reg as text, with the wineserver stopped. Every change is listed in
 docs/m2/prefix-template.md §3. Exits non-zero if any forbidden string (host name, $HOME,
-build paths) is still present afterwards.
+build paths) is still present afterwards, or if a window metric is implausible.
 """
 import re
 import sys
@@ -83,6 +83,40 @@ def sz(s):
     return f'"{esc(s)}"'
 
 
+def hex_span(block, name):
+    """(start, end) of the text of a hex value (all its continuation lines), or None."""
+    m = re.search(r'^"%s"=hex(?:\([0-9a-f]+\))?:(?:.*\\\n)*.*$' % re.escape(esc(name)), block, re.M)
+    return m.span() if m else None
+
+
+def get_hex(blocks, key, name):
+    i = find(blocks, key)
+    span = hex_span(blocks[i], name) if i >= 0 else None
+    if not span:
+        return None
+    text = blocks[i][span[0]:span[1]].split(":", 1)[1]
+    return bytes(int(t, 16) for t in re.findall(r"\b[0-9a-f]{2}\b", text))
+
+
+def patch_hex_int32(blocks, key, name, offset, value, why):
+    """Overwrites a little-endian int32 inside a hex value, keeping the line layout."""
+    i = find(blocks, key)
+    span = hex_span(blocks[i], name) if i >= 0 else None
+    if not span:
+        return
+    text = blocks[i][span[0]:span[1]]
+    head_len = text.index(":") + 1
+    toks = [(m.start() + head_len, m.group()) for m in re.finditer(r"\b[0-9a-f]{2}\b", text[head_len:])]
+    old = int.from_bytes(bytes(int(t, 16) for _, t in toks[offset:offset + 4]), "little", signed=True)
+    if old == value:
+        return
+    chars = list(text)
+    for (pos, _), b in zip(toks[offset:offset + 4], value.to_bytes(4, "little", signed=True)):
+        chars[pos:pos + 2] = f"{b:02x}"
+    blocks[i] = blocks[i][:span[0]] + "".join(chars) + blocks[i][span[1]:]
+    changes.append(f"set   [{key}] {name} +{offset}: {old} -> {value}   ({why})")
+
+
 # ------------------------------------------------------------------ system.reg (HKLM)
 head, blocks = load("system.reg")
 CCS = "System\\\\ControlSet001"   # CurrentControlSet is a link to ControlSet001
@@ -158,6 +192,65 @@ if find(blocks, VE) < 0:
         set_value(blocks, VE, n, sz(v), "wineboot per-boot key; never created on iOS")
 set_value(blocks, "Software\\\\Wine\\\\DllOverrides", "winemenubuilder.exe", sz(""),
           "disabled: shell32 spawns it whenever a shortcut / file association is written")
+# Caption and menu heights. The host Wine that runs wineboot is built without FreeType, so
+# no font can be selected, NtGdiGetTextMetricsW fails and win32u's normalize_nonclientmetrics()
+# takes max(stored height, 2 + tmHeight) with tmHeight read from an uninitialised TEXTMETRICW.
+# uxtheme reads the metrics that way while it activates the theme and writes them back, which
+# bakes the garbage (147 in one run, 114 in another) into the registry in two places. win32u
+# only ever raises the stored height, so every title bar and menu bar would be that tall.
+# Put back what the same wineboot writes when fonts work (checked with the font-enabled
+# host, build/wine-host-fonts): the theme's sizes (dlls/aero.msstyles: CaptionBarHeight = 25,
+# SMCaptionBarHeight = 17) and win32u's default menu height (-270 twips = 18 px).
+WM = "Control Panel\\\\Desktop\\\\WindowMetrics"
+FONTLESS = "garbage from the font-less host Wine; value of a wineboot with fonts"
+if find(blocks, WM) >= 0:
+    for n, v in (("CaptionHeight", 25), ("SmCaptionHeight", 17), ("MenuHeight", 18)):
+        set_value(blocks, WM, n, sz(str(v)), FONTLESS)
+# uxtheme's backup of the metrics from before the theme (restored when theming is turned
+# off): a NONCLIENTMETRICSW with the same three fields, here the win32u defaults.
+TM = "Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\ThemeManager"
+NCM_SIZE, NCM_CAPTION_HEIGHT, NCM_SMCAPTION_HEIGHT, NCM_MENU_HEIGHT = 504, 20, 120, 220
+ncm = get_hex(blocks, TM, "NonClientMetrics")
+if ncm is not None:
+    if len(ncm) != NCM_SIZE or int.from_bytes(ncm[:4], "little") != NCM_SIZE:
+        print(f"error: ThemeManager NonClientMetrics is not a NONCLIENTMETRICSW ({len(ncm)} bytes)", file=sys.stderr)
+        sys.exit(1)
+    for off, v in ((NCM_CAPTION_HEIGHT, 18), (NCM_SMCAPTION_HEIGHT, 15), (NCM_MENU_HEIGHT, 18)):
+        patch_hex_int32(blocks, TM, "NonClientMetrics", off, v, FONTLESS)
+
+# Nothing else in WindowMetrics depends on fonts (same values with and without them), but
+# check the whole key so that the next host-side surprise fails the build instead of
+# reaching a phone: sizes are pixels (positive) or twips (negative), fonts are LOGFONTWs
+# with a height in points.
+metric_errors = []
+i = find(blocks, WM)
+if i >= 0:
+    for l in blocks[i].split("\n"):
+        m = re.match(r'"(\w+)"="(-?\d+)"$', l)
+        if not m:
+            continue
+        n, v = m.group(1), int(m.group(2))
+        limit = (-1500, 0) if "Spacing" in n else (-600, 40)
+        if n != "IconTitleWrap" and not limit[0] <= v <= limit[1]:
+            metric_errors.append(f"{n} = {v}")
+    for n in ("CaptionFont", "SmCaptionFont", "MenuFont", "StatusFont", "MessageFont", "IconFont"):
+        lf = get_hex(blocks, WM, n)
+        if lf is None:
+            continue
+        height = int.from_bytes(lf[:4], "little", signed=True) if len(lf) == 92 else 0
+        weight = int.from_bytes(lf[16:20], "little") if len(lf) == 92 else 0
+        face = lf[28:92].decode("utf-16-le").split("\0")[0] if len(lf) == 92 else ""
+        if not (len(lf) == 92 and 6 <= abs(height) <= 24 and 100 <= weight <= 900 and face):
+            metric_errors.append(f"{n} = LOGFONT height {height} weight {weight} face {face!r} ({len(lf)} bytes)")
+ncm = get_hex(blocks, TM, "NonClientMetrics")
+if ncm is not None:
+    for n, off in (("iBorderWidth", 4), ("iScrollWidth", 8), ("iScrollHeight", 12), ("iCaptionWidth", 16),
+                   ("iCaptionHeight", 20), ("iSmCaptionWidth", 116), ("iSmCaptionHeight", 120),
+                   ("iMenuWidth", 216), ("iMenuHeight", 220)):
+        v = int.from_bytes(ncm[off:off + 4], "little", signed=True)
+        if not 1 <= v <= 40:
+            metric_errors.append(f"ThemeManager NonClientMetrics {n} = {v}")
+
 set_value(blocks, VE, "LOGONSERVER", sz("\\\\" + computer), "was the Mac's host name")
 set_value(blocks, VE, "USERDOMAIN", sz(computer), "was the Mac's host name")
 save("user.reg", head, blocks)
@@ -166,6 +259,9 @@ for c in changes:
     print(c)
 
 bad = 0
+for e in metric_errors:
+    print(f"error: user.reg has an implausible window metric: {e}", file=sys.stderr)
+    bad += 1
 for name in ("system.reg", "user.reg", "userdef.reg"):
     with open(f"{prefix}/{name}", encoding="utf-8") as f:
         text = f.read()

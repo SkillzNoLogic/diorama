@@ -69,8 +69,12 @@ result comes back in x0. The script advances pc past the brk before handling it.
 - URL (StikJIT guide): `stikdebug://enable-jit?bundle-id=<id>&pid=<getpid()>&script-name=universal.js`.
   A custom script can go in `script-data=<base64>` instead. StikDebug asks the user to confirm.
   Add `stikdebug` to `LSApplicationQueriesSchemes` to use `canOpenURL`.
-  Implemented as `JITMonitor.stikDebugURL` / `requestJITFromStikDebug()` in `App/Runtime/Runtime.swift`
-  (no UI wired yet; `Info.plist` is not mine to edit).
+  Implemented as `JITMonitor.stikDebugURL` / `requestJITFromStikDebug()` in `App/Runtime/Runtime.swift`:
+  the JIT screen's "Enable JIT via StikDebug" button and the `-stikdebug` launch argument
+  (`scripts/device-jit-test.sh ... --stikdebug`). The app opens the link itself, so the pid is
+  right, and holds a background task so that it keeps running while StikDebug is in front
+  (a frozen app was not attached to in the first try from the Mac). `open` needs no
+  `LSApplicationQueriesSchemes` entry. Device runs: `docs/m3/device-test-plan.md`.
 - **Built-in JIT (StikJIT.xcframework):** the app does the work itself. A helper app extension
   attaches to the host process over the device's RSD tunnel (needs a pairing file and
   LocalDevVPN; on iOS 27 pairing can happen in-app) and runs the same universal script.

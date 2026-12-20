@@ -14,7 +14,8 @@
 #   --all:          every module of the iOS Wine build (build/wine-ios, stripped like the
 #                   staging script does, ~750 files) plus box64ec.dll; snapshot in build/signed-dlls/pe-all
 #   --pe DIR:       any directory of PE files
-# Environment: WINE_SRC (default vendor/wine-signed-wt, else vendor/wine): the tree whose
+# Environment: WINE_SRC (default vendor/wine, the integrated winios/m3 branch; the original
+# worktree vendor/wine-signed-wt if that checkout has no hooks v3): the tree whose
 # virtual.c / winios.c is tested.
 set -euo pipefail
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -43,9 +44,9 @@ while [ $# -gt 0 ]; do
 done
 [ -d "${PE}" ] || { echo "no PE directory ${PE} (scripts/stage-wine-runtime.sh, or --all / --pe DIR)" >&2; exit 1; }
 
-W="${WINE_SRC:-${ROOT}/vendor/wine-signed-wt}"
-[ -f "${W}/dlls/ntdll/unix/winios.c" ] || W="${ROOT}/vendor/wine"
-grep -q signed_image_find "${W}/include/wine/winios_host.h" || { echo "error: ${W} has no host hooks v3 (branch winios/m3-signed)" >&2; exit 1; }
+W="${WINE_SRC:-${ROOT}/vendor/wine}"
+grep -qs signed_image_find "${W}/include/wine/winios_host.h" || W="${ROOT}/vendor/wine-signed-wt"
+grep -qs signed_image_find "${W}/include/wine/winios_host.h" || { echo "error: ${W} has no host hooks v3 (branch winios/m3)" >&2; exit 1; }
 CFG=""
 for c in "${ROOT}/build/wine-inproc-host/include" "${ROOT}/build/wine-host/include" "${ROOT}/build/wine-ios-signed/include" "${ROOT}/build/wine-ios/include"; do
   [ -f "$c/config.h" ] && { CFG="$c"; break; }

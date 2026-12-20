@@ -256,6 +256,9 @@ rewritten on the next start. Wine handles that itself; not checked on a device.
 
 ## 7. Integration steps (Display-Driver)
 
+Done. Steps 6 and 7, plus the signed code, are now one command: `scripts/stage-all.sh --x64`.
+The device check of §9 is step 3 of `docs/m3/device-test-plan.md`.
+
 1. **Merge the branch**: `git -C vendor/wine merge winios/m3-fonts` into `winios/m3-display`
    (or `git am patches/wine/m3-fonts/*.patch`). A trial merge with today's `m3-display` tip
    (`28ea663`) is clean. If `configure` ever conflicts, keep `configure.ac` from both sides
@@ -274,8 +277,8 @@ rewritten on the next start. Wine handles that itself; not checked on a device.
    `build/wine-runtime/wine` whole, so `project.yml` needs no change.
 8. Run the device check (§9).
 
-`scripts/build-wine-ios.sh --apply-patches` does not know the `m3-fonts` series yet; add it
-to the chain when `m3-display` lands.
+`scripts/build-wine-ios.sh --apply-patches` knows the whole chain: ios-build, inproc-server,
+m2-integrate, m3-fonts, m3-display, m3-signed.
 
 IPA cost: fonts 7.5 MB (4.0 MB compressed), `win32u.so` +0.7 MB, `dwrite.so` +0.7 MB.
 

@@ -3,6 +3,16 @@
 Agent: Signed-DLLs. Wine branch `winios/m3-signed` (3 commits on `winios/m2-integrate`),
 patches in `patches/wine/m3-signed/`.
 
+**Integrated (App-Integrator, 2026-12-20):** the 3 commits are cherry-picked onto the
+display branch as `winios/m3` = `winios/m3-display` + this series, and
+`patches/wine/m3-signed/` is now exported from there (`git format-patch
+winios/m3-display..winios/m3`; same patches, new hashes). `build/wine-ios` is built from
+`winios/m3`: `ntdll.dll` and `win32u.dll` have 0 relocations in code. The app has the v3
+header and the two hooks (section 7, steps 2 to 4, done), `scripts/stage-all.sh` runs the
+staging in the right order, and a launch without a debugger is a supported mode of
+`wi_wine.c` (log line `mode: no-jit signed-only`, `BOX64_DYNAREC=0` set by the app). The
+device tests of section 8 are steps 5 to 8 of `docs/m3/device-test-plan.md`.
+
 iOS executes two kinds of pages: pages an attached debugger has primed, and pages of a
 signed Mach-O of the app. Until now every code page of every Wine PE module (and of
 box64ec.dll) was primed, so nothing could load without the debugger. With this work the
@@ -210,7 +220,8 @@ Not verified:
    when there is no index. A version 3 table needs the m3-signed `ntdll.so`: an older
    ntdll refuses it.
 4. **Staging**: run `scripts/stage-signed-dll-code.sh` after `scripts/stage-wine-runtime.sh`
-   (every time a staged PE file changes). It packs
+   and `scripts/stage-fonts.sh --into` (every time a staged PE file changes).
+   `scripts/stage-all.sh [--x64]` does all three in that order; use it. It packs
    `build/wine-runtime/wine/lib/wine/aarch64-windows` and `build/wine-runtime/tests`.
 5. **`project.yml`**: no change. `App/Runtime` sources are globbed and the bundle phase
    already copies `wine/` and signs every `*.so` in it.
@@ -225,7 +236,7 @@ Logs: `build/wine.log`. Lines to look for: `signed: <n> images, ... loaded in`,
 | A. Debugger attached (regression, and first run of the new ntdll code) | `scripts/device-jit-test.sh <udid> <bundle> -wine-hello -wine-fresh -wine-exe=hello-aarch64-64k.exe` | hello output as before; a `signed code:` line for each staged module and no priming of them |
 | A2. Same, signed code off | add `-wine-env=WINIOS_SIGNED=0` | the m2 behaviour; compare start-up time and footprint with A |
 | B. **No debugger, native ARM64** | `scripts/device-jit-test.sh <udid> <bundle> --no-debugger -wine-hello -wine-fresh -wine-exe=hello-aarch64-64k.exe` | hello runs with no JIT at all |
-| C. No debugger, x86-64 through the interpreter | `... --no-debugger -wine-hello -wine-fresh -wine-exe=hello-x86_64.exe -wine-env=BOX64_DYNAREC=0` | runs if box64ec needs no executable memory with the dynarec off (not checked) |
+| C. No debugger, x86-64 through the interpreter | `... --no-debugger -wine-hello -wine-fresh -wine-exe=hello-x86_64.exe` (the app sets `BOX64_DYNAREC=0` itself when no debugger is attached) | runs if box64ec needs no executable memory with the dynarec off (not checked) |
 
 Failure signatures: `can't load <dll>: native code needs JIT` (the file is not in the
 index: rerun step 4, or the program has 4 KB sections); `vm_remap ... failed` (the kernel
@@ -237,8 +248,8 @@ code). Add `-wine-env=WINIOS_SIGNED_LOG=1` to see every lookup.
 
 | Item | State |
 |---|---|
-| Box64 interpreter-only mode | `BOX64_DYNAREC=0` exists (box64ec-port.md section 6). To do: make it the default when there is no JIT, and confirm box64ec allocates no executable memory in that mode (test C) |
-| JIT pool | the app must not reserve it without a debugger; ntdll already answers executable allocations with `STATUS_DYNAMIC_CODE_BLOCKED` then. Programs that generate code can't run |
+| Box64 interpreter-only mode | done in the app: without a debugger (or without a code cache) `wi_wine.c` sets `BOX64_DYNAREC=0` (box64ec-port.md section 6). To do: confirm on the device that box64ec allocates no executable memory in that mode (test C) |
+| JIT pool | done: without a debugger `wi_wine.c` never calls `wi_jit_init`; ntdll answers executable allocations with `STATUS_DYNAMIC_CODE_BLOCKED` then. Programs that generate code can't run |
 | Detach (`-wine-jit=detach`) | modules in the index can now be loaded after the detach, which was impossible before. Pages that need priming, and swapping signed pages for writable ones, still fail after it |
 | All modules a session needs | today's staged set is covered. Any other Wine module the prefix loads must be staged and packed; everything costs 141 MB |
 | x64 API hooks | programs that patch the x64 entry thunks of Wine DLLs fail without JIT. Those ranges are flagged `NO_NATIVE` in the index: they are never executed natively and could be mapped as ordinary writable data instead. Not implemented |

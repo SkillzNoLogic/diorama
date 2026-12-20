@@ -33,14 +33,18 @@
 #   Wine build: $WINE_BUILD (default build/wine-ios). ntdll.so there must have the
 #   in-process server client (winios/m2-merge or later). If it does not (the tree was
 #   built from winios/ios-build), ntdll.so is rebuilt here from $NTDLL_BRANCH
-#   (default winios/m2-integrate) of vendor/wine, exported with `git archive` (vendor/ is
-#   never modified), reusing the build tree's config + generated headers.
+#   (default HEAD, i.e. what scripts/build-wine-ios.sh builds; normally winios/m3) of
+#   vendor/wine, exported with `git archive` (vendor/ is never modified), reusing the build
+#   tree's config + generated headers. The same ref is what the app's copies of the
+#   interface headers are compared with.
+#
+# Normally run through scripts/stage-all.sh, which also stages the fonts and the signed code.
 #   Server: build/inproc-server-test/ios/libwineserver_inproc.a (tests/inproc-server/build.sh ios).
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WB="${WINE_BUILD:-$ROOT/build/wine-ios}"
 OUT="$ROOT/build/wine-runtime"
-NTDLL_BRANCH="${NTDLL_BRANCH:-winios/m2-integrate}"
+NTDLL_BRANCH="${NTDLL_BRANCH:-HEAD}"
 STRIP=1; ALL_NLS=1; X64=0; PREFIX_TEMPLATE=1; GUI=0
 # PE modules for a windowed program: user32's import closure, plus what user32/win32u load
 # on demand for a plain window or MessageBox (see +loaddll in a device run).

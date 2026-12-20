@@ -3,9 +3,10 @@
 // Boots Wine inside the app: in-process wineserver thread + ntdll's __wine_main on a
 // dedicated pthread, running one Windows program. See docs/m2/first-device-run.md.
 //
-// Bundle layout (scripts/stage-wine-runtime.sh, project.yml):
+// Bundle layout (scripts/stage-all.sh, project.yml):
 //   WiniOS.app/wine/lib/wine/aarch64-unix/ntdll.so      (signed dylib)
 //   WiniOS.app/wine/lib/wine/aarch64-unix/{win32u,wineuikit}.so   (windowed programs; wi_display.h)
+//   WiniOS.app/wine/lib/wine/aarch64-unix/winedllcode*            (signed code of the PE DLLs; wi_signed.h)
 //   WiniOS.app/wine/lib/wine/aarch64-windows/*.dll
 //   WiniOS.app/wine/share/wine/nls/*.nls
 //   WiniOS.app/Frameworks/libwineserver_inproc.dylib
@@ -22,8 +23,14 @@
 extern "C" {
 #endif
 
+// What to do with an attached debugger. It is a request: when no debugger is attached at
+// launch, every mode becomes the no-JIT mode ("mode: no-jit signed-only" in the log): no
+// code cache is primed, only the signed code in the bundle runs (Wine's own modules,
+// docs/m3/signed-dlls.md), and BOX64_DYNAREC=0 makes Box64 interpret x86-64 programs.
+// The launch fails if the bundle has no signed code either. With a debugger the log says
+// "mode: jit attached ...".
 typedef enum {
-    WI_WINE_JIT_NONE = 0,      // don't touch wi_jit (no debugger / no hooks yet)
+    WI_WINE_JIT_NONE = 0,      // no code cache (Box64 interpreter); native code is still primed on demand
     WI_WINE_JIT_DETACH = 1,    // prime the code cache, then let the debugger go before Wine starts
     WI_WINE_JIT_ATTACHED = 2,  // prime, and keep the debugger attached (hooks can prepare more)
 } wi_wine_jit_mode;
@@ -41,6 +48,9 @@ wi_wine_options wi_wine_default_options(void);
 
 /// True if the bundle contains ntdll.so, the PE DLLs and the server library.
 bool wi_wine_runtime_present(void);
+/// True if the bundle has signed code for Wine's PE modules (scripts/stage-all.sh),
+/// which is what a launch without a debugger needs.
+bool wi_wine_signed_code_present(void);
 
 /// Prepares `prefix_dir` for a run: if it has no drive_c, copies the bundled prefix
 /// template (WiniOS.app/wine/prefix-template) or creates a minimal prefix
@@ -57,6 +67,10 @@ int wi_wine_launch(const char *prefix_dir, const char *exe_windows_path,
                    int argc, const char *const *argv);
 int wi_wine_launch_ex(const wi_wine_options *opts, const char *prefix_dir,
                       const char *exe_windows_path, int argc, const char *const *argv);
+
+/// True once wi_wine_launch_ex got as far as touching the process for Wine (JIT pool,
+/// ntdll.so): from then on there is no second launch and no JIT test in this process.
+bool wi_wine_launch_started(void);
 
 /// Path of the current run's log ("" before a launch).
 const char *wi_wine_log_path(void);

@@ -65,12 +65,18 @@ struct BottleDetailView: View {
 
     private func run(_ program: WinProgram) {
         jit.refresh()
-        guard jit.debuggerAttached else {
+        guard Runtime.isInstalled else {
+            launchMessage = "This build has no Wine runtime bundled (scripts/stage-all.sh)."
+            return
+        }
+        // Without a debugger Wine starts in its no-JIT mode (signed code + x86 interpreter),
+        // which needs the signed code in the bundle. ARM64 programs still need JIT.
+        guard jit.debuggerAttached || Runtime.hasSignedCode else {
             launchMessage = "JIT isn't enabled. Open StikDebug (or your JIT enabler), enable JIT for WiniOS, then try again."
             return
         }
-        guard Runtime.isInstalled else {
-            launchMessage = "This build has no Wine runtime bundled (scripts/stage-wine-runtime.sh)."
+        if !jit.debuggerAttached, let machine = program.pe?.machine, machine == .arm64 || machine == .arm64ec {
+            launchMessage = "This is an ARM64 program. It needs JIT: enable it (JIT screen), then try again."
             return
         }
         guard session.canStart else {

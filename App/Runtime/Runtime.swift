@@ -2,34 +2,66 @@ import Foundation
 import Observation
 import UIKit
 
-/// Swift face of the C host bridge.
+/// Swift face of the C host bridge: is a debugger attached (= JIT), and the in-app checks.
 @Observable
 @MainActor
 final class JITMonitor {
-    private(set) var debuggerAttached = false
-    private(set) var codesignFlags: UInt32 = 0
-    private(set) var selfTest: String?
+    static let shared = JITMonitor()
 
-    init() {
+    /// A debugger is attached right now (P_TRACED). This is what JIT needs: on this
+    /// device every executable page has to be prepared by an attached debugger.
+    private(set) var debuggerAttached = false
+    /// A debugger attached at some point (CS_DEBUGGED). Stays set after it leaves.
+    private(set) var wasDebugged = false
+    private(set) var codesignFlags: UInt32 = 0
+    private(set) var jitTest: String?
+    private(set) var jitTestRunning = false
+    private(set) var stikDebugNote: String?
+
+    @ObservationIgnored private var pollTimer: Timer?
+    @ObservationIgnored private var backgroundTask = UIBackgroundTaskIdentifier.invalid
+    @ObservationIgnored private var stikDebugAsked: Date?
+
+    private init() {
         refresh()
-        // A JIT enabler can attach while we're in the background; re-check on return.
+        // Covers what the poll timer can't: the app was suspended, or the debugger left.
         NotificationCenter.default.addObserver(forName: UIApplication.didBecomeActiveNotification,
                                                object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.refresh() }
         }
     }
 
+    /// Reads the state, and keeps reading it once a second until a debugger is attached:
+    /// StikDebug attaches a second or two after the launch, or while the app is in the
+    /// background, and nothing tells the app when that happens.
     func refresh() {
-        debuggerAttached = wi_process_is_debugged()
-        codesignFlags = wi_codesign_flags()
+        let flags = wi_codesign_flags()
+        let attached = wi_jit_debugger_attached()
+        // Assign only on change: every assignment redraws the views that read the value.
+        if flags != codesignFlags { codesignFlags = flags }
+        if wi_process_is_debugged() != wasDebugged { wasDebugged.toggle() }
+        if attached != debuggerAttached { debuggerAttached = attached }
+        if attached {
+            pollTimer?.invalidate()
+            pollTimer = nil
+            if let asked = stikDebugAsked {
+                stikDebugNote = String(format: "Attached %.0f s after asking StikDebug.", Date().timeIntervalSince(asked))
+                stikDebugAsked = nil
+            }
+            endBackgroundTask()
+        } else if pollTimer == nil {
+            pollTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
+                MainActor.assumeIsolated { self?.refresh() }
+            }
+        }
     }
 
-    /// Asks StikDebug (on-device) to attach to this process and run its stock
-    /// universal.js script, which serves wi_jit's brk #0xf00d requests.
-    /// Opening the URL only means iOS accepted it: readiness is
-    /// wi_jit_debugger_attached() + a successful wi_jit_init().
-    /// (Add `stikdebug` to LSApplicationQueriesSchemes to use canOpenURL.)
-    static var stikDebugURL: URL? {
+    // MARK: StikDebug
+
+    /// `stikdebug://enable-jit?...`: asks StikDebug (on the device) to attach to this
+    /// process and run its stock universal.js script, which serves wi_jit's brk #0xf00d
+    /// requests (docs/m2/jit-protocol.md section 1.2).
+    nonisolated static var stikDebugURL: URL? {
         var c = URLComponents()
         c.scheme = "stikdebug"
         c.host = "enable-jit"
@@ -42,23 +74,62 @@ final class JITMonitor {
         return c.url
     }
 
+    /// Opens the StikDebug link from inside the app. Two things make this work better than
+    /// starting StikDebug from outside: the pid in the link is this process, and a
+    /// background task keeps the app running (not frozen) for the half minute or so that
+    /// StikDebug is in front, so there is a live process to attach to. The poll timer then
+    /// sees the debugger; coming back to WiniOS is not needed for the attach itself.
     func requestJITFromStikDebug() {
-        if let url = Self.stikDebugURL { UIApplication.shared.open(url) }
+        refresh()
+        guard !debuggerAttached else { stikDebugNote = "A debugger is already attached."; return }
+        guard let url = Self.stikDebugURL else { return }
+        let app = UIApplication.shared
+        endBackgroundTask()
+        backgroundTask = app.beginBackgroundTask(withName: "Wait for StikDebug") { [weak self] in
+            MainActor.assumeIsolated { self?.endBackgroundTask() }
+        }
+        stikDebugAsked = Date()
+        stikDebugNote = "Asked StikDebug. Confirm there, then come back."
+        app.open(url, options: [:]) { [weak self] opened in
+            MainActor.assumeIsolated {
+                guard let self, !opened else { return }
+                self.stikDebugNote = "Couldn't open StikDebug (stikdebug:// link). Is it installed?"
+                self.stikDebugAsked = nil
+                self.endBackgroundTask()
+            }
+        }
     }
 
-    func runSelfTest() {
+    private func endBackgroundTask() {
+        guard backgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(backgroundTask)
+        backgroundTask = .invalid
+    }
+
+    // MARK: JIT test
+
+    /// The safe JIT test (wi_diag.h): never executes anything unless wi_jit has a debugger
+    /// attached and a primed pool. Result in `jitTest` and in Documents/selftest.txt.
+    func runJITTest() {
+        guard !jitTestRunning else { return }
         refresh()
-        selfTest = switch wi_jit_selftest() {
-        case WI_JIT_OK: "Passed — generated ARM64 code ran and returned 42."
-        case WI_JIT_NOT_DEBUGGED: "Skipped — no debugger attached, so running generated code would get the app killed."
-        case WI_JIT_MMAP_FAILED: "Failed — couldn't allocate memory."
-        case WI_JIT_MPROTECT_FAILED: "Failed — iOS refused to make the memory executable."
-        case WI_JIT_WRONG_RESULT: "Failed — code ran but returned the wrong value."
-        default: "Unknown result."
+        jitTestRunning = true
+        jitTest = nil
+        Thread.detachNewThread {
+            let message = DiagnosticReport.jitTest()
+            DispatchQueue.main.async {
+                MainActor.assumeIsolated {
+                    self.jitTest = message
+                    self.jitTestRunning = false
+                    self.refresh()
+                }
+            }
         }
     }
 }
 
 enum Runtime {
     static var isInstalled: Bool { wi_wine_runtime_present() }
+    /// The bundle has Wine's own code as signed pages: programs can start without a debugger.
+    static var hasSignedCode: Bool { wi_wine_signed_code_present() }
 }

@@ -2,5 +2,6 @@
 #include "spikes.h"
 #include "wi_jit.h"
 #include "wi_wine.h"
+#include "wi_diag.h"
 #include "wi_display.h"
 #include "winios_display.h"

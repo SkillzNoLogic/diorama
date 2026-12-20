@@ -29,7 +29,7 @@ targets:
             destination: resources
             subpath: nls
     postBuildScripts:
-      # Wine runtime staged by scripts/stage-wine-runtime.sh (build/wine-runtime/). A script
+      # Wine runtime staged by scripts/stage-all.sh (build/wine-runtime/). A script
       # rather than file references so the app still builds when nothing is staged, and so
       # the unix modules can be signed where ntdll needs them. Bundle layout = an installed
       # Wine under WiniOS.app/wine/, because ntdll.so finds the PE DLLs and NLS files
@@ -43,7 +43,7 @@ targets:
           APP="$TARGET_BUILD_DIR/$WRAPPER_NAME"
           rm -rf "$APP/wine" "$APP/Frameworks/libwineserver_inproc.dylib"
           if [ ! -f "$RT/wine/lib/wine/aarch64-unix/ntdll.so" ]; then
-            echo "note: no staged Wine runtime (scripts/stage-wine-runtime.sh); building without it"
+            echo "note: no staged Wine runtime (scripts/stage-all.sh); building without it"
             exit 0
           fi
           mkdir -p "$APP/Frameworks"

@@ -101,7 +101,8 @@ symlinks into a Mac home.
 ## 3. Registry changes (`scripts/prefix-template/fix-registry.py`)
 
 Applied to the saved `.reg` text after the server has exited. The script fails if the Mac's
-host name, user name, home or repo path is still in any `.reg` file.
+host name, user name, home or repo path is still in any `.reg` file, or if a window metric
+(`HKCU\Control Panel\Desktop\WindowMetrics`, sizes and fonts) is implausible.
 
 | Key / value | Template value | Why |
 |---|---|---|
@@ -117,6 +118,9 @@ host name, user name, home or repo path is still in any `.reg` file.
 | Services `Eventlog`, `PlugPlay`, `NDIS`, `nsiproxy` (Start 2), `MountMgr` (Start 0) | `Start=3` (demand) | auto-start would make services.exe spawn `svchost.exe`, `plugplay.exe` and `winedevice.exe` (for `mountmgr.sys`, `ndis.sys`, `nsiproxy.sys`). `winebus`/`winebth` are already Start=3; services.exe only starts them for their Root PnP devices. Revert when child processes exist (M5); networking (`nsiproxy`) will need it. |
 | `HKLM\HARDWARE\Description\System` + `CentralProcessor\0` | neutral ARM64 values (new, persistent) | volatile, rebuilt by wineboot every boot from the real CPU and SMBIOS. A single generic CPU entry. The app may rewrite it with the device's core count. |
 | `HKCU\Volatile Environment` `LOGONSERVER` / `USERDOMAIN` | `\\WINIOS` / `WINIOS` | were the Mac's host name. The key is already saved in `user.reg` (APPDATA, USERPROFILE, HOMEDRIVE/PATH, LOCALAPPDATA, USERNAME). ntdll builds the process environment from it, so it must stay. |
+| `HKCU\Control Panel\Desktop\WindowMetrics` `CaptionHeight` / `SmCaptionHeight` / `MenuHeight` | `25` / `17` / `18` | garbage otherwise (147, 114, 210 in three runs). The host Wine has no FreeType, so win32u raises these heights to "2 + font height" with a font height it never got (uninitialised `TEXTMETRICW` in `normalize_nonclientmetrics()`), and uxtheme writes the result back when it activates the theme. The values are what the same wineboot writes with fonts: the theme's caption sizes (`dlls/aero.msstyles`) and the default menu height. Found by the display driver's host test (docs/m3/display-driver.md §10). |
+| `HKCU\…\ThemeManager` `NonClientMetrics` (binary `NONCLIENTMETRICSW`): `iCaptionHeight` / `iSmCaptionHeight` / `iMenuHeight` | 18 / 15 / 18 | the same garbage in uxtheme's backup of the metrics from before the theme (restored when theming is turned off); these are win32u's defaults |
+| `HKLM\Software\Wine\Drives` `d:` … `z:` | deleted | drive types of volumes that were mounted on the Mac during wineboot (docs/m3/fonts.md §6) |
 
 The `#time=` stamps and `[key] <time>` modification times are left in place; they're harmless.
 

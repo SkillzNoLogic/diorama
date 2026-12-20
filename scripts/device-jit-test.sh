@@ -1,8 +1,13 @@
 #!/usr/bin/env bash
 # Runs WiniOS diagnostics on a USB-connected device from this Mac and prints the log.
 #
-#   scripts/device-jit-test.sh <udid> <bundle-id> [--no-debugger] [app args...]
+#   scripts/device-jit-test.sh <udid> <bundle-id> [--no-debugger | --stikdebug] [app args...]
 #
+# --no-debugger: launch and wait; nothing attaches (Wine then starts in its no-JIT mode).
+# --stikdebug:   no lldb from the Mac. The app opens StikDebug's enable-jit link itself
+#                (launch argument -stikdebug) and waits up to 120 s for it to attach; confirm
+#                in StikDebug on the phone. Then the test runs with StikDebug serving the JIT
+#                protocol. WAIT (default 240) is how long to wait for the result.
 # With a debugger (default): launch, attach lldb (turns on JIT, like StikDebug),
 # serve the app's debugger-assisted JIT traps (scripts/lldb_wait_attach.py),
 # then pull Documents/selftest.txt.
@@ -24,6 +29,7 @@ cd "$(dirname "$0")/.."
 DEV="$1"; BUNDLE="$2"; shift 2
 DEBUGGER=1
 if [ "${1:-}" = "--no-debugger" ]; then DEBUGGER=0; shift; fi
+if [ "${1:-}" = "--stikdebug" ]; then DEBUGGER=2; shift; fi
 mkdir -p build
 OUT="build/selftest.txt"
 WINELOG="build/wine.log"
@@ -47,7 +53,23 @@ if [ "${PASS_SIGNALS:-0}" = 1 ]; then
   SERVE_ARGS="$SERVE_ARGS --pass-signals"
 fi
 
-if [ $DEBUGGER = 0 ]; then
+if [ $DEBUGGER = 2 ]; then
+  xcrun devicectl device process launch --device "$DEV" --terminate-existing "$BUNDLE" -- -selftest -stikdebug "$@" >/dev/null
+  echo "launched; confirm \"Enable JIT\" in StikDebug on the phone (the app opened it)"
+  if [ -n "${SHOTS:-}" ]; then take_shots & SHOT_PID=$!; fi
+  WAIT="${WAIT:-240}"
+  sleep 3
+  for _ in $(seq 1 "$WAIT"); do
+    sleep 1
+    if xcrun devicectl device copy from --device "$DEV" --domain-type appDataContainer \
+         --domain-identifier "$BUNDLE" --source Documents/selftest.txt --destination "$OUT" >/dev/null 2>&1; then
+      grep -qE "\] done$" "$OUT" && break
+    fi
+    # Wine runs end the app with exit(): stop waiting once it is gone.
+    xcrun devicectl device info processes --device "$DEV" 2>/dev/null | grep -q "WiniOS.app/WiniOS" || break
+  done
+  if [ -n "$SHOT_PID" ]; then kill "$SHOT_PID" 2>/dev/null || true; wait "$SHOT_PID" 2>/dev/null || true; fi
+elif [ $DEBUGGER = 0 ]; then
   xcrun devicectl device process launch --device "$DEV" --terminate-existing "$BUNDLE" -- -selftest -no-wait "$@" >/dev/null
   WAIT="${WAIT:-20}"
   sleep 3
@@ -100,6 +122,13 @@ if xcrun devicectl device copy from --device "$DEV" --domain-type appDataContain
   if [ "$(wc -l < "$WINELOG")" -gt "${WINELOG_LINES:-150}" ]; then
     head -40 "$WINELOG"; echo "[...]"; tail -"${WINELOG_LINES:-110}" "$WINELOG"
   else cat "$WINELOG"; fi
+  # Without a debugger Wine starts anyway, in its no-JIT mode. Say which mode this run had,
+  # and shout when a run that was meant to have JIT did not (lldb missed the attach).
+  MODE=$(grep -m1 -o 'mode: .*' "$WINELOG" || true)
+  echo "---- ${MODE:-no mode line in wine.log (Wine did not get as far as its JIT setup)}"
+  case "$DEBUGGER:$MODE" in
+    [12]:"mode: no-jit"*) echo "WARNING: this run was meant to have JIT, but no debugger was attached when Wine started. Run it again." ;;
+  esac
 fi
 for n in 1 2 3 4 5 6 7 8 9; do
   case " $* " in *" -wine-shot="*) ;; *) break ;; esac

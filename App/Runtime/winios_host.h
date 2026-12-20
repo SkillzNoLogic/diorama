@@ -1,4 +1,4 @@
-/* Copy of vendor/wine include/wine/winios_host.h (branch winios/m2-integrate, 75aaa77).
+/* Copy of vendor/wine include/wine/winios_host.h (branch winios/m3, a55226c).
  * Keep in sync: scripts/stage-wine-runtime.sh copies the current one to build/wine-runtime/include. */
 /*
  * WiniOS: services the iOS app provides to ntdll's Unix side (ntdll.so).
@@ -49,8 +49,9 @@
 extern "C" {
 #endif
 
-#define WINIOS_HOST_HOOKS_VERSION 2
+#define WINIOS_HOST_HOOKS_VERSION 3
 #define WINIOS_HOST_HOOKS_V1_SIZE offsetof( struct winios_host_hooks, exec_address_limit )
+#define WINIOS_HOST_HOOKS_V2_SIZE offsetof( struct winios_host_hooks, signed_image_find )
 
 /* jit_alloc results */
 #define WINIOS_JIT_OK          0  /* *rx and *rw are set */
@@ -63,11 +64,67 @@ extern "C" {
 #define WINIOS_LOG_INFO  2
 #define WINIOS_LOG_TRACE 3
 
+/* ---- signed code (version 3) ----
+ *
+ * Pages of a signed Mach-O in the app bundle can be vm_remap()ed to any address
+ * and execute with no debugger. The app ships the executable sections of Wine's
+ * PE modules that way (scripts/make-signed-dll-code.py, App/Runtime/wi_signed.c).
+ * When ntdll maps a native PE image it asks the app, with signed_image_find, if
+ * it has the code of exactly that file; if so it places the image, and
+ * signed_image_map then puts the signed pages over the fresh view. Those pages
+ * are final: ntdll neither reads the file into them nor applies relocations or
+ * ARM64X fixups to them, and it never primes them. Docs: docs/m3/signed-dlls.md.
+ */
+
+#ifndef WINIOS_SIGNED_IMAGE_DEFINED
+#define WINIOS_SIGNED_IMAGE_DEFINED
+
+#define WINIOS_SIGNED_MAX_RANGES 8
+
+/* winios_signed_image.view (in) */
+#define WINIOS_SIGNED_VIEW_NATIVE 0x0001  /* mapped as the file is (ARM64 process) */
+#define WINIOS_SIGNED_VIEW_EC     0x0002  /* ARM64X fixups get applied (x86-64 / ARM64EC process) */
+
+/* winios_signed_image.flags (out) */
+#define WINIOS_SIGNED_ALL_CODE    0x0001  /* the ranges cover every executable host page of the image:
+                                           * nothing needs priming, so the image may be placed above
+                                           * exec_address_limit */
+
+/* winios_signed_range.flags (out) */
+#define WINIOS_SIGNED_RANGE_NO_NATIVE 0x0001  /* holds x86-64 code only (export and syscall thunks):
+                                               * it is read by the emulator, never executed by the CPU */
+
+struct winios_signed_range
+{
+    size_t       rva;    /* offset in the image; a multiple of the host page size */
+    size_t       size;   /* a multiple of the host page size */
+    unsigned int flags;  /* WINIOS_SIGNED_RANGE_* */
+};
+
+struct winios_signed_image
+{
+    /* in, set by ntdll before signed_image_find */
+    const char  *name;   /* file name without the path, lower case, UTF-8 (for logs; a prefix copy
+                          * may be named differently from the bundle file) */
+    int          fd;     /* the PE file. The hook may fstat() and pread() it, nothing else */
+    unsigned int view;   /* WINIOS_SIGNED_VIEW_NATIVE or WINIOS_SIGNED_VIEW_EC */
+
+    /* out, set by signed_image_find; ntdll passes the struct unchanged to signed_image_map */
+    void        *cookie; /* the host's own reference */
+    void        *base;   /* the only address the code is valid at, or NULL if it is valid anywhere */
+    unsigned int flags;  /* WINIOS_SIGNED_* */
+    unsigned int count;  /* number of ranges, at most WINIOS_SIGNED_MAX_RANGES */
+    struct winios_signed_range ranges[WINIOS_SIGNED_MAX_RANGES];  /* sorted, not overlapping */
+};
+
+#endif /* WINIOS_SIGNED_IMAGE_DEFINED */
+
 struct winios_host_hooks
 {
     /* sizeof(struct winios_host_hooks) as compiled by the app, and
      * WINIOS_HOST_HOOKS_VERSION. ntdll copies the table; the app may free it.
-     * Version 1 tables (size WINIOS_HOST_HOOKS_V1_SIZE) are still accepted. */
+     * Version 1 and 2 tables (sizes WINIOS_HOST_HOOKS_V1_SIZE / _V2_SIZE) are
+     * still accepted. */
     unsigned int size;
     unsigned int version;
 
@@ -137,12 +194,32 @@ struct winios_host_hooks
      * 0: 0x10_0000_0000 (64 GB; StikDebug's universal.js encodes addresses with
      * 36 bits). (size_t)-1: no limit (e.g. WiniOS's own lldb server). */
     size_t exec_address_limit;
+
+    /* ---- version 3 (both NULL, or both set) ---- */
+
+    /* Does the app have signed code for the PE file image->fd, for image->view?
+     * The file must be identified by its contents (the app compares a hash of the
+     * whole file with the one recorded when the code was packed), never by name.
+     * Returns nonzero and fills the out fields if so. Nothing is mapped yet. Only
+     * host pages that hold nothing but non-writable executable sections may be
+     * offered, and their contents must be exactly what ntdll would produce for
+     * that view at image->base (at any base if base is NULL). */
+    int (*signed_image_find)( struct winios_signed_image *image );
+
+    /* Map the signed pages of image (as returned by signed_image_find) at
+     * base + ranges[i].rva, replacing what is mapped there (the view is fresh:
+     * anonymous, untouched), r-x. base is image->base if that is set. Returns
+     * nonzero on success. On failure the ranges may be partly replaced or
+     * unmapped; ntdll remaps them and falls back to priming. ntdll unmaps the
+     * pages itself (munmap) when the image is unloaded; no hook is called. */
+    int (*signed_image_map)( const struct winios_signed_image *image, void *base );
 };
 
 /* Exported by ntdll.so. Call once, after dlopen("ntdll.so") and before
  * __wine_main(). Returns 0 on success, -1 if the table is invalid (size too
- * small, version mismatch, a required hook missing), -2 if Wine has already
- * started (too late; the table is ignored). */
+ * small for its version, unknown version, a required hook missing, only one of
+ * the two signed_image hooks set), -2 if Wine has already started (too late;
+ * the table is ignored). */
 typedef int (*winios_set_host_hooks_fn)( const struct winios_host_hooks *hooks );
 int __wine_winios_set_host_hooks( const struct winios_host_hooks *hooks );
 

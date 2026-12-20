@@ -8,13 +8,14 @@
 # build/wine-host and build/wine-host-fonts (tests/fonts/run-host.sh) are not touched. This
 # works on an APFS clone, build/wine-host-display:
 #   1. win32u.so is relinked with dlls/win32u/winstation.c from vendor/wine (the checked-out
-#      winios/m3-display): the host build is compiled with -D__WINIOS__, so
+#      winios/m3): the host build is compiled with -D__WINIOS__, so
 #      get_desktop_window() starts the in-process desktop instead of explorer.exe.
 #   2. wineuikit.drv (PE, aarch64) and wineuikit.so (macOS) are built from vendor/wine with
 #      the host tree's headers and import libraries. The iOS build's PE can't be used: it
 #      finds the TEB through the TSD slot, the host Wine keeps it in x18.
 #   3. shim.c + App/Runtime/wi_display.c are inserted into the wine process as the "app".
-# Then the test programs run in a fresh copy of build/prefix-template, with scripted clicks.
+# Then the test programs run in a fresh, unmodified copy of build/prefix-template (the one
+# the app bundles), with scripted clicks: wrong window metrics in the template fail the run.
 # Output: build/display-test/*.log, PNG snapshots in docs/m3/host-wine-*.png.
 #
 # Differences from the phone: separate wineserver process, ARM64 program (no box64ec), no
@@ -109,20 +110,13 @@ WINE="${CLONE}/wine"
 SERVER="${CLONE}/server/wineserver"
 stop_server() { "${SERVER}" -k 2>/dev/null || true; "${SERVER}" -w 2>/dev/null || true; }
 
-rc=0; BAD_METRICS=0
+rc=0
 run() { # name, exe, actions, expected log lines...
   local name="$1" exe="$2" actions="$3"; shift 3
   export WINEPREFIX="${WORK}/prefix-${name}"
   cp -Rc "${TEMPLATE}" "${WINEPREFIX}"
   # as the app does (wi_wine_prepare_prefix): the driver isn't in the template
   cp "${CLONE}/dlls/wineuikit.drv/aarch64-windows/wineuikit.drv" "${WINEPREFIX}/drive_c/windows/system32/"
-  # A template made by a host Wine without fonts has caption and menu heights of 147 px
-  # baked in (win32u derives them from font metrics it could not get). Drop them in this
-  # copy so that win32u computes them again; the template itself is not this test's to fix.
-  if grep -qE '^"(Sm)?CaptionHeight"="1[0-9][0-9]"' "${WINEPREFIX}/user.reg"; then
-    sed -i '' -E '/^"(CaptionHeight|SmCaptionHeight|MenuHeight)"="1[0-9][0-9]"$/d' "${WINEPREFIX}/user.reg"
-    BAD_METRICS=1
-  fi
   echo "== ${name}: ${exe}"
   local status=0
   # DYLD_INSERT_LIBRARIES is set by perl itself: macOS strips it from the environment of
@@ -142,10 +136,13 @@ run() { # name, exe, actions, expected log lines...
 }
 stop_server
 if [[ ${WHAT} != msgbox ]]; then
-  # wingui: client area origin is printed by the program; these coordinates assume 23,62
-  # (window at 20,40 + 3 px frame + 19 px caption) and are checked against the log below.
+  # wingui: the program prints where its client area is. The first expected line pins that
+  # down: window at 20,40 + 3 px frame + 26 px caption (SM_CYCAPTION = the template's
+  # CaptionHeight 25 + 1) puts the client area at 23,69. A template with wrong window
+  # metrics (docs/m3/display-driver.md section 10) fails here, before any coordinate is used.
   run wingui wingui-aarch64.exe \
-    "shot:host-wine-wingui-1@1.0;tap:173,182@1.2;rtap:273,182@1.6;drag:63,202,203,232@2.0;wheel:173,182,-120@2.6;key:1e@2.8;shot:host-wine-wingui-2@3.2;tap:83,303@3.5" \
+    "shot:host-wine-wingui-1@1.0;tap:173,189@1.2;rtap:273,189@1.6;drag:63,209,203,239@2.0;wheel:173,189,-120@2.6;key:1e@2.8;shot:host-wine-wingui-2@3.2;tap:83,310@3.5" \
+    "[wingui] window 20,40-376,345 client 350x273 at screen 23,69," \
     "[wingui] created" "[wingui] paint 1" "[wingui] L down 150 120" "[wingui] L up 150 120" "[wingui] R down 250 120" \
     "[wingui] move " "[wingui] wheel -120" "[wingui] key down vk 41 scan 1e" "[wingui] char 61" \
     "[wingui] button clicked" "[wingui] bye"
@@ -153,11 +150,10 @@ fi
 if [[ ${WHAT} != wingui ]]; then
   # MessageBox: Enter presses the default button; then the same with a tap on OK. The box
   # is centred, so the button position depends only on the desktop size and the fonts
-  # (bundled fonts, WINIOS_SYSTEM_FONTS=0): OK is at 177,406-231,431.
+  # (bundled fonts, WINIOS_SYSTEM_FONTS=0): OK is at 177,410-231,435 (box 93,332-308,447).
   run msgbox-key msgbox-aarch64.exe "shot:host-wine-msgbox@1.5;key:1c@2.0"
-  run msgbox-tap msgbox-aarch64.exe "tap:204,419@1.5"
+  run msgbox-tap msgbox-aarch64.exe "tap:204,423@1.5"
 fi
-[[ ${BAD_METRICS} -eq 1 ]] && echo "note: ${TEMPLATE#${ROOT}/} has 147 px caption/menu heights in WindowMetrics; removed in the test prefixes"
 echo "logs: ${WORK}/*.log"
 [[ ${rc} -eq 0 ]] && echo "ok" || echo "FAILED"
 exit ${rc}

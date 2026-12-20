@@ -103,13 +103,13 @@ static struct {
 // Can we talk to a debugger right now? Sets the error and returns false if not.
 static bool debugger_ready(void) {
     if (G.detached)
-        return fail("JIT was finalized (wi_jit_detach): the debugger has left, so no new memory can be "
+        return (void)fail("JIT was finalized (wi_jit_detach): the debugger has left, so no new memory can be "
                     "made executable. Relaunch with JIT enabled."), false;
     if (!wi_process_is_debugged())
-        return fail("No debugger attached, so code can't be made executable. Enable JIT for WiniOS in "
+        return (void)fail("No debugger attached, so code can't be made executable. Enable JIT for WiniOS in "
                     "StikDebug (script: universal.js) or run scripts/device-jit-test.sh, then relaunch."), false;
     if (!wi_jit_debugger_attached())
-        return fail("A debugger enabled JIT but is no longer attached. On this device (TXM) every "
+        return (void)fail("A debugger enabled JIT but is no longer attached. On this device (TXM) every "
                     "executable page must be prepared by an attached debugger: in StikDebug, assign "
                     "the universal.js script to WiniOS and enable JIT again."), false;
     if (!G.checked_ext) {
@@ -160,7 +160,7 @@ static bool prime_upto(size_t end) {
         if (!debugger_ready()) return false;
         uint8_t *p = G.rx + G.primed;
         if (mprotect(p, n, PROT_READ | PROT_EXEC) != 0)
-            return fail("mprotect r-x of code cache failed: %s", strerror(errno)), false;
+            return (void)fail("mprotect r-x of code cache failed: %s", strerror(errno)), false;
         if (!prepare(p, n)) return false;
         if (!make_alias((uintptr_t)p, n, (uintptr_t)(G.rw + G.primed))) return false;
         G.primed += n;
@@ -214,6 +214,22 @@ out:
 }
 
 bool wi_jit_is_initialized(void) { return G.init; }
+
+void wi_jit_shutdown(void) {
+    pthread_mutex_lock(&g_lock);
+    if (G.init) {
+        // Primed pages can't be mapped over (MAP_FIXED fails), but they can be unmapped.
+        munmap(G.rx, G.reserve);
+        munmap(G.rw, G.reserve);
+        for (free_node *n = G.free, *next; n; n = next) { next = n->next; free(n); }
+        G.free = NULL;
+        G.rx = G.rw = NULL;
+        G.reserve = G.chunk = G.primed = G.used = 0;
+        G.prime_s = 0;
+        G.init = false;
+    }
+    pthread_mutex_unlock(&g_lock);
+}
 
 // ------------------------------------------------------------------ allocator
 
