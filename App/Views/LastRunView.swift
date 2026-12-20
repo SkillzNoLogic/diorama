@@ -53,7 +53,7 @@ struct LastRunSection: View {
         case nil: "play.circle"
         case .exited, .endedByUser: "checkmark.circle"
         case .appClosed, .killedInBackground: "moon.zzz"
-        case .exitedWithError, .stopped, .launchFailed: "exclamationmark.triangle"
+        case .exitedWithError, .crashed, .stopped, .launchFailed: "exclamationmark.triangle"
         }
     }
 
@@ -62,7 +62,7 @@ struct LastRunSection: View {
         case nil: .accentColor
         case .exited, .endedByUser: .green
         case .appClosed, .killedInBackground: .secondary
-        case .exitedWithError, .stopped, .launchFailed: .orange
+        case .exitedWithError, .crashed, .stopped, .launchFailed: .orange
         }
     }
 

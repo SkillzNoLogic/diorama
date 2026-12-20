@@ -7,6 +7,7 @@ struct RunRecord: Codable, Identifiable, Hashable {
     enum Outcome: String, Codable {
         case exited               // exit() ran: the Windows program ended
         case exitedWithError      // exit() ran, and the log ends with a Wine error
+        case crashed              // Windows ended the process abnormally (seen: status in `detail`)
         case endedByUser          // "End session" on the desktop
         case appClosed            // iOS told the app it was being terminated (swiped away)
         case killedInBackground   // gone while in the background, no notice
@@ -59,6 +60,7 @@ struct RunRecord: Codable, Identifiable, Hashable {
         case nil: "Running"
         case .exited: "Ended normally"
         case .exitedWithError: "Ended with an error"
+        case .crashed: "Crashed"
         case .endedByUser: "Ended by you"
         case .appClosed: "WiniOS was closed"
         case .killedInBackground: "Closed by iOS in the background"
@@ -72,6 +74,7 @@ struct RunRecord: Codable, Identifiable, Hashable {
         case nil: "The program is running in this session."
         case .exited: "The Windows program exited."
         case .exitedWithError: "The Windows program exited after Wine reported an error."
+        case .crashed: "Windows stopped the program because of an error the program didn't handle."
         case .endedByUser: "You ended the session from the desktop."
         case .appClosed: "WiniOS was closed while the program was running."
         case .killedInBackground: "iOS ended WiniOS while it was in the background. Windows programs only run while WiniOS is in front."
@@ -123,9 +126,48 @@ enum EndScreenPolicy {
         requested || launchArguments.contains(stayArgument)
     }
 
-    static func title(programName: String?) -> String {
+    /// The end screen's title: "closed" when the program ended by itself, "stopped" when
+    /// Windows ended it (a crash).
+    static func title(programName: String?, crashed: Bool = false) -> String {
         let name = programName?.trimmingCharacters(in: .whitespaces) ?? ""
-        return (name.isEmpty ? "The Windows program" : name) + " closed"
+        return (name.isEmpty ? "The Windows program" : name) + (crashed ? " stopped" : " closed")
+    }
+}
+
+/// An abnormal end of the Windows process: its NTSTATUS in words (the launcher reports it,
+/// wi_wine_ended_abnormally).
+enum ProgramCrash {
+    /// `0xc0000005`.
+    static func code(_ status: UInt32) -> String { String(format: "0x%08x", status) }
+
+    /// One sentence for a person.
+    static func reason(status: UInt32) -> String {
+        switch status {
+        case 0xC000_0005: "It tried to use memory it does not own (access violation)."
+        case 0xC000_00FD: "It ran out of stack space (stack overflow)."
+        case 0xC000_0094: "It divided by zero."
+        case 0xC000_001D: "It ran an instruction this processor doesn't have (illegal instruction)."
+        case 0xC000_0409: "The program ended itself after detecting a fault."
+        case 0x4000_0015, 3: "The program called abort."
+        default: "Windows error \(code(status))."
+        }
+    }
+
+    /// What the last-run record keeps: the reason, the code, and Wine's own error line if
+    /// the log has one.
+    static func detail(status: UInt32, logErrorLine: String?) -> String {
+        let known = !reason(status: status).hasPrefix("Windows error")
+        let first = known ? "\(reason(status: status)) (\(code(status)))" : reason(status: status)
+        return [first, logErrorLine].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: "\n")
+    }
+
+    /// Text of the `exit` event of an abnormal end, and back.
+    static func eventText(status: UInt32) -> String { "abnormal \(code(status))" }
+
+    static func status(fromEventText text: String) -> UInt32? {
+        let parts = text.split(separator: " ")
+        guard parts.count == 2, parts[0] == "abnormal", parts[1].hasPrefix("0x") else { return nil }
+        return UInt32(parts[1].dropFirst(2), radix: 16)
     }
 }
 
@@ -154,6 +196,9 @@ enum RunResolver {
             r.detail = failure.text.isEmpty ? nil : failure.text
         } else if has(.userEnd) {
             r.outcome = .endedByUser
+        } else if let status = events.lazy.filter({ $0.name == .exit }).compactMap({ ProgramCrash.status(fromEventText: $0.text) }).last {
+            r.outcome = .crashed
+            r.detail = ProgramCrash.detail(status: status, logErrorLine: errorLine(inLogTail: logTail))
         } else if has(.exit) {
             if let line = errorLine(inLogTail: logTail) {
                 r.outcome = .exitedWithError

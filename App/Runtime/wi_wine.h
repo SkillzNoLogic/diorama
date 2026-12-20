@@ -60,6 +60,10 @@ bool wi_wine_runtime_present(void);
 /// false, or set no callback, and the app terminates at once as before. Also called when the
 /// Windows process was ended abnormally (a crash, TerminateProcess); the log then holds the reason.
 void wi_wine_set_ended_callback(bool (*callback)(void));
+/// Valid from inside the ended callback on: true if Windows ended the process abnormally, with
+/// its NTSTATUS in *status (0xC0000005 = access violation, ...); false if the program ended by
+/// itself (exit code not known).
+bool wi_wine_ended_abnormally(unsigned int *status);
 /// Ends the app after the Windows process has ended.
 void wi_wine_quit(void);
 /// True if the bundle has signed code for Wine's PE modules (scripts/stage-all.sh),

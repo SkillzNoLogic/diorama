@@ -36,12 +36,14 @@ enum UIHook {
         let mode = show.split(separator: ":").dropFirst().first.flatMap { ScreenMode(text: String($0)) } ?? .fit
         afterFirstTransition {
             WineSession.shared.debugPresentRunningDesktop(screen: mode)
-            if ProcessInfo.processInfo.arguments.contains("-ui-ended") {
+            let crash = ProcessInfo.processInfo.arguments.first { $0.hasPrefix("-ui-ended=0x") }
+                .flatMap { UInt32($0.dropFirst("-ui-ended=0x".count), radix: 16) }       // -ui-ended=0xc0000005: as a crash
+            if crash != nil || ProcessInfo.processInfo.arguments.contains("-ui-ended") {
                 // The end screen, as if the program had closed: what it looks like and that
                 // the desktop no longer gets touches.
                 DispatchQueue.main.asyncAfter(deadline: .now() + 3.0) {
                     MainActor.assumeIsolated {
-                        WineSession.shared.programEnded()
+                        WineSession.shared.programEnded(crashStatus: crash)
                         DispatchQueue.main.asyncAfter(deadline: .now() + 0.7) { MainActor.assumeIsolated { logEndScreenHits() } }
                     }
                 }

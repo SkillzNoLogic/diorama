@@ -174,7 +174,12 @@ enum RunHook {
             let state = onMain { WineSession.shared.state }
             if case .failed(let message) = state { log("RESULT run: launch failed: \(message)"); return }
             if state == .ended {
-                log(String(format: "RESULT run: the program ended after %.0f s; the end screen is up (-run-stay)", Date().timeIntervalSince(start)))
+                let seconds = String(format: "%.0f", Date().timeIntervalSince(start))
+                if let status = onMain({ WineSession.shared.endCrashStatus }) {
+                    log("RESULT run: the program crashed after \(seconds) s (\(ProgramCrash.code(status))); the end screen is up (-run-stay)")
+                } else {
+                    log("RESULT run: the program ended after \(seconds) s; the end screen is up (-run-stay)")
+                }
                 return
             }
             if state == .running, !announced {

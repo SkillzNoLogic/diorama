@@ -69,6 +69,8 @@ final class WineSession {
     var softwareKeyboardShown = false
     /// With `.ended`: the error line of the log, if the program didn't just close.
     private(set) var endNote: String?
+    /// With `.ended`: the NTSTATUS if Windows ended the program abnormally (a crash).
+    private(set) var endCrashStatus: UInt32?
 
     var canStart: Bool { state == .idle }
     /// A program was started in this process (running, or its launch failed half way):
@@ -203,15 +205,19 @@ final class WineSession {
     /// The Windows program closed and the app stays up (EndOfProgram in RunCoordinator.swift
     /// decided that on the Wine thread that called exit()). From here on there is the end
     /// screen and its one button: Wine can't start again in this process.
-    func programEnded() {
+    func programEnded(crashStatus: UInt32? = nil) {
         guard state == .running || state == .starting else { return }
-        let record = RunTracker.programEnded()       // the run is on record as finished from now on
-        endNote = record?.outcome == .exitedWithError ? record?.detail : nil
+        RunTracker.programEnded()                    // the run is on record as finished (or crashed) from now on
+        let log = String(cString: wi_wine_log_path())
+        endNote = log.isEmpty ? nil
+            : RunResolver.errorLine(inLogTail: RunResolver.tail(of: URL(fileURLWithPath: log), maxBytes: 32 * 1024))
+        endCrashStatus = crashStatus
         state = .ended
         // The keyboard goes down: the desktop view takes the focus back.
         NotificationCenter.default.post(name: WineDesktopUIView.refocus, object: nil)
         isPresented = true                           // also when the desktop was hidden
-        DiagnosticReport.log("desktop: program ended, end screen shown")
+        DiagnosticReport.log(crashStatus.map { "desktop: program ended abnormally (\(ProgramCrash.code($0))), end screen shown" }
+                             ?? "desktop: program ended, end screen shown")
     }
 
     /// The end screen's button.

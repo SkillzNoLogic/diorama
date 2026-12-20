@@ -58,8 +58,12 @@ struct DesktopScreen: View {
             ZStack {
                 Color.black.opacity(0.55).ignoresSafeArea()
                 VStack(spacing: 14) {
-                    Text(verbatim: EndScreenPolicy.title(programName: session.request?.title))
+                    Text(verbatim: EndScreenPolicy.title(programName: session.request?.title, crashed: session.endCrashStatus != nil))
                         .font(.title3.weight(.semibold)).multilineTextAlignment(.center)
+                    if let status = session.endCrashStatus {
+                        Text(verbatim: ProgramCrash.reason(status: status))
+                            .font(.subheadline).multilineTextAlignment(.center)
+                    }
                     Text("WiniOS has to restart before it can run another program.")
                         .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     if let note = session.endNote {

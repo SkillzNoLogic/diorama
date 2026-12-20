@@ -123,11 +123,18 @@ nonisolated(unsafe) private var staysUpAfterEnd = false
 /// inside exit(), when the Windows process ended normally. true keeps the app alive (that
 /// thread never returns). Nothing here may wait or touch the UI.
 private func wineProgramEnded() -> Bool {
-    guard staysUpAfterEnd else { return false }      // as before: the process ends, RunTracker's exit handler notes it
+    var status: UInt32 = 0
+    let crashed = wi_wine_ended_abnormally(&status)
+    // A crash is noted with its status whether the app stays or not (no exit handler runs
+    // after one), so the record says what happened instead of "stopped unexpectedly".
+    if crashed { appendRunEvent(.exit, ProgramCrash.eventText(status: status)) }
+    guard staysUpAfterEnd else { return false }      // as before: the process ends, RunTracker's exit handler notes a normal end
     // The exit handlers after this one never run when the app stays: note the end here, so
     // the run counts as finished even if the app is swiped away from the end screen.
-    appendRunEvent(.exit)
-    DispatchQueue.main.async { MainActor.assumeIsolated { WineSession.shared.programEnded() } }
+    if !crashed { appendRunEvent(.exit) }
+    DispatchQueue.main.async {
+        MainActor.assumeIsolated { WineSession.shared.programEnded(crashStatus: crashed ? status : nil) }
+    }
     return true
 }
 
@@ -216,8 +223,9 @@ enum RunTracker {
         if !events.contains(where: { $0.name == .exit }) { events.append(RunEvent(name: .exit, time: Date(), text: "")) }
         let tail = store.logURL(for: record).map { RunResolver.tail(of: $0, maxBytes: 32 * 1024) } ?? ""
         var resolved = RunResolver.resolve(record, events: events, logTail: tail)
-        // The end screen says that it closed; an error is worth showing again at the next start.
-        resolved.seen = resolved.outcome == .exited
+        // The end screen says that it closed or why it stopped; a Wine error behind a normal
+        // exit is worth showing again at the next start.
+        resolved.seen = resolved.outcome != .exitedWithError
         store.setLastRun(resolved)
         current = nil
         if runEventsFD >= 0 { close(runEventsFD); runEventsFD = -1 }

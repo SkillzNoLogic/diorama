@@ -1,0 +1,13 @@
+# Wine's own programs staged with --apps: native ARM64 code that ships signed in the bundle, so
+# they run at full speed with no JIT. Everything they import is already in apps.txt
+# (check: scripts/dll-closure.py build/wine-ios/programs/<name>/aarch64-windows/<name>.exe).
+clock.exe
+control.exe
+notepad.exe
+regedit.exe
+taskmgr.exe
+winecfg.exe
+winefile.exe
+winemine.exe
+winver.exe
+wordpad.exe

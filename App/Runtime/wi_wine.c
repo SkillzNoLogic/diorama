@@ -272,6 +272,13 @@ int wi_wine_prepare_prefix(const char *prefix_dir, const char *exe_src, const ch
 
 // ---- logging / exit ------------------------------------------------------------------------
 static bool (*g_ended_callback)(void);
+static bool g_ended_abnormally;
+static unsigned int g_ended_status;
+
+bool wi_wine_ended_abnormally(unsigned int *status) {
+    if (status) *status = g_ended_status;
+    return g_ended_abnormally;
+}
 
 void wi_wine_set_ended_callback(bool (*callback)(void)) { g_ended_callback = callback; }
 
@@ -286,6 +293,8 @@ static void h_process_terminated(unsigned int status) {
     static bool once;
     if (once) return;
     once = true;
+    g_ended_status = status;
+    g_ended_abnormally = true;
     fflush(stdout);
     fflush(stderr);
     bool stay = g_ended_callback && g_ended_callback();

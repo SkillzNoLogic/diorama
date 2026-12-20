@@ -489,6 +489,59 @@ group("end screen: policy and record") {
     check(RunResolver.resolve(atOnce, events: ran + [event(.terminate, 400)], logTail: "").duration == atOnce.duration, "a completed record is not resolved again")
 }
 
+group("end screen: crash") {
+    check(EndScreenPolicy.title(programName: "crash-x86_64", crashed: true) == "crash-x86_64 stopped"
+        && EndScreenPolicy.title(programName: nil, crashed: true) == "The Windows program stopped"
+        && EndScreenPolicy.title(programName: "notepad++", crashed: false) == "notepad++ closed", "titles")
+    check(ProgramCrash.code(0xC0000005) == "0xc0000005" && ProgramCrash.code(3) == "0x00000003", "status as text")
+    check(ProgramCrash.reason(status: 0xC0000005) == "It tried to use memory it does not own (access violation).", "access violation")
+    check(ProgramCrash.reason(status: 0xC00000FD).contains("stack overflow") && ProgramCrash.reason(status: 0xC0000094).contains("divided by zero")
+        && ProgramCrash.reason(status: 0xC000001D).contains("illegal instruction")
+        && ProgramCrash.reason(status: 0xC0000409) == "The program ended itself after detecting a fault.", "other known statuses")
+    check(ProgramCrash.reason(status: 0x40000015) == "The program called abort." && ProgramCrash.reason(status: 3) == "The program called abort.", "abort")
+    check(ProgramCrash.reason(status: 0xC0000135) == "Windows error 0xc0000135." && ProgramCrash.reason(status: 1) == "Windows error 0x00000001.", "anything else by its code")
+    check(ProgramCrash.detail(status: 0xC0000005, logErrorLine: nil) == "It tried to use memory it does not own (access violation). (0xc0000005)", "detail has the code")
+    check(ProgramCrash.detail(status: 0xC0000135, logErrorLine: nil) == "Windows error 0xc0000135.", "the code is not said twice")
+    check(ProgramCrash.detail(status: 0xC0000005, logErrorLine: "0024:err:seh:x Unhandled exception").hasSuffix("(0xc0000005)\n0024:err:seh:x Unhandled exception"), "detail keeps Wine's line")
+    for status in [0xC0000005, 0xC00000FD, 3, 0x40000015, 0xFFFFFFFF, 0] as [UInt32] {
+        check(ProgramCrash.status(fromEventText: ProgramCrash.eventText(status: status)) == status, "event text round trip \(ProgramCrash.code(status))")
+    }
+    check(ProgramCrash.status(fromEventText: "") == nil && ProgramCrash.status(fromEventText: "abnormal") == nil
+        && ProgramCrash.status(fromEventText: "abnormal c0000005") == nil && ProgramCrash.status(fromEventText: "abnormal 0xzz") == nil
+        && ProgramCrash.status(fromEventText: "normal 0x5") == nil, "other event texts are not crashes")
+
+    let start = Date(timeIntervalSince1970: 1_800_000_000)
+    var record = RunRecord(bottleID: UUID(), bottleName: "Debug", programName: "crash-x86_64", programPath: "C:\\crash-x86_64.exe")
+    record.startedAt = start
+    func event(_ name: RunEvent.Name, _ t: Double, _ text: String = "") -> RunEvent { RunEvent(name: name, time: start.addingTimeInterval(t), text: text) }
+    let crash = event(.exit, 7, ProgramCrash.eventText(status: 0xC0000005))
+    // The line survives the events file.
+    check(RunEvent.parse(crash.line).first?.text == "abnormal 0xc0000005", "the status survives the events file")
+    let ran = [event(.start, 0), event(.launched, 2), event(.alive, 5)]
+    var r = RunResolver.resolve(record, events: ran + [crash], logTail: "")
+    check(r.outcome == .crashed && r.detail == "It tried to use memory it does not own (access violation). (0xc0000005)"
+        && r.duration.map { Int($0.rounded()) } == 7, "a crash that was seen: outcome, reason, duration")
+    check(r.outcomeTitle == "Crashed" && !r.succeeded, "the bottle page says Crashed")
+    r = RunResolver.resolve(record, events: ran + [crash, event(.terminate, 30)], logTail: "")
+    check(r.outcome == .crashed, "swiped away from the end screen: still crashed")
+    r = RunResolver.resolve(record, events: ran + [crash, event(.exit, 7.1)], logTail: "")
+    check(r.outcome == .crashed, "a plain exit note after it doesn't hide the crash")
+    r = RunResolver.resolve(record, events: ran + [crash], logTail: "a\n0024:err:seh:NtRaiseException Unhandled exception code c0000005 flags 0\nb")
+    check(r.outcome == .crashed && (r.detail ?? "").contains("(0xc0000005)\n0024:err:seh") , "with Wine's line from the log")
+    r = RunResolver.resolve(record, events: ran + [event(.exit, 7)], logTail: "")
+    check(r.outcome == .exited, "a normal exit is still a normal exit")
+    r = RunResolver.resolve(record, events: ran, logTail: "")
+    check(r.outcome == .stopped, "no note at all: stopped unexpectedly, as before")
+    r = RunResolver.resolve(record, events: ran + [event(.userEnd, 6), crash], logTail: "")
+    check(r.outcome == .endedByUser, "End Session wins")
+    // The record with the new outcome is stored and read back.
+    var saved = RunResolver.resolve(record, events: ran + [crash], logTail: "")
+    saved.seen = true
+    let url = work.appendingPathComponent("crashed-run.json")
+    try saved.save(to: url)
+    check(RunRecord.load(from: url) == saved, "a crashed record is saved and loaded")
+}
+
 // MARK: on-screen keyboard (Models/KeyboardInput.swift)
 
 group("keyboard: US layout") {
