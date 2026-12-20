@@ -86,3 +86,22 @@ scripts/device-jit-test.sh $U $B --no-debugger -run-bottle=npp -run-exe='Program
 | iOS keyboard with the Esc/Tab/Ctrl/Alt/Shift bar (`notepadpp-keyboard.png`) | shows; the desktop is shrunk to fit above it (240 pt wide: too small to read, open) |
 
 Not checked by a person yet: typing on the real keyboard keys, the latching modifiers by finger.
+
+## ARM64 build (native code, needs JIT), 2026-12-21
+
+`npp.8.9.9.1.portable.arm64.zip` in bottle `npp-arm64`, Mac lldb attached. MSVC-built ARM64 code
+does two things Wine's own code never does, both now emulated in ntdll's fault handler
+(`patches/wine/apps/0006`):
+
+| What the program does | Why it faults on iOS | Now |
+|---|---|---|
+| Reads `KUSER_SHARED_DATA` at 0x7ffe0000 (the C runtime checks processor features at startup) | nothing can be mapped below 4 GB; the page lives at 0x70_7ffe_0000 | the load is done from the real page |
+| Reads the TEB through x18 (`__chkstk`, thread-local storage) | iOS gives a thread no x18: it reads as 0 and a value set by a signal handler does not stay | the access is done with the TEB as base; `mov xN, x18` followed by a load is fixed up |
+
+Result: the program starts and reaches its first dialogs (6 to 9 s under USB lldb), which say
+"Cannot load ARM64 plugin" for each plugin DLL: Notepad++'s own architecture check of the DLL
+file fails. Not solved. It is also slow under lldb (each emulated store on a mixed code and data
+page goes through the debugger). The x64 build stays the one to use.
+
+Crash tests (`tests/pe-crash`, null and seh, ARM64 and x64, no debugger) were re-run after this
+change and behave as before.

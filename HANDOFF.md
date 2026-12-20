@@ -22,6 +22,14 @@ team for dev). Repo: https://github.com/SkillzNoLogic/winios (private, branch `m
   `winios/apps` (= `winios/m3` + `patches/wine/apps`). Device numbers: `docs/perf/results.md`
   (dynarec 46 % of native, interpreter 5 %; JIT cache starts at 8 MB and grows).
   IPA for Sideloadly: 76 MB.
+- **Usable by hand (2026-12-21):** bottle runs use the screen's own pixels with Windows scaling at
+  200 % (`WineSession.displayPlan`, `WINIOS_DPI`); an on-screen keyboard with an
+  Esc/Tab/Ctrl/Alt/Shift/arrows bar (`App/Views/DesktopKeyboard.swift`, text arrives as WM_CHAR);
+  with the keyboard up the desktop slides instead of shrinking; `D:` is the app's Documents
+  folder (the WiniOS folder in the Files app). All verified from the Mac with the debug hooks
+  (`-wine-type=`, `-wine-chord=`, `-wine-keyboard=`), none yet by a person's fingers.
+  Native ARM64 programs built with MSVC now start under JIT (x18 and KUSER emulation), but
+  Notepad++ ARM64 rejects its plugins and is slow under lldb: `docs/apps/notepadpp.md`.
 
 ## Read in this order
 1. `docs/ROADMAP.md`: milestones and status
@@ -119,6 +127,10 @@ first in PATH (scripts handle it). The current `vendor/` checkouts already have 
 - box64ec fault paths (self-modifying code, KUSER fallback, alignment) are untested on device.
 - JIT cache: 8 MB primed before start (0.36 s over USB lldb, `pair` mode), grows in 8 MB chunks to
   256 MB; every grow stops all threads for 0.2 to 0.4 s. Box64 has no eviction when the cache is full.
+- `-wine-chord=` takes `pgdn@8` or `ctrl+s@8`; a made-up modifier such as `none+` makes the whole
+  item be ignored without a message.
+- When the Windows program exits, the iOS app exits with it (one Windows process per app run); the
+  next start shows the result on the bottle's page.
 - An existing bottle keeps what its prefix had when it was created; only `box64ec.dll` is refreshed
   from the bundle at every launch. A changed prefix template does not reach old bottles.
 - Bottle "Windows version" setting is not applied to the registry (template says Windows 10).

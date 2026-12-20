@@ -74,6 +74,11 @@ Remaining ideas:
   `ldr/str [x18, #imm]` is easy. Replace each with a branch to a stub that loads the TEB and
   does the access. Cost: a code scan per module, and a few cycles per TEB access. Effort M.
   Low priority, since few ARM64 Windows apps exist and all x64 apps work anyway.
+- **Done 2026-12-21, the simple way:** the fault handler emulates loads and stores through x18
+  (`patches/wine/apps/0006`, `winios_emulate_teb_access`). Measured: a value written to x18 by a
+  signal handler does not survive the return, so "put it back and retry" cannot work. Notepad++
+  ARM64 needs under 1024 of these to reach its first window. If a program turns out to do
+  millions (thread-local variables in a hot loop), the rewrite above is the fix.
 - Keep a debug build that fills x18 with a poison value (e.g. `0xdead…`) whenever we enter
   Windows code, so any leftover x18 use crashes loudly instead of silently reading address 0.
 
@@ -88,6 +93,9 @@ Remaining ideas:
     instruction, emulate it against the relocated page, and skip it. Slow, but rare after the
     rewrite above. Needs the debugger detached (signals).
 - Keep the relocated page updated (time fields) from a host thread, the way Wine already does.
+- **Native ARM64 apps read it directly too** (MSVC's C runtime, `ldrb w16, [x16, #0x296]` with
+  x16 = 0x7ffe0000). Done 2026-12-21 with the fault-handler fallback
+  (`winios_emulate_shared_data_load`).
 
 ## 4. No memory below 4 GB → 32-bit x86 apps
 
@@ -157,7 +165,29 @@ Remaining ideas:
 
 ---
 
+- **Keep expected faults away from the debugger** (idea, 2026-12-21): a thread-level Mach
+  exception port is asked before the task-level one the debugger holds. Handling
+  EXC_BAD_ACCESS on our own port, in-process, would take the debugger round trip (about 1 ms
+  over USB) out of every guard-page hit, store emulation, x18 and KUSER access while JIT is on.
+  Other iOS emulators do this for their memory tricks. Effort M; biggest win for native ARM64
+  programs and for 4 KB-aligned images under JIT.
+
 ## 10. Performance
+
+Measured on the device 2026-12-20/21 (`docs/perf/results.md`): dynarec 46 % of native, interpreter
+about 1 % on CPU-bound code but 71 % on windowed work, because drawing and messages run in Wine's
+native code. What follows from that:
+- **The interpreter is the default experience** (no StikDebug, no Mac). `-O3` + ThinLTO gave +19 %.
+  Next steps in order of cost: profile-guided optimisation of the interpreter loop (needs a
+  profile run on the device or the Mac host build); caching decoded instructions per block
+  (a "threaded" interpreter: decode once, then run a list of handler pointers and operands,
+  which needs no executable memory); making sure hot helpers a program statically links
+  (memcpy, strlen, its own zlib) are recognised and replaced by native ones.
+- **Callbacks are expensive under the dynarec** (`sort_qsort` 10 % of native against 84 % for the
+  inlined sort): each call from native code back into x86-64 code enters the emulator.
+  A cheaper re-entry path for short callbacks would help qsort, EnumWindows, window procedures.
+- **API call floor**: 11 ns per call from x86-64 into ARM64EC code and back (`gettickcount`).
+- A JIT cache grow stops every thread for 0.2 to 0.4 s over USB lldb; unknown with StikDebug.
 
 ### CPU translation (Box64 dynarec)
 - **Memory ordering**: x86 is TSO, ARM is weakly ordered. Rosetta flips Apple CPUs into a

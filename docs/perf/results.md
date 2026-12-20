@@ -116,3 +116,19 @@ Drawing, text and window messages run in Wine's own ARM64 code, so they barely d
 program's x86-64 code is executed: 96 % of native with the dynarec, 71 % interpreted. This is why
 Notepad++ and PuTTY feel usable with no JIT at all, and why only a program's own computation
 (parsing, compression, game logic) needs the dynarec.
+
+## Screen size and Windows scaling (2026-12-21)
+
+Bottle runs in the "fit" modes now use the screen's own pixels (1206 x 2334 upright, 2250 x 960 in
+landscape on this phone) with Windows scaling at 200 % (`WINIOS_DPI=192`, `WineSession.displayPlan`).
+Before, the choice was a 402-pixel-wide desktop (too narrow for desktop programs) or an 804-pixel
+one at 96 DPI (text 6 pt high). Programs without DPI support are scaled 2x by Wine; taps still land
+on the right pixel (checked with `wingui`).
+
+| Check (Notepad++ x64, no debugger, 1206 x 2334 at 200 %) | Result |
+|---|---|
+| First window after the display driver starts | 0.40 to 0.44 s (same as at 804 x 1556) |
+| Copying a changed frame into the front buffer | about 0.1 ms per present |
+| 60 Page Down keys at 20 per second through a 2 MB C file with syntax colouring | 67 presents in the 3 s: every page is drawn, no backlog |
+
+So the larger desktop costs nothing noticeable for this kind of program, even interpreted.
