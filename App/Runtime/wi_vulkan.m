@@ -8,6 +8,7 @@
 #include <os/lock.h>
 #include <pthread.h>
 #include <stdlib.h>
+#include <string.h>
 #include <sys/time.h>
 
 #if !__has_feature(objc_arc)
@@ -42,6 +43,53 @@ static int readback_every(void) {
         g_readback_every = n > 0 ? n : 0;
     }
     return g_readback_every;
+}
+
+// ---- frame-pacing switches (environment, read once; docs/m4/frame-pacing.md) ---------------
+// Unset = the behaviour before these switches existed.
+//   WINIOS_VK_DRAWABLES=3     the layer's maximumDrawableCount is at least this (MoltenVK asks for
+//                             its swapchain's image count; wined3d makes 2-image swapchains for one
+//                             back buffer). Only raises: with fewer drawables than images MoltenVK
+//                             would wait for a drawable that one of its own images still holds.
+//   WINIOS_VK_FLUSH=all|setters   all (default): [CATransaction flush] in every nextDrawable and in
+//                             the setters; setters: only in the setters
+static unsigned g_cfg_drawables;
+static bool g_cfg_flush_drawable = true;
+static double g_display_hz = 60;                         // wi_vulkan_set_display_rate
+
+static void read_config(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        const char *env = getenv("WINIOS_VK_DRAWABLES");
+        int n = env ? atoi(env) : 0;
+        if (n >= 2 && n <= 3) g_cfg_drawables = (unsigned)n;
+        env = getenv("WINIOS_VK_FLUSH");
+        if (env && !strcmp(env, "setters")) g_cfg_flush_drawable = false;
+        if (g_cfg_drawables || !g_cfg_flush_drawable)
+            wi_wine_log("vulkan: pacing switches: drawables at least %u, flush in nextDrawable %s",
+                        g_cfg_drawables ? g_cfg_drawables : 2, g_cfg_flush_drawable ? "on" : "off");
+    });
+}
+
+// Frame-time statistics of one surface, logged every 60 presents ("vulkan: surface N pacing ...").
+// Intervals are counted in refresh periods of the screen (g_display_hz, its highest rate): index 0
+// = under half a period, 1..PACING_MAX-1 = that many periods (rounded), PACING_MAX = that or more.
+#define PACING_MAX 8
+struct pacing {
+    unsigned present_hist[PACING_MAX + 1], presents;        // present-to-present intervals (program's presents)
+    double present_sum, present_max, last_present;
+    unsigned shown_hist[PACING_MAX + 1], shown, not_shown;  // intervals between frames reaching the screen
+    double shown_sum, shown_max, last_shown, latency_sum, latency_max;
+    unsigned latency_n;
+    unsigned waits, long_waits;                // [super nextDrawable]
+    double wait_sum, wait_max;
+    double flush_sum, flush_max;               // [CATransaction flush] in nextDrawable
+};
+
+static int pacing_bucket(double dt) {
+    double v = dt * g_display_hz;
+    int i = (int)(v + 0.5);
+    return i < 0 ? 0 : i > PACING_MAX ? PACING_MAX : i;
 }
 
 // ---- debug read-back of presented frames --------------------------------------------------
@@ -125,6 +173,9 @@ static void read_back(id<MTLTexture> tex, unsigned sid, unsigned long frame) {
     // rendering thread
     unsigned long wi_frames, wi_drawables, wi_fps_frames;
     double wi_created, wi_fps_time;
+    // under g_lock (nextDrawable, presents and presented handlers may run on different threads)
+    struct pacing wi_pacing;
+    NSUInteger wi_mvk_drawables;               // what MoltenVK asked for
 }
 @end
 
@@ -144,13 +195,48 @@ static void read_back(id<MTLTexture> tex, unsigned sid, unsigned long frame) {
     // thread without a run loop, so Core Animation never commits those changes on its own and the
     // render server shows nothing of the drawables (measured on the phone 2026-12-21: frames were
     // presented, the screen kept the window's bitmap). Commit them here; cheap when nothing changed.
-    [CATransaction flush];
+    double t0 = CACurrentMediaTime();
+    if (g_cfg_flush_drawable) [CATransaction flush];
+    double t1 = CACurrentMediaTime();
     id<CAMetalDrawable> drawable = [super nextDrawable];
+    double t2 = CACurrentMediaTime();
+    os_unfair_lock_lock(&g_lock);
+    struct pacing *p = &wi_pacing;
+    p->flush_sum += t1 - t0;
+    if (t1 - t0 > p->flush_max) p->flush_max = t1 - t0;
+    p->waits++;
+    p->wait_sum += t2 - t1;
+    if (t2 - t1 > p->wait_max) p->wait_max = t2 - t1;
+    if (t2 - t1 > 0.004) p->long_waits++;
+    if (drawable) g_stats.drawables++;
+    os_unfair_lock_unlock(&g_lock);
     if (!drawable) return nil;
     unsigned long n = ++wi_drawables;
-    os_unfair_lock_lock(&g_lock);
-    g_stats.drawables++;
-    os_unfair_lock_unlock(&g_lock);
+    // When the frame reached the screen (presentedTime, same clock as CACurrentMediaTime; 0 if it
+    // never did): on-screen intervals and latency from nextDrawable to the screen.
+    __weak WIMetalLayer *weak = self;
+    [drawable addPresentedHandler:^(id<MTLDrawable> presented) {
+        WIMetalLayer *layer = weak;
+        if (!layer) return;
+        double shown = presented.presentedTime;
+        os_unfair_lock_lock(&g_lock);
+        struct pacing *q = &layer->wi_pacing;
+        if (shown <= 0) q->not_shown++;
+        else {
+            if (q->last_shown > 0 && shown > q->last_shown) {
+                double dt = shown - q->last_shown;
+                q->shown_hist[pacing_bucket(dt)]++;
+                q->shown++;
+                q->shown_sum += dt;
+                if (dt > q->shown_max) q->shown_max = dt;
+            }
+            if (shown > q->last_shown) q->last_shown = shown;
+            q->latency_n++;
+            q->latency_sum += shown - t2;
+            if (shown - t2 > q->latency_max) q->latency_max = shown - t2;
+        }
+        os_unfair_lock_unlock(&g_lock);
+    }];
     int every = readback_every();
     if (every && n % (unsigned long)every == 0) {
         static dispatch_queue_t queue;
@@ -193,7 +279,19 @@ static void read_back(id<MTLTexture> tex, unsigned sid, unsigned long frame) {
 - (void)setDevice:(id<MTLDevice>)device { [super setDevice:device]; [CATransaction flush]; }
 - (void)setPixelFormat:(MTLPixelFormat)pixelFormat { [super setPixelFormat:pixelFormat]; [CATransaction flush]; }
 - (void)setDrawableSize:(CGSize)drawableSize { [super setDrawableSize:drawableSize]; [CATransaction flush]; }
-- (void)setMaximumDrawableCount:(NSUInteger)count { [super setMaximumDrawableCount:count]; [CATransaction flush]; }
+// WINIOS_VK_DRAWABLES raises MoltenVK's count (its swapchain's image count). MoltenVK takes a
+// drawable for an image only when it renders to it and lets go of it when the image is acquired
+// again, so the layer may have more drawables than the swapchain has images (not fewer: an image
+// keeps its drawable until it is acquired again).
+- (void)setMaximumDrawableCount:(NSUInteger)count {
+    read_config();
+    NSUInteger use = g_cfg_drawables > count ? g_cfg_drawables : count;
+    wi_mvk_drawables = count;
+    [super setMaximumDrawableCount:use];
+    [CATransaction flush];
+    wi_wine_log("vulkan: surface %u maximumDrawableCount %lu%s", wi_id, (unsigned long)use,
+                use != count ? " (WINIOS_VK_DRAWABLES; MoltenVK asked for fewer)" : "");
+}
 - (void)setColorspace:(CGColorSpaceRef)colorspace { [super setColorspace:colorspace]; [CATransaction flush]; }
 - (void)setPresentsWithTransaction:(BOOL)value { [super setPresentsWithTransaction:value]; [CATransaction flush]; }
 - (void)setContentsScale:(CGFloat)scale { [super setContentsScale:scale]; [CATransaction flush]; }
@@ -204,6 +302,7 @@ static void read_back(id<MTLTexture> tex, unsigned sid, unsigned long frame) {
 // ---- host functions (Wine threads, win32u's surface lock held) ----------------------------
 // Wine threads have no autorelease pool: every function here drains its own.
 void *wi_vulkan_surface_create(unsigned long long hwnd) { @autoreleasepool {
+    read_config();
     WIMetalLayer *layer = [[WIMetalLayer alloc] init];
     if (!layer) return NULL;
     [CATransaction begin];
@@ -252,13 +351,59 @@ void wi_vulkan_surface_update(void *handle, int left, int top, int right, int bo
                            bottom - top, visible ? "" : " (hidden)");
 }}
 
+// "2v:57 3v:3": how many intervals lasted that many refresh periods (non-zero ones only; 0v = under
+// half a period, 8+v = 8 or more).
+static void format_hist(char *buf, size_t size, const unsigned *hist) {
+    size_t len = 0;
+    buf[0] = 0;
+    for (int i = 0; i <= PACING_MAX && len < size; i++) {
+        if (!hist[i]) continue;
+        len += snprintf(buf + len, size - len, "%s%d%sv:%u", len ? " " : "", i, i == PACING_MAX ? "+" : "", hist[i]);
+    }
+    if (!len) snprintf(buf, size, "-");
+}
+
+static void log_pacing(WIMetalLayer *layer, const struct pacing *p) {
+    double ms = 1000;
+    char presents[128], shown[128];
+    format_hist(presents, sizeof(presents), p->present_hist);
+    format_hist(shown, sizeof(shown), p->shown_hist);
+    wi_wine_log("vulkan: surface %u pacing (periods of %.0f Hz): presents %s (mean %.1f max %.1f ms); shown %s "
+                "(mean %.1f max %.1f ms, %u not shown, latency mean %.1f max %.1f ms); nextDrawable mean %.2f max %.2f ms, "
+                "%u over 4 ms; flush mean %.2f max %.2f ms; drawables %lu (MoltenVK %lu)",
+                layer->wi_id, g_display_hz, presents, p->presents ? p->present_sum / p->presents * ms : 0,
+                p->present_max * ms, shown, p->shown ? p->shown_sum / p->shown * ms : 0, p->shown_max * ms, p->not_shown,
+                p->latency_n ? p->latency_sum / p->latency_n * ms : 0, p->latency_max * ms,
+                p->waits ? p->wait_sum / p->waits * ms : 0, p->wait_max * ms, p->long_waits,
+                p->waits ? p->flush_sum / p->waits * ms : 0, p->flush_max * ms,
+                (unsigned long)layer.maximumDrawableCount, (unsigned long)layer->wi_mvk_drawables);
+}
+
 void wi_vulkan_surface_presented(void *handle) { @autoreleasepool {
     WIMetalLayer *layer = (__bridge WIMetalLayer *)handle;
-    double t = now();
+    double t = now(), mt = CACurrentMediaTime();
     unsigned long n = ++layer->wi_frames;
+    struct pacing snap;
+    bool report = n % 60 == 0;
     os_unfair_lock_lock(&g_lock);
     g_stats.frames++;
     if (!layer->wi_has_frame) { layer->wi_has_frame = true; layer->wi_dirty = true; }
+    struct pacing *p = &layer->wi_pacing;
+    if (p->last_present > 0) {
+        double dt = mt - p->last_present;
+        p->present_hist[pacing_bucket(dt)]++;
+        p->presents++;
+        p->present_sum += dt;
+        if (dt > p->present_max) p->present_max = dt;
+    }
+    p->last_present = mt;
+    if (report) {
+        snap = *p;
+        double last_present = p->last_present, last_shown = p->last_shown;
+        memset(p, 0, sizeof(*p));
+        p->last_present = last_present;
+        p->last_shown = last_shown;
+    }
     os_unfair_lock_unlock(&g_lock);
     if (n == 1) {
         CGSize size = layer.drawableSize;
@@ -274,6 +419,7 @@ void wi_vulkan_surface_presented(void *handle) { @autoreleasepool {
         layer->wi_fps_time = t;
         layer->wi_fps_frames = n;
     }
+    if (report) log_pacing(layer, &snap);
 }}
 
 void wi_vulkan_surface_destroy(void *handle) { @autoreleasepool {
@@ -361,6 +507,13 @@ void wi_vulkan_sync(void) {
     }
     [CATransaction commit];
     free(changes);
+}
+
+void wi_vulkan_set_display_rate(double hz) {
+    if (hz >= 1 && hz != g_display_hz) {
+        g_display_hz = hz;
+        wi_wine_log("vulkan: host: screen refreshes up to %.0f Hz (pacing intervals are counted in its periods)", hz);
+    }
 }
 
 void wi_vulkan_set_paused(bool paused) {

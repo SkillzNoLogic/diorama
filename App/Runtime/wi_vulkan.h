@@ -20,7 +20,14 @@
 // Debug: WINIOS_VK_READBACK=N (environment, e.g. -wine-env=WINIOS_VK_READBACK=60) reads back
 // every Nth presented frame of each surface and logs a checksum of its pixels:
 //   "vulkan: surface 1 readback frame 120 640x480 bgra8 crc 0x1234abcd mean b,g,r 12,200,40 lit 37.5%"
-// Frame counters are always logged ("vulkan: surface 1 frame 60, 59.9 fps, drawable 640x480").
+// Frame counters are always logged ("vulkan: surface 1 frame 60, 59.9 fps, drawable 640x480"),
+// followed by a frame-pacing line: present-to-present and on-screen intervals counted in refresh
+// periods, latency to the screen, time blocked in nextDrawable and in [CATransaction flush].
+// Frame-pacing switches (docs/m4/frame-pacing.md; unset = default behaviour):
+//   WINIOS_VK_DRAWABLES=3          the layer's maximumDrawableCount at least 3 (MoltenVK sets the
+//                                  swapchain's image count: 2 for wined3d with one back buffer)
+//   WINIOS_VK_FLUSH=all|setters    flush Core Animation in every nextDrawable (all, default) or
+//                                  only when MoltenVK changes a layer property (setters)
 
 #include <stdbool.h>
 
@@ -42,6 +49,9 @@ void wi_vulkan_attach(void *container);
 void wi_vulkan_note(const char *text);
 /// Applies what the Wine side changed since the last call. Call once per display frame.
 void wi_vulkan_sync(void);
+/// The screen's highest refresh rate (UIScreen.maximumFramesPerSecond): the unit of the pacing
+/// line's intervals. Default 60.
+void wi_vulkan_set_display_rate(double hz);
 /// true: hold rendering threads at their next drawable (app inactive / in the background).
 void wi_vulkan_set_paused(bool paused);
 

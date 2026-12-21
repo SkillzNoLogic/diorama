@@ -1,0 +1,75 @@
+From 866b0df4df691c10a7a37127f56861b23bb78d20 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 23:30:16 +1100
+Subject: [PATCH] WINIOS: wined3d: Optional minimum Vulkan swapchain image
+ count (VkSwapchainImages).
+
+WINE_D3D_CONFIG=VkSwapchainImages=3 (or the Direct3D registry value) makes the Vulkan
+swapchain at least that big, whatever the program's back buffer count. A D3D9 program with
+one back buffer gets a 2-image swapchain (MoltenVK's minimum), and MoltenVK gives its
+CAMetalLayer as many drawables as images. Where the compositor needs about two refresh
+periods to let go of the previous drawable (iOS), every present then waits for the one
+before it to be on screen: Crispy Doom (35 Hz tick) presents at exactly 30 fps on a
+60 Hz screen. Unset: as before. docs/m4/frame-pacing.md in the WiniOS tree.
+---
+ dlls/wined3d/swapchain.c       | 7 +++++++
+ dlls/wined3d/wined3d_main.c    | 5 +++++
+ dlls/wined3d/wined3d_private.h | 1 +
+ 3 files changed, 13 insertions(+)
+
+diff --git a/dlls/wined3d/swapchain.c b/dlls/wined3d/swapchain.c
+index 4867cb0..ab65eb5 100644
+--- a/dlls/wined3d/swapchain.c
++++ b/dlls/wined3d/swapchain.c
+@@ -970,6 +970,11 @@ static HRESULT wined3d_swapchain_vk_create_vulkan_swapchain(struct wined3d_swapc
+     }
+ 
+     image_count = desc->backbuffer_count;
++    /* More images than back buffers let presentation run ahead of the display: with two, every
++     * frame waits until the previous one is on the screen, which can halve the frame rate where
++     * compositing adds a frame of latency (MoltenVK on iOS). */
++    if (wined3d_settings.vk_swapchain_images > image_count)
++        image_count = wined3d_settings.vk_swapchain_images;
+     if (image_count < surface_caps.minImageCount)
+         image_count = surface_caps.minImageCount;
+     else if (surface_caps.maxImageCount && image_count > surface_caps.maxImageCount)
+@@ -978,6 +983,8 @@ static HRESULT wined3d_swapchain_vk_create_vulkan_swapchain(struct wined3d_swapc
+     if (image_count != desc->backbuffer_count)
+         WARN("Image count %u is not supported (%u-%u).\n", desc->backbuffer_count,
+                 surface_caps.minImageCount, surface_caps.maxImageCount);
++    TRACE("Creating a swapchain with %u images for %u back buffer(s), present mode %s.\n", image_count,
++            desc->backbuffer_count, swapchain_vk->s.swap_interval ? "fifo" : "immediate if supported");
+ 
+     GetClientRect(swapchain_vk->s.win_handle, &client_rect);
+ 
+diff --git a/dlls/wined3d/wined3d_main.c b/dlls/wined3d/wined3d_main.c
+index aaa033b..644b146 100644
+--- a/dlls/wined3d/wined3d_main.c
++++ b/dlls/wined3d/wined3d_main.c
+@@ -496,6 +496,11 @@ static BOOL wined3d_dll_init(HINSTANCE hInstDLL)
+             ERR_(winediag)("Using the HLSL-based FFP backend.\n");
+             wined3d_settings.ffp_hlsl = tmpvalue;
+         }
++        if (!get_config_key_dword(hkey, appkey, env, "VkSwapchainImages", &tmpvalue))
++        {
++            ERR_(winediag)("Asking for at least %u Vulkan swapchain images.\n", tmpvalue);
++            wined3d_settings.vk_swapchain_images = tmpvalue;
++        }
+     }
+ 
+     if (appkey) RegCloseKey( appkey );
+diff --git a/dlls/wined3d/wined3d_private.h b/dlls/wined3d/wined3d_private.h
+index 2686dcd..4a7a8bb 100644
+--- a/dlls/wined3d/wined3d_private.h
++++ b/dlls/wined3d/wined3d_private.h
+@@ -494,6 +494,7 @@ struct wined3d_settings
+     bool check_float_constants;
+     bool cb_access_map_w;
+     bool ffp_hlsl;
++    unsigned int vk_swapchain_images;
+ };
+ 
+ extern struct wined3d_settings wined3d_settings;
+-- 
+2.54.0 (Apple Git-157)
+
