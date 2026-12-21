@@ -1,0 +1,327 @@
+From f963efa531bb177f2853b56724494c677a02ebbe Mon Sep 17 00:00:00 2001
+From: WiniOS <winios@localhost>
+Date: Tue, 22 Dec 2026 01:40:41 +1100
+Subject: [PATCH 24/25] [WINIOS] Interpreter: one rarely taken check per
+ instruction
+
+Before every opcode Run() read the suspend doorbell, compared the page of
+addr with the last one it checked for ARM64EC code (CheckExec), stored
+emu->old_ip, tested the trap flag (a spilled local), and re-derived the
+REX/prefix masks from is32bits: about ten instructions and four branches
+per guest instruction, in a loop where every register counts (ARM64EC leaves
+seven callee-saved registers).
+
+Now the common path is one compare: chk_page holds the page number of addr
+for which nothing needs to be checked, and RUN_FORCE_SLOW sends the next
+instruction to the slow path, which does all of the above. The slow path is
+taken on every page change, for every instruction while TF is set, after a
+mode (is32bits) or TF change (RUN_RESYNC / RUN_SET_TF), and after a taken
+branch when the doorbell rings: STEP and STEP2 (every branch of Run), the 0F
+opcodes (Jcc rel32 is in Run0F) and the LOCK/0x66 paths poll the doorbell
+and force the slow path, so a suspension is still seen inside a one-page
+loop. The page check of a branch target that STEP/STEP2 did is the one at
+the top of the loop, which follows immediately.
+
+emu->old_ip is only written on the slow path: it is the first instruction
+of the current page, which is all STEP3 (Run0F, RunF20F) needs to compare
+pages. The address of the current instruction is R_RIP, still written after
+every instruction; the unimplemented-opcode message copies it to old_ip.
+
+The REX test uses rexhi (0xF0 in 64-bit mode, 0 in 32-bit mode, where
+0x40-0x4F are INC/DEC), kept up to date by RUN_RESYNC.
+
+Mac host, interpreter, Crispy Doom timedemo CPU cycles: -12 %
+(docs/perf/interpreter.md, "Dispatch").
+---
+ src/emu/x64run.c | 148 ++++++++++++++++++++++++++++++++---------------
+ 1 file changed, 100 insertions(+), 48 deletions(-)
+
+diff --git a/src/emu/x64run.c b/src/emu/x64run.c
+index 8af5328..9916ea0 100644
+--- a/src/emu/x64run.c
++++ b/src/emu/x64run.c
+@@ -37,6 +37,35 @@
+ 
+ #include "modrm.h"
+ 
++/* WiniOS: the per-instruction checks of Run (suspend doorbell, page change -> CheckExec,
++ * trap flag, old_ip) are one rarely taken test: chk_page holds the page number (addr>>12)
++ * the fast path is valid for, RUN_FORCE_SLOW makes the next instruction take the slow
++ * path. The slow path is taken on every page change, after a taken branch when the
++ * doorbell rings, after the mode (is32bits) or TF changes, and for every instruction
++ * while TF is set. emu->old_ip is only written there: it is then the first instruction
++ * of the current page (STEP3 in Run0F compares pages with it, which stays exact); RIP of
++ * the current instruction is R_RIP, written after every instruction. */
++#define RUN_FORCE_SLOW  (~(uintptr_t)0)
++#define RUN_RESYNC()    do { chk_page = RUN_FORCE_SLOW; } while(0)
++/* TF only sends instructions to the slow path when it changes (a 0x66 opcode sets it again) */
++#define RUN_SET_TF(v)   do { int ntf_ = (v); if(__builtin_expect(ntf_ != tf, 0)) { tf = ntf_; RUN_RESYNC(); } } while(0)
++#ifndef TEST_INTERPRETER
++#if defined(BOX64EC)
++#define RUN_POLL_DOORBELL() do { if(__builtin_expect(emu->suspend_doorbell != 0, 0)) RUN_RESYNC(); } while(0)
++#else
++#define RUN_POLL_DOORBELL() do { } while(0)
++#endif
++#ifdef DYNAREC
++/* the page check of a branch target is the one at the top of the loop */
++#undef STEP
++#undef STEP2
++#define STEP  if(step && !ACCESS_FLAG(F_TF)) return 0; else RUN_POLL_DOORBELL();
++#define STEP2 if(step && !ACCESS_FLAG(F_TF)) {R_RIP = addr; return 0;} else RUN_POLL_DOORBELL();
++#endif
++#else
++#define RUN_POLL_DOORBELL() do { } while(0)
++#endif
++
+ #ifndef X64_PREFIX_TAB
+ #define X64_PREFIX_TAB
+ /* 1: legacy prefix (F0 F2 F3, segment overrides, 66, 67), 2: REX (64-bit mode only) */
+@@ -88,60 +117,72 @@ int Run(x64emu_t *emu, int step)
+     test->memsize = 0;
+ #else
+     uintptr_t oldpage_exec = (uintptr_t)-1LL;
+-x64emurun:
++x64emurun: ;
++#endif
++    uintptr_t chk_page = RUN_FORCE_SLOW;
++    uint32_t rexhi = 0;     // 0xF0 in 64-bit mode, 0 in 32-bit mode (no REX prefix)
++#ifndef TEST_INTERPRETER
+     while(1) 
+ #endif
+     {
++        if(__builtin_expect((addr>>12) != chk_page, 0)) {
+ #if defined(BOX64EC) && !defined(TEST_INTERPRETER)
+-        /* Suspension must also be noticed inside a single-page loop.
+-         * The doorbell Wine rings is this thread's emu->suspend_doorbell (ThreadInit),
+-         * the one the dynarec polls too: read it directly instead of calling
+-         * Box64EC_PollSuspend() (TEB -> CPU area -> doorbell pointer) for every
+-         * interpreted instruction. */
+-        if (__builtin_expect(emu->suspend_doorbell != 0, 0) && Box64EC_PollSuspend()) {
+-            Box64EC_HandleSuspend(emu);
+-            return 0;
+-        }
+-#endif
+-        #ifndef TEST_INTERPRETER
+-        if(oldpage_exec!=(addr&~0xfffULL)) {
+-            oldpage_exec = (addr&~0xfffULL);
+-            CheckExec(emu, addr);
+-            if(emu->quit)   // can be set by CheckExec after a signal
++            /* Suspension must also be noticed inside a single-page loop: taken branches
++             * (STEP, STEP2, the 0F opcodes) send the next instruction here when this
++             * thread's emu->suspend_doorbell (ThreadInit) rings, the one the dynarec polls
++             * too. */
++            if (__builtin_expect(emu->suspend_doorbell != 0, 0) && Box64EC_PollSuspend()) {
++                Box64EC_HandleSuspend(emu);
+                 return 0;
+-        }
+-        #endif
+-#if defined(HAVE_TRACE)
+-        __builtin_prefetch((void*)addr, 0, 0); 
+-        emu->prev2_ip = emu->old_ip;
+-        if(my_context->x64trace && IsTraceAddr(addr))
+-            PrintTrace(emu, addr, 0);
++            }
+ #endif
+-        emu->old_ip = addr;
++            #ifndef TEST_INTERPRETER
++            if(oldpage_exec!=(addr&~0xfffULL)) {
++                oldpage_exec = (addr&~0xfffULL);
++                CheckExec(emu, addr);
++                if(emu->quit)   // can be set by CheckExec after a signal
++                    return 0;
++            }
++            #endif
++            emu->old_ip = addr;
++            chk_page = addr>>12;
++            rexhi = is32bits?0:0xF0;
+ 
+-        #ifndef TEST_INTERPRETER
+-        // check the TRACE flag before going to next
+-        if(tf) {
+-            if(emu->flags.no_tf)
+-                emu->flags.no_tf = 0;
+-            else {
++            #ifndef TEST_INTERPRETER
++            // check the TRACE flag before going to next
++            if(tf) {
++                chk_page = RUN_FORCE_SLOW;  // every instruction comes here while TF is set
++                if(emu->flags.no_tf)
++                    emu->flags.no_tf = 0;
++                else {
++                    R_RIP = addr;
++                    #ifndef WIN32
++                    markSingleStep();
++                    #endif
++                    EmitSignal(emu, X64_SIGTRAP, (void*)addr, 1);
++                    if(emu->quit) goto fini;
++                    addr = R_RIP;
++                    emu->old_ip = addr;
++                }
++            } 
++            #ifndef WIN32
++            chk_page = RUN_FORCE_SLOW;      // hardware breakpoints: every instruction
++            if(isAddressHB_EXE(addr)) {
+                 R_RIP = addr;
+-                #ifndef WIN32
+-                markSingleStep();
+-                #endif
+                 EmitSignal(emu, X64_SIGTRAP, (void*)addr, 1);
+                 if(emu->quit) goto fini;
+                 addr = R_RIP;
++                emu->old_ip = addr;
+             }
+-        } 
+-        #ifndef WIN32
+-        if(isAddressHB_EXE(addr)) {
+-            R_RIP = addr;
+-            EmitSignal(emu, X64_SIGTRAP, (void*)addr, 1);
+-            if(emu->quit) goto fini;
+-            addr = R_RIP;
++            #endif
++            #endif
+         }
+-        #endif
++#if defined(HAVE_TRACE)
++        __builtin_prefetch((void*)addr, 0, 0); 
++        emu->prev2_ip = emu->old_ip;
++        if(my_context->x64trace && IsTraceAddr(addr))
++            PrintTrace(emu, addr, 0);
++        emu->old_ip = addr;
+ #endif
+ 
+         rex.rex = 0;
+@@ -156,9 +197,10 @@ x64emurun:
+             /* WiniOS: a REX prefix right before the opcode (most 64-bit instructions) is taken
+              * without a branch; the other prefixes are cases of the opcode switch that go to
+              * x64run_prefix, instead of a chain of compares before every opcode: the same
+-             * decoding, fewer mispredicted branches. */
++             * decoding, fewer mispredicted branches. rexhi is 0 in 32-bit mode, where
++             * 0x40-0x4F are INC/DEC. */
+             uint8_t b0 = *(uint8_t*)addr;
+-            int isrex = ((b0&0xF0)==0x40) & !is32bits;
++            int isrex = (b0&rexhi)==0x40;
+             rex.rex = isrex?b0:0;
+             opcode = *(uint8_t*)(addr+isrex);
+             addr += 1+isrex;
+@@ -284,6 +326,7 @@ x64emurun:
+                 R_RIP = addr;
+                 goto fini;
+             }
++            RUN_POLL_DOORBELL();    // Jcc rel32 and the other 0F branches
+             break;
+         GO(0x10, adc)                   /* ADC 0x10 -> 0x15 */
+         GO(0x18, sbb)                   /* SBB 0x18 -> 0x1D */
+@@ -305,7 +348,7 @@ x64emurun:
+                 goto fini;
+             }
+             emu->segs[_SS] = Pop32(emu);    // no check, no use....
+-            tf = 0;
++            RUN_SET_TF(0);
+             break;
+ 
+         case 0x1E:                      /* PUSH DS */
+@@ -927,6 +970,7 @@ x64emurun:
+                 addr = new_addr;
+                 if(is32bits!=(emu->segs[_CS]==0x23)) {
+                     is32bits = (emu->segs[_CS]==0x23);
++                    RUN_RESYNC();
+                 }
+                 #endif
+             } else {
+@@ -948,7 +992,7 @@ x64emurun:
+             RESET_FLAGS(emu);
+             if(!tf && ACCESS_FLAG(F_TF))
+                 emu->flags.no_tf = 1;   // delay the effect to next opcode
+-            tf = ACCESS_FLAG(F_TF);
++            RUN_SET_TF(ACCESS_FLAG(F_TF));
+             break;
+         case 0x9E:                      /* SAHF */
+             CHECK_FLAGS(emu);
+@@ -1638,6 +1682,7 @@ x64emurun:
+             }
+             R_RSP += tmp16u;
+             is32bits = (tmp16u==0x23);    // checking if CS changed
++            RUN_RESYNC();
+             #ifndef TEST_INTERPRETER
+             if(is32bits)
+                 running32bits = 1;
+@@ -1659,6 +1704,7 @@ x64emurun:
+                 tmp16u = Pop64(emu);    // no check....
+             }
+             is32bits = (tmp16u==0x23);    // checking if CS changed
++            RUN_RESYNC();
+             #ifndef TEST_INTERPRETER
+             if(is32bits)
+                 running32bits = 1;
+@@ -1774,12 +1820,13 @@ x64emurun:
+                 emu->eflags.x64 = new_flags;
+                 if(!tf && ACCESS_FLAG(F_TF))
+                     emu->flags.no_tf = 1;   // delay the effect to next opcode
+-                tf = ACCESS_FLAG(F_TF);
++                RUN_SET_TF(ACCESS_FLAG(F_TF));
+                 emu->segs[_CS] = new_cs;
+                 addr = new_addr;
+                 R_RIP = addr;
+                 if(is32bits!=(emu->segs[_CS]==0x23)) {
+                     is32bits = (emu->segs[_CS]==0x23);
++                    RUN_RESYNC();
+                     #ifndef TEST_INTERPRETER
+                     if(is32bits)
+                         running32bits = 1;
+@@ -2115,6 +2162,7 @@ x64emurun:
+                 addr = new_addr;
+                 if(is32bits!=(emu->segs[_CS]==0x23)) {
+                     is32bits = (emu->segs[_CS]==0x23);
++                    RUN_RESYNC();
+                     if(is32bits)
+                         running32bits = 1;
+                 }
+@@ -2399,6 +2447,7 @@ x64emurun:
+                         STEP2;
+                         if(is32bits!=(emu->segs[_CS]==0x23)) {
+                             is32bits = (emu->segs[_CS]==0x23);
++                            RUN_RESYNC();
+                             #ifndef TEST_INTERPRETER
+                             if(is32bits)
+                                 running32bits = 1;
+@@ -2438,6 +2487,7 @@ x64emurun:
+                         STEP2;
+                         if(is32bits!=(emu->segs[_CS]==0x23)) {
+                             is32bits = (emu->segs[_CS]==0x23);
++                            RUN_RESYNC();
+                             #ifndef TEST_INTERPRETER
+                             if(is32bits)
+                                 running32bits = 1;
+@@ -2469,7 +2519,7 @@ x64emurun:
+         x64run_prefix:
+         /* WiniOS: reached from the opcode switch when the byte after an optional REX is a
+          * prefix: segment, LOCK and operand-size prefixes are only looked at here */
+-        while(x64_prefix_tab[opcode] & (is32bits?1:3)) {    // REX prefixes only in 64-bit mode
++        while(x64_prefix_tab[opcode] & ((rexhi>>6)|1)) {   // REX prefixes only in 64-bit mode (rexhi: 0xF0 -> 3, 0 -> 1)
+             switch (opcode) {
+                 case 0xF0: rex.isf0 = 1; rex.rex = 0; break;
+                 case 0xF2: rex.rep = 1; rex.rex = 0; break;
+@@ -2538,10 +2588,11 @@ x64emurun:
+                 R_RIP = addr;
+                 goto fini;
+             }
+-            tf = ACCESS_FLAG(F_TF);
++            RUN_SET_TF(ACCESS_FLAG(F_TF));
+             #endif
+         } else
+             goto x64run_dispatch;
++        RUN_POLL_DOORBELL();        // LOCK and 0x66 opcodes (66 branches)
+         goto x64run_next;
+ 
+         x64run_next:
+@@ -2566,6 +2617,7 @@ if(emu->segs[_CS]!=0x33 && emu->segs[_CS]!=0x23) printf_log(LOG_NONE, "Warning,
+     printf_log(LOG_DEBUG, "End of X86 run (%p), RIP=%p, Stack=%p, unimp=%d, emu->fork=%d, emu->quit=%d\n", emu, (void*)R_RIP, (void*)R_RSP, unimp, emu->fork, emu->quit);
+     if(unimp) {
+         //emu->quit = 1;
++        emu->old_ip = R_RIP;    // WiniOS: old_ip is not written for every instruction
+         if(unimp==1 && !(emu->error&ERR_ILLEGAL))
+             UnimpOpcode(emu, is32bits);
+         emu->error &= ~ERR_ILLEGAL;
+-- 
+2.54.0 (Apple Git-157)
+

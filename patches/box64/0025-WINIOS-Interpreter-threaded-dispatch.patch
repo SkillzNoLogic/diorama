@@ -1,0 +1,1657 @@
+From 57754a03173da52c776a8a324be06d7cc818bd05 Mon Sep 17 00:00:00 2001
+From: WiniOS <winios@localhost>
+Date: Tue, 22 Dec 2026 01:40:42 +1100
+Subject: [PATCH 25/25] [WINIOS] Interpreter: threaded dispatch
+
+Run() reached every opcode through one indirect branch, the opcode
+switch's jump table, at a common loop head: a quarter of the interpreter's
+samples sat on that branch, which the predictor has to guess from one
+location for every guest instruction.
+
+Every opcode of the switch now also has a label (RL, RLB, and
+GOCONDF_LABEL in modrm.h for the Jcc block), and the next instruction is
+reached through a table of label addresses (run_tab). The fast path is one
+block: write R_RIP, decode the REX byte and the opcode, compare the page,
+and jump through run_tab[opcode], or run_tab[256] (x64run_slow, the checks
+of the previous patch) when the page differs or the slow path is forced.
+The switch statement stays for TEST_INTERPRETER (RunTest) and builds
+without labels-as-values; RUN_NO_THREADED turns the table off.
+
+The compiler copies that block to the end of every opcode (tail
+duplication), so each opcode has its own indirect branch and its own
+history for the predictor. LLVM only does this with higher limits and
+without tail merging (which folds the copies back into one):
+wine/box64ec/CMakeLists.txt passes -mllvm options for src/emu/x64run.c
+alone and builds it without LTO, so that they apply to its code generation
+and to no other function (option BOX64EC_THREADED_DISPATCH, ON). Without
+the options the table is slower than the switch (+6 % on Doom).
+
+Every value an opcode may expect in a register has to be in it at each
+copy of the jump, so fewer such values matter more: the local is32bits is
+folded into rexhi (is32bits is rexhi==0), which also takes 6 % of the
+instructions off.
+
+Built outside of LTO, Run() no longer inlines getAlternate() from
+src/tools/alternate.c, which it calls for every branch target:
+getAlternateInline() in alternate.h returns the address without a call
+when there are no alternates.
+
+Mac host, interpreter, Crispy Doom timedemo CPU cycles: -12 % on top of
+the previous patch (docs/perf/interpreter.md, "Dispatch").
+---
+ src/emu/modrm.h             |   5 +-
+ src/emu/x64run.c            | 567 ++++++++++++++++++++----------------
+ src/include/alternate.h     |   5 +
+ src/tools/alternate.c       |   2 +-
+ wine/box64ec/CMakeLists.txt |  17 ++
+ 5 files changed, 348 insertions(+), 248 deletions(-)
+
+diff --git a/src/emu/modrm.h b/src/emu/modrm.h
+index cfa008b..d8c5a1a 100644
+--- a/src/emu/modrm.h
++++ b/src/emu/modrm.h
+@@ -99,8 +99,11 @@
+ 
+ // as GOCOND, the condition from x64_cond() (deferred flags are not materialised): PREFIX must
+ // not do CHECK_FLAGS
++#ifndef GOCONDF_LABEL
++#define GOCONDF_LABEL(BASE, CC)     /* WiniOS: x64run.c labels its Jcc opcodes */
++#endif
+ #define GOCONDF_1(BASE, CC, PREFIX, COND, NOTCOND, POST) \
+-    case BASE+CC:                               \
++    case BASE+CC: GOCONDF_LABEL(BASE, CC)       \
+         PREFIX                                  \
+         if(x64_cond(emu, CC)) {                 \
+             COND                                \
+diff --git a/src/emu/x64run.c b/src/emu/x64run.c
+index 9916ea0..92d8d59 100644
+--- a/src/emu/x64run.c
++++ b/src/emu/x64run.c
+@@ -36,6 +36,7 @@
+ #endif
+ 
+ #include "modrm.h"
++#define getAlternate(A)     getAlternateInline(A)
+ 
+ /* WiniOS: the per-instruction checks of Run (suspend doorbell, page change -> CheckExec,
+  * trap flag, old_ip) are one rarely taken test: chk_page holds the page number (addr>>12)
+@@ -46,6 +47,20 @@
+  * of the current page (STEP3 in Run0F compares pages with it, which stays exact); RIP of
+  * the current instruction is R_RIP, written after every instruction. */
+ #define RUN_FORCE_SLOW  (~(uintptr_t)0)
++/* WiniOS: threaded dispatch. Every opcode of Run's switch also has a label (RL, RLB, and
++ * GOCONDF_LABEL for the Jcc block) and the next instruction is reached through a table of
++ * label addresses instead of the switch's jump table. The dispatch is then a short block
++ * ending in an indirect jump, which the compiler copies at the end of every opcode
++ * (tail duplication): one indirect branch per opcode for the predictor, and no jump back
++ * to a common loop head. */
++#if !defined(TEST_INTERPRETER) && !defined(HAVE_TRACE) && defined(__GNUC__) && !defined(RUN_NO_THREADED)
++#define RUN_THREADED
++#define RL(N)       op_##N:
++#define RLB(B, N)   op_##B##_##N:
++#else
++#define RL(N)
++#define RLB(B, N)
++#endif
+ #define RUN_RESYNC()    do { chk_page = RUN_FORCE_SLOW; } while(0)
+ /* TF only sends instructions to the slow path when it changes (a 0x66 opcode sets it again) */
+ #define RUN_SET_TF(v)   do { int ntf_ = (v); if(__builtin_expect(ntf_ != tf, 0)) { tf = ntf_; RUN_RESYNC(); } } while(0)
+@@ -101,7 +116,9 @@ int Run(x64emu_t *emu, int step)
+     uintptr_t addr = R_RIP;
+     rex_t rex = {0};
+     int unimp = 0;
+-    int is32bits = (emu->segs[_CS]==0x23);
++    /* WiniOS: rexhi is 0xF0 in 64-bit mode, 0 in 32-bit mode (no REX prefix there), and
++     * stands for is32bits too (rexhi==0): one value less in registers across the dispatch */
++    uint32_t rexhi = (emu->segs[_CS]==0x23)?0:0xF0;
+     int tf = ACCESS_FLAG(F_TF);
+ 
+     if(emu->quit)
+@@ -111,7 +128,7 @@ int Run(x64emu_t *emu, int step)
+         printf_log(LOG_INFO, "%04d|Ask to run at NULL, will segfault\n", GetTID());
+     }
+     //ref opcode: http://ref.x64asm.net/geek32.html#xA1
+-    printf_log(LOG_DEBUG, "Run X86 (%p), RIP=%p, Stack=%p is32bits=%d\n", emu, (void*)addr, (void*)R_RSP, is32bits);
++    printf_log(LOG_DEBUG, "Run X86 (%p), RIP=%p, Stack=%p is32bits=%d\n", emu, (void*)addr, (void*)R_RSP, (rexhi==0));
+ 
+ #ifdef TEST_INTERPRETER
+     test->memsize = 0;
+@@ -120,12 +137,83 @@ int Run(x64emu_t *emu, int step)
+ x64emurun: ;
+ #endif
+     uintptr_t chk_page = RUN_FORCE_SLOW;
+-    uint32_t rexhi = 0;     // 0xF0 in 64-bit mode, 0 in 32-bit mode (no REX prefix)
++    /* WiniOS: a REX prefix right before the opcode (most 64-bit instructions) is taken
++     * without a branch; the other prefixes are cases of the opcode switch that go to
++     * x64run_prefix, instead of a chain of compares before every opcode: the same
++     * decoding, fewer mispredicted branches. rexhi is 0 in 32-bit mode, where
++     * 0x40-0x4F are INC/DEC. */
++    #define RUN_DECODE() do {                       \
++        rex.rex = 0;                                \
++        rex.seg = 0;                                \
++        rex.offset = 0;                             \
++        rex.is32bits = (rexhi==0);                    \
++        rex.is66 = 0;                               \
++        rex.is67 = 0;                               \
++        rex.isf0 = 0;                               \
++        rex.rep = 0;                                \
++        uint8_t b0 = *(uint8_t*)addr;               \
++        int isrex = (b0&rexhi)==0x40;               \
++        rex.rex = isrex?b0:0;                       \
++        opcode = *(uint8_t*)(addr+isrex);           \
++        addr += 1+isrex;                            \
++    } while(0)
++#ifdef RUN_THREADED
++    static const void* const run_tab[257] = {
++        &&op_0x00_0, &&op_0x00_1, &&op_0x00_2, &&op_0x00_3, &&op_0x00_4, &&op_0x00_5, &&op_06, &&op_07,
++        &&op_0x08_0, &&op_0x08_1, &&op_0x08_2, &&op_0x08_3, &&op_0x08_4, &&op_0x08_5, &&op_0E, &&op_0F,
++        &&op_0x10_0, &&op_0x10_1, &&op_0x10_2, &&op_0x10_3, &&op_0x10_4, &&op_0x10_5, &&op_16, &&op_17,
++        &&op_0x18_0, &&op_0x18_1, &&op_0x18_2, &&op_0x18_3, &&op_0x18_4, &&op_0x18_5, &&op_1E, &&op_1F,
++        &&op_0x20_0, &&op_0x20_1, &&op_0x20_2, &&op_0x20_3, &&op_0x20_4, &&op_0x20_5, &&op_26, &&op_27,
++        &&op_0x28_0, &&op_0x28_1, &&op_0x28_2, &&op_0x28_3, &&op_0x28_4, &&op_0x28_5, &&op_2E, &&op_2F,
++        &&op_0x30_0, &&op_0x30_1, &&op_0x30_2, &&op_0x30_3, &&op_0x30_4, &&op_0x30_5, &&op_36, &&op_37,
++        &&op_38, &&op_39, &&op_3A, &&op_3B, &&op_3C, &&op_3D, &&op_3E, &&op_3F,
++        &&op_40, &&op_41, &&op_42, &&op_43, &&op_44, &&op_45, &&op_46, &&op_47,
++        &&op_48, &&op_49, &&op_4A, &&op_4B, &&op_4C, &&op_4D, &&op_4E, &&op_4F,
++        &&op_50, &&op_51, &&op_52, &&op_53, &&op_54, &&op_55, &&op_56, &&op_57,
++        &&op_58, &&op_59, &&op_5A, &&op_5B, &&op_5C, &&op_5D, &&op_5E, &&op_5F,
++        &&op_60, &&op_61, &&op_62, &&op_63, &&op_64, &&op_65, &&op_66, &&op_67,
++        &&op_68, &&op_69, &&op_6A, &&op_6B, &&op_6C, &&op_6D, &&op_6E, &&op_6F,
++        &&op_0x70_0x0, &&op_0x70_0x1, &&op_0x70_0x2, &&op_0x70_0x3, &&op_0x70_0x4, &&op_0x70_0x5, &&op_0x70_0x6, &&op_0x70_0x7,
++        &&op_0x70_0x8, &&op_0x70_0x9, &&op_0x70_0xA, &&op_0x70_0xB, &&op_0x70_0xC, &&op_0x70_0xD, &&op_0x70_0xE, &&op_0x70_0xF,
++        &&op_80, &&op_81, &&op_82, &&op_83, &&op_84, &&op_85, &&op_86, &&op_87,
++        &&op_88, &&op_89, &&op_8A, &&op_8B, &&op_8C, &&op_8D, &&op_8E, &&op_8F,
++        &&op_90, &&op_91, &&op_92, &&op_93, &&op_94, &&op_95, &&op_96, &&op_97,
++        &&op_98, &&op_99, &&op_9A, &&op_9B, &&op_9C, &&op_9D, &&op_9E, &&op_9F,
++        &&op_A0, &&op_A1, &&op_A2, &&op_A3, &&op_A4, &&op_A5, &&op_A6, &&op_A7,
++        &&op_A8, &&op_A9, &&op_AA, &&op_AB, &&op_AC, &&op_AD, &&op_AE, &&op_AF,
++        &&op_B0, &&op_B1, &&op_B2, &&op_B3, &&op_B4, &&op_B5, &&op_B6, &&op_B7,
++        &&op_B8, &&op_B9, &&op_BA, &&op_BB, &&op_BC, &&op_BD, &&op_BE, &&op_BF,
++        &&op_C0, &&op_C1, &&op_C2, &&op_C3, &&op_C4, &&op_C5, &&op_C6, &&op_C7,
++        &&op_C8, &&op_C9, &&op_CA, &&op_CB, &&op_CC, &&op_CD, &&op_CE, &&op_CF,
++        &&op_D0, &&op_D1, &&op_D2, &&op_D3, &&op_D4, &&op_D5, &&op_D6, &&op_D7,
++        &&op_D8, &&op_D9, &&op_DA, &&op_DB, &&op_DC, &&op_DD, &&op_DE, &&op_DF,
++        &&op_E0, &&op_E1, &&op_E2, &&op_E3, &&op_E4, &&op_E5, &&op_E6, &&op_E7,
++        &&op_E8, &&op_E9, &&op_EA, &&op_EB, &&op_EC, &&op_ED, &&op_EE, &&op_EF,
++        &&op_F0, &&op_F1, &&op_F2, &&op_F3, &&op_F4, &&op_F5, &&op_F6, &&op_F7,
++        &&op_F8, &&op_F9, &&op_FA, &&op_FB, &&op_FC, &&op_FD, &&op_FE, &&op_FF,
++        &&x64run_slow,
++    };
++#endif
+ #ifndef TEST_INTERPRETER
+     while(1) 
+ #endif
+     {
+-        if(__builtin_expect((addr>>12) != chk_page, 0)) {
++#ifdef RUN_THREADED
++        {
++            /* the fast path: one block that ends in the indirect jump (duplicated by the
++             * compiler at the end of the opcodes); a slow instruction goes through the
++             * table's last entry, x64run_slow, before it is decoded */
++            int run_slow = (addr>>12) != chk_page;
++            RUN_DECODE();
++            goto *run_tab[run_slow ? 256 : opcode];
++        }
++        x64run_slow:
++        addr = R_RIP;   // R_RIP is the address of the instruction at the top of the loop
++        if(1)
++#else
++        if(__builtin_expect((addr>>12) != chk_page, 0))
++#endif
++        {
+ #if defined(BOX64EC) && !defined(TEST_INTERPRETER)
+             /* Suspension must also be noticed inside a single-page loop: taken branches
+              * (STEP, STEP2, the 0F opcodes) send the next instruction here when this
+@@ -146,7 +234,6 @@ x64emurun: ;
+             #endif
+             emu->old_ip = addr;
+             chk_page = addr>>12;
+-            rexhi = is32bits?0:0xF0;
+ 
+             #ifndef TEST_INTERPRETER
+             // check the TRACE flag before going to next
+@@ -185,41 +272,25 @@ x64emurun: ;
+         emu->old_ip = addr;
+ #endif
+ 
+-        rex.rex = 0;
+-        rex.seg = 0;
+-        rex.offset = 0;
+-        rex.is32bits = is32bits;
+-        rex.is66 = 0;
+-        rex.is67 = 0;
+-        rex.isf0 = 0;
+-        rex.rep = 0;
+-        {
+-            /* WiniOS: a REX prefix right before the opcode (most 64-bit instructions) is taken
+-             * without a branch; the other prefixes are cases of the opcode switch that go to
+-             * x64run_prefix, instead of a chain of compares before every opcode: the same
+-             * decoding, fewer mispredicted branches. rexhi is 0 in 32-bit mode, where
+-             * 0x40-0x4F are INC/DEC. */
+-            uint8_t b0 = *(uint8_t*)addr;
+-            int isrex = (b0&rexhi)==0x40;
+-            rex.rex = isrex?b0:0;
+-            opcode = *(uint8_t*)(addr+isrex);
+-            addr += 1+isrex;
+-        }
++        RUN_DECODE();
+         x64run_dispatch:
++#ifdef RUN_THREADED
++        goto *run_tab[opcode];
++#endif
+         switch(opcode) {
+-        case 0xF0: case 0xF2: case 0xF3:    /* prefixes (WiniOS): see x64run_prefix */
+-        case 0x26: case 0x2E: case 0x36: case 0x3E:
+-        case 0x64: case 0x65: case 0x66: case 0x67:
++        case 0xF0: RL(F0) case 0xF2: RL(F2) case 0xF3: RL(F3)    /* prefixes (WiniOS): see x64run_prefix */
++        case 0x26: RL(26) case 0x2E: RL(2E) case 0x36: RL(36) case 0x3E: RL(3E)
++        case 0x64: RL(64) case 0x65: RL(65) case 0x66: RL(66) case 0x67: RL(67)
+             goto x64run_prefix;
+ 
+         #define GO(B, OP)                                   \
+-        case B+0:                                           \
++        case B+0: RLB(B, 0)                                           \
+             nextop = F8;                                    \
+             GETEB(0);                                       \
+             GETGB;                                          \
+             EB->byte[0] = OP##8(emu, EB->byte[0], GB);      \
+             break;                                          \
+-        case B+1:                                           \
++        case B+1: RLB(B, 1)                                           \
+             nextop = F8;                                    \
+             GETED(0);                                       \
+             GETGD;                                          \
+@@ -232,13 +303,13 @@ x64emurun: ;
+                     ED->dword[0] = OP##32(emu, ED->dword[0], GD->dword[0]); \
+             }                                               \
+             break;                                          \
+-        case B+2:                                           \
++        case B+2: RLB(B, 2)                                           \
+             nextop = F8;                                    \
+             GETEB(0);                                       \
+             GETGB;                                          \
+             GB = OP##8(emu, GB, EB->byte[0]);               \
+             break;                                          \
+-        case B+3:                                           \
++        case B+3: RLB(B, 3)                                           \
+             nextop = F8;                                    \
+             GETED(0);                                       \
+             GETGD;                                          \
+@@ -247,10 +318,10 @@ x64emurun: ;
+             else                                            \
+                 GD->q[0] = OP##32(emu, GD->dword[0], ED->dword[0]); \
+             break;                                          \
+-        case B+4:                                           \
++        case B+4: RLB(B, 4)                                           \
+             R_AL = OP##8(emu, R_AL, F8);                    \
+             break;                                          \
+-        case B+5:                                           \
++        case B+5: RLB(B, 5)                                           \
+             if(rex.w)                                       \
+                 R_RAX = OP##64(emu, R_RAX, F32S64);         \
+             else                                            \
+@@ -258,14 +329,14 @@ x64emurun: ;
+             break;
+ 
+         GO(0x00, add)                   /* ADD 0x00 -> 0x05 */
+-        case 0x06:                      /* PUSH ES */
++        case 0x06: RL(06)                      /* PUSH ES */
+             if(!rex.is32bits) {
+                 unimp = 2;
+                 goto fini;
+             }
+             Push32(emu, emu->segs[_ES]);  // even if a segment is a 16bits, a 32bits push/pop is done
+             break;
+-        case 0x07:                      /* POP ES */
++        case 0x07: RL(07)                      /* POP ES */
+             if(!rex.is32bits) {
+                 unimp = 2;
+                 goto fini;
+@@ -273,14 +344,14 @@ x64emurun: ;
+             emu->segs[_ES] = Pop32(emu);    // no check, no use....
+             break;
+         GO(0x08, or)                    /*  OR 0x08 -> 0x0D */
+-        case 0x0E:                      /* PUSH CS */
++        case 0x0E: RL(0E)                      /* PUSH CS */
+             if(!rex.is32bits) {
+                 unimp = 2;
+                 goto fini;
+             }
+             Push32(emu, emu->segs[_CS]);  // even if a segment is a 16bits, a 32bits push/pop is done
+             break;
+-        case 0x0F:                      /* More instructions */
++        case 0x0F: RL(0F)                      /* More instructions */
+             switch(rex.rep) {
+                 case 1:
+                     #ifdef TEST_INTERPRETER 
+@@ -335,14 +406,14 @@ x64emurun: ;
+         GO(0x30, xor)                   /* XOR 0x30 -> 0x35 */
+         #undef GO
+ 
+-        case 0x16:                      /* PUSH SS */
++        case 0x16: RL(16)                      /* PUSH SS */
+             if(!rex.is32bits) {
+                 unimp = 2;
+                 goto fini;
+             }
+             Push32(emu, emu->segs[_SS]);  // even if a segment is a 16bits, a 32bits push/pop is done
+             break;
+-        case 0x17:                      /* POP SS */
++        case 0x17: RL(17)                      /* POP SS */
+             if(!rex.is32bits) {
+                 unimp = 2;
+                 goto fini;
+@@ -351,14 +422,14 @@ x64emurun: ;
+             RUN_SET_TF(0);
+             break;
+ 
+-        case 0x1E:                      /* PUSH DS */
++        case 0x1E: RL(1E)                      /* PUSH DS */
+             if(!rex.is32bits) {
+                 unimp = 2;
+                 goto fini;
+             }
+             Push32(emu, emu->segs[_DS]);  // even if a segment is a 16bits, a 32bits push/pop is done
+             break;
+-        case 0x1F:                      /* POP DS */
++        case 0x1F: RL(1F)                      /* POP DS */
+             if(!rex.is32bits) {
+                 unimp = 2;
+                 goto fini;
+@@ -366,7 +437,7 @@ x64emurun: ;
+             emu->segs[_DS] = Pop32(emu);    // no check, no use....
+             break;
+ 
+-        case 0x27:                  /* DAA */
++        case 0x27: RL(27)                  /* DAA */
+             if(rex.is32bits) {
+                 R_AL = daa8(emu, R_AL);
+             } else {
+@@ -374,7 +445,7 @@ x64emurun: ;
+                 goto fini;
+             }
+             break;
+-        case 0x2F:                  /* DAS */
++        case 0x2F: RL(2F)                  /* DAS */
+             if(rex.is32bits) {
+                 R_AL = das8(emu, R_AL);
+             } else {
+@@ -382,7 +453,7 @@ x64emurun: ;
+                 goto fini;
+             }
+             break;
+-        case 0x37:                  /* AAA */
++        case 0x37: RL(37)                  /* AAA */
+             if(rex.is32bits) {
+                 R_AX = aaa16(emu, R_AX);
+             } else {
+@@ -390,13 +461,13 @@ x64emurun: ;
+                 goto fini;
+             }
+             break;
+-        case 0x38:
++        case 0x38: RL(38)
+             nextop = F8;
+             _GETEB(0);
+             GETGB;
+             cmp8d(emu, EB->byte[0], GB);
+             break;
+-        case 0x39:
++        case 0x39: RL(39)
+             nextop = F8;
+             _GETED(0);
+             GETGD;
+@@ -405,13 +476,13 @@ x64emurun: ;
+             else
+                 cmp32d(emu, ED->dword[0], GD->dword[0]);
+             break;
+-        case 0x3A:
++        case 0x3A: RL(3A)
+             nextop = F8;
+             _GETEB(0);
+             GETGB;
+             cmp8d(emu, GB, EB->byte[0]);
+             break;
+-        case 0x3B:
++        case 0x3B: RL(3B)
+             nextop = F8;
+             _GETED(0);
+             GETGD;
+@@ -420,17 +491,17 @@ x64emurun: ;
+             else
+                 cmp32d(emu, GD->dword[0], ED->dword[0]);
+             break;
+-        case 0x3C:
++        case 0x3C: RL(3C)
+             cmp8d(emu, R_AL, F8);
+             break;
+-        case 0x3D:
++        case 0x3D: RL(3D)
+             if(rex.w)
+                 cmp64d(emu, R_RAX, F32S64);
+             else
+                 cmp32d(emu, R_EAX, F32);
+             break;
+ 
+-        case 0x3F:                  /* AAS */
++        case 0x3F: RL(3F)                  /* AAS */
+             if(rex.is32bits) {
+                 R_AX = aas16(emu, R_AX);
+             } else {
+@@ -438,31 +509,31 @@ x64emurun: ;
+                 goto fini;
+             }
+             break;
+-        case 0x40:
+-        case 0x41:
+-        case 0x42:
+-        case 0x43:
+-        case 0x44:
+-        case 0x45:
+-        case 0x46:
+-        case 0x47:                      /* INC Reg (32bits only)*/
+-            if(!is32bits) goto x64run_prefix;   /* REX after REX */
++        case 0x40: RL(40)
++        case 0x41: RL(41)
++        case 0x42: RL(42)
++        case 0x43: RL(43)
++        case 0x44: RL(44)
++        case 0x45: RL(45)
++        case 0x46: RL(46)
++        case 0x47: RL(47)                      /* INC Reg (32bits only)*/
++            if(!(rexhi==0)) goto x64run_prefix;   /* REX after REX */
+             tmp8u = opcode&7;
+             emu->regs[tmp8u].dword[0] = inc32(emu, emu->regs[tmp8u].dword[0]);
+             break;
+-        case 0x48:
+-        case 0x49:
+-        case 0x4A:
+-        case 0x4B:
+-        case 0x4C:
+-        case 0x4D:
+-        case 0x4E:
+-        case 0x4F:                      /* DEC Reg (32bits only)*/
+-            if(!is32bits) goto x64run_prefix;   /* REX after REX */
++        case 0x48: RL(48)
++        case 0x49: RL(49)
++        case 0x4A: RL(4A)
++        case 0x4B: RL(4B)
++        case 0x4C: RL(4C)
++        case 0x4D: RL(4D)
++        case 0x4E: RL(4E)
++        case 0x4F: RL(4F)                      /* DEC Reg (32bits only)*/
++            if(!(rexhi==0)) goto x64run_prefix;   /* REX after REX */
+             tmp8u = opcode&7;
+             emu->regs[tmp8u].dword[0] = dec32(emu, emu->regs[tmp8u].dword[0]);
+             break;
+-        case 0x54:                      /* PUSH ESP */
++        case 0x54: RL(54)                      /* PUSH ESP */
+             if(rex.b)
+                 Push64(emu, R_R12);
+             else {
+@@ -475,31 +546,31 @@ x64emurun: ;
+                 }
+             }
+             break;
+-        case 0x50:
+-        case 0x51:
+-        case 0x52:
+-        case 0x53:
+-        case 0x55:
+-        case 0x56:
+-        case 0x57:                      /* PUSH Reg */
++        case 0x50: RL(50)
++        case 0x51: RL(51)
++        case 0x52: RL(52)
++        case 0x53: RL(53)
++        case 0x55: RL(55)
++        case 0x56: RL(56)
++        case 0x57: RL(57)                      /* PUSH Reg */
+             tmp8u = (opcode&7)+(rex.b<<3);
+             if(rex.is32bits)
+                 Push32(emu, emu->regs[tmp8u].dword[0]);
+             else
+                 Push64(emu, emu->regs[tmp8u].q[0]);
+             break;
+-        case 0x58:
+-        case 0x59:
+-        case 0x5A:
+-        case 0x5B:
+-        case 0x5C:                      /* POP ESP */
+-        case 0x5D:
+-        case 0x5E:
+-        case 0x5F:                      /* POP Reg */
++        case 0x58: RL(58)
++        case 0x59: RL(59)
++        case 0x5A: RL(5A)
++        case 0x5B: RL(5B)
++        case 0x5C: RL(5C)                      /* POP ESP */
++        case 0x5D: RL(5D)
++        case 0x5E: RL(5E)
++        case 0x5F: RL(5F)                      /* POP Reg */
+             tmp8u = (opcode&7)+(rex.b<<3);
+             emu->regs[tmp8u].q[0] = rex.is32bits?Pop32(emu):Pop64(emu);
+             break;
+-        case 0x60:                      /* PUSHAD */
++        case 0x60: RL(60)                      /* PUSHAD */
+             if(rex.is32bits) {
+                 tmp32u = R_ESP;
+                 Push32(emu, R_EAX);
+@@ -515,7 +586,7 @@ x64emurun: ;
+                 goto fini;
+             }
+             break;
+-        case 0x61:                      /* POPAD */
++        case 0x61: RL(61)                      /* POPAD */
+             if(rex.is32bits) {
+                 R_EDI = Pop32(emu);
+                 R_ESI = Pop32(emu);
+@@ -530,7 +601,7 @@ x64emurun: ;
+                 goto fini;
+             }
+             break;
+-        case 0x62:                  /* EVEX prefix / BOUND Gd, Ed */
++        case 0x62: RL(62)                  /* EVEX prefix / BOUND Gd, Ed */
+             nextop = F8;
+             if(!rex.is32bits) {
+                 vex_t vex = {0};
+@@ -562,7 +633,7 @@ x64emurun: ;
+                 goto fini;
+             }
+             break;
+-        case 0x63:                      /* MOVSXD Gd,Ed */
++        case 0x63: RL(63)                      /* MOVSXD Gd,Ed */
+             nextop = F8;
+             if(rex.is32bits) {
+                 // ARPL r/m16, r16
+@@ -592,13 +663,13 @@ x64emurun: ;
+             }
+             break;
+ 
+-        case 0x68:                      /* Push Id */
++        case 0x68: RL(68)                      /* Push Id */
+             if(rex.is32bits)
+                 Push32(emu, F32);
+             else
+                 Push64(emu, F32S64);
+             break;
+-        case 0x69:                      /* IMUL Gd,Ed,Id */
++        case 0x69: RL(69)                      /* IMUL Gd,Ed,Id */
+             nextop = F8;
+             GETED(4);
+             GETGD;
+@@ -608,7 +679,7 @@ x64emurun: ;
+             else
+                 GD->q[0] = imul32(emu, ED->dword[0], tmp64u);
+             break;
+-        case 0x6A:                      /* Push Ib */
++        case 0x6A: RL(6A)                      /* Push Ib */
+             if(rex.is32bits) {
+                 tmp32s = F8S;
+                 Push32(emu, (uint32_t)tmp32s);
+@@ -617,7 +688,7 @@ x64emurun: ;
+                 Push64(emu, (uint64_t)tmp64s);
+             }
+             break;
+-        case 0x6B:                      /* IMUL Gd,Ed,Ib */
++        case 0x6B: RL(6B)                      /* IMUL Gd,Ed,Ib */
+             nextop = F8;
+             GETED(1);
+             GETGD;
+@@ -627,10 +698,10 @@ x64emurun: ;
+             else
+                 GD->q[0] = imul32(emu, ED->dword[0], (uint32_t)tmp64s);
+             break;
+-        case 0x6C:                      /* INSB DX */
+-        case 0x6D:                      /* INSD DX */
+-        case 0x6E:                      /* OUTSB DX */
+-        case 0x6F:                      /* OUTSD DX */
++        case 0x6C: RL(6C)                      /* INSB DX */
++        case 0x6D: RL(6D)                      /* INSD DX */
++        case 0x6E: RL(6E)                      /* OUTSB DX */
++        case 0x6F: RL(6F)                      /* OUTSD DX */
+ #ifndef TEST_INTERPRETER
+             if(rex.is32bits && BOX64ENV(ignoreint3))
+             {
+@@ -641,19 +712,23 @@ x64emurun: ;
+             #endif
+             break;
+ 
++        #undef GOCONDF_LABEL
++        #define GOCONDF_LABEL(B, C) RLB(B, C)
+         GOCONDF(0x70
+             ,   tmp8s = F8S;
+             ,   addr += tmp8s; addr = (uintptr_t)getAlternate((void*)addr);
+             ,,STEP2
+             )                           /* Jxx Ib */
++        #undef GOCONDF_LABEL
++        #define GOCONDF_LABEL(B, C)
+         
+-        case 0x82:
++        case 0x82: RL(82)
+             if(!rex.is32bits) {
+                 unimp = 2;
+                 goto fini;
+             }
+             // fallthru
+-        case 0x80:                      /* GRP Eb,Ib */
++        case 0x80: RL(80)                      /* GRP Eb,Ib */
+             nextop = F8;
+             GETEB(1);
+             tmp8u = F8;
+@@ -668,8 +743,8 @@ x64emurun: ;
+                 case 7:               cmp8d(emu, EB->byte[0], tmp8u); break;
+             }
+             break;
+-        case 0x81:                      /* GRP Ed,Id */
+-        case 0x83:                      /* GRP Ed,Ib */
++        case 0x81: RL(81)                      /* GRP Ed,Id */
++        case 0x83: RL(83)                      /* GRP Ed,Ib */
+             nextop = F8;
+             GETED((opcode==0x81)?4:1);
+             if(opcode==0x81) {
+@@ -716,13 +791,13 @@ x64emurun: ;
+             }
+             break;
+ 
+-        case 0x84:                      /* TEST Eb,Gb */
++        case 0x84: RL(84)                      /* TEST Eb,Gb */
+             nextop = F8;
+             GETEB(0);
+             GETGB;
+             test8d(emu, EB->byte[0], GB);
+             break;
+-        case 0x85:                      /* TEST Ed,Gd */
++        case 0x85: RL(85)                      /* TEST Ed,Gd */
+             nextop = F8;
+             GETED(0);
+             GETGD;
+@@ -731,7 +806,7 @@ x64emurun: ;
+             else
+                 test32d(emu, ED->dword[0], GD->dword[0]);
+             break;
+-        case 0x86:                      /* XCHG Eb,Gb */
++        case 0x86: RL(86)                      /* XCHG Eb,Gb */
+             nextop = F8;
+ #if defined(DYNAREC) && !defined(TEST_INTERPRETER)
+             GETEB(0);
+@@ -756,7 +831,7 @@ x64emurun: ;
+                 pthread_mutex_unlock(&my_context->mutex_lock);
+ #endif                
+             break;
+-        case 0x87:                      /* XCHG Ed,Gd */
++        case 0x87: RL(87)                      /* XCHG Ed,Gd */
+             nextop = F8;
+ #if defined(DYNAREC) && !defined(TEST_INTERPRETER)
+             GETED(0);
+@@ -811,13 +886,13 @@ x64emurun: ;
+                 pthread_mutex_unlock(&my_context->mutex_lock);
+ #endif
+             break;
+-        case 0x88:                      /* MOV Eb,Gb */
++        case 0x88: RL(88)                      /* MOV Eb,Gb */
+             nextop = F8;
+             GETEB(0);
+             GETGB;
+             EB->byte[0] = GB;
+             break;
+-        case 0x89:                    /* MOV Ed,Gd */
++        case 0x89: RL(89)                    /* MOV Ed,Gd */
+             nextop = F8;
+             GETED(0);
+             GETGD;
+@@ -831,13 +906,13 @@ x64emurun: ;
+                     ED->dword[0] = GD->dword[0];
+             }
+             break;
+-        case 0x8A:                      /* MOV Gb,Eb */
++        case 0x8A: RL(8A)                      /* MOV Gb,Eb */
+             nextop = F8;
+             _GETEB(0);
+             GETGB;
+             GB = EB->byte[0];
+             break;
+-        case 0x8B:                      /* MOV Gd,Ed */
++        case 0x8B: RL(8B)                      /* MOV Gd,Ed */
+             nextop = F8;
+             _GETED(0);
+             GETGD;
+@@ -846,7 +921,7 @@ x64emurun: ;
+             else
+                 GD->q[0] = ED->dword[0];
+             break;
+-        case 0x8C:                      /* MOV Ed, Seg */
++        case 0x8C: RL(8C)                      /* MOV Ed, Seg */
+             nextop = F8;
+             GETED(0);
+             tmp8u = (nextop&0x38)>>3;
+@@ -859,7 +934,7 @@ x64emurun: ;
+             else
+                 ED->word[0] = emu->segs[tmp8u];
+             break;
+-        case 0x8D:                      /* LEA Gd,M */
++        case 0x8D: RL(8D)                      /* LEA Gd,M */
+             nextop = F8;
+             if(MODREG) {
+                 unimp = 2;
+@@ -872,7 +947,7 @@ x64emurun: ;
+             else
+                 GD->q[0] = tmp64u&0xffffffff;
+             break;
+-        case 0x8E:                      /* MOV Seg, Ew */
++        case 0x8E: RL(8E)                      /* MOV Seg, Ew */
+             nextop = F8;
+             GETED(0);
+             tmp8u = (nextop&0x38)>>3;
+@@ -886,7 +961,7 @@ x64emurun: ;
+             if(tmp8u==_SS && tf)   // disable trace when SS is accessed
+                 emu->flags.no_tf = 1;
+             break;
+-        case 0x8F:                      /* POP Ed */
++        case 0x8F: RL(8F)                      /* POP Ed */
+             nextop = F8;
+             switch((nextop>>3)&7) {
+                 case 0: 
+@@ -916,14 +991,14 @@ x64emurun: ;
+                     goto fini;
+             }
+             break;
+-        case 0x90:                      /* NOP or XCHG R8, RAX*/
+-        case 0x91:
+-        case 0x92:
+-        case 0x93:
+-        case 0x94:
+-        case 0x95:
+-        case 0x96:
+-        case 0x97:                      /* XCHG reg,EAX */
++        case 0x90: RL(90)                      /* NOP or XCHG R8, RAX*/
++        case 0x91: RL(91)
++        case 0x92: RL(92)
++        case 0x93: RL(93)
++        case 0x94: RL(94)
++        case 0x95: RL(95)
++        case 0x96: RL(96)
++        case 0x97: RL(97)                      /* XCHG reg,EAX */
+             tmp8u = _AX+(opcode&7)+(rex.b<<3);
+             if(tmp8u!=_AX) {
+                 if(rex.w) {
+@@ -938,7 +1013,7 @@ x64emurun: ;
+             }
+             break;
+ 
+-        case 0x98:                      /* CWDE */
++        case 0x98: RL(98)                      /* CWDE */
+             if(rex.w)
+                 emu->regs[_AX].sq[0] = emu->regs[_AX].sdword[0];
+             else {
+@@ -946,14 +1021,14 @@ x64emurun: ;
+                 emu->regs[_AX].dword[1] = 0;
+             }
+             break;
+-        case 0x99:                      /* CDQ */
++        case 0x99: RL(99)                      /* CDQ */
+             if(rex.w)
+                 R_RDX=(R_RAX & 0x8000000000000000LL)?0xFFFFFFFFFFFFFFFFLL:0x0000000000000000LL;
+             else
+                 R_RDX=(R_EAX & 0x80000000)?0x00000000FFFFFFFFLL:0x0000000000000000LL;
+             break;
+-        case 0x9A:                      /* CALL FAR seg:off*/
+-            if(is32bits) {
++        case 0x9A: RL(9A)                      /* CALL FAR seg:off*/
++            if((rexhi==0)) {
+                 uint32_t new_addr = (rex.is32bits && rex.is66)?(F16):(F32);
+                 uint16_t new_cs = F16;
+                 #ifndef TEST_INTERPRETER
+@@ -968,8 +1043,8 @@ x64emurun: ;
+                 Push32(emu, addr);
+                 emu->segs[_CS] = new_cs;
+                 addr = new_addr;
+-                if(is32bits!=(emu->segs[_CS]==0x23)) {
+-                    is32bits = (emu->segs[_CS]==0x23);
++                if((rexhi==0)!=(emu->segs[_CS]==0x23)) {
++                    rexhi = (emu->segs[_CS]==0x23)?0:0xF0;
+                     RUN_RESYNC();
+                 }
+                 #endif
+@@ -978,23 +1053,23 @@ x64emurun: ;
+                 goto fini;
+             }
+             STEP2;
+-        case 0x9B:                      /* FWAIT */
++        case 0x9B: RL(9B)                      /* FWAIT */
+             break;
+-        case 0x9C:                      /* PUSHF */
++        case 0x9C: RL(9C)                      /* PUSHF */
+             CHECK_FLAGS(emu);
+             if(rex.is32bits)
+                 Push32(emu, emu->eflags.x64);
+             else
+                 Push64(emu, emu->eflags.x64);
+             break;
+-        case 0x9D:                      /* POPF */
++        case 0x9D: RL(9D)                      /* POPF */
+             emu->eflags.x64 = (((rex.is32bits?Pop32(emu):Pop64(emu)) & 0x3E7FD7)/* & (0xffff-40)*/ ) | 0x202; // mask off res2 and res3 and on res1
+             RESET_FLAGS(emu);
+             if(!tf && ACCESS_FLAG(F_TF))
+                 emu->flags.no_tf = 1;   // delay the effect to next opcode
+             RUN_SET_TF(ACCESS_FLAG(F_TF));
+             break;
+-        case 0x9E:                      /* SAHF */
++        case 0x9E: RL(9E)                      /* SAHF */
+             CHECK_FLAGS(emu);
+             tmp8u = emu->regs[_AX].byte[1];
+             CONDITIONAL_SET_FLAG(tmp8u&0x01, F_CF);
+@@ -1004,11 +1079,11 @@ x64emurun: ;
+             CONDITIONAL_SET_FLAG(tmp8u&0x80, F_SF);
+             RESET_FLAGS(emu);
+             break;
+-        case 0x9F:                      /* LAHF */
++        case 0x9F: RL(9F)                      /* LAHF */
+             CHECK_FLAGS(emu);
+             R_AH = (uint8_t)emu->eflags.x64;
+             break;
+-        case 0xA0:                      /* MOV AL,Ob */
++        case 0xA0: RL(A0)                      /* MOV AL,Ob */
+             if(rex.is32bits && rex.is67)
+                 R_AL = *(uint8_t*)(uintptr_t)(ptr_t)(rex.offset+F16S);
+             else if(rex.is32bits || rex.is67)
+@@ -1016,7 +1091,7 @@ x64emurun: ;
+             else
+                 R_AL = *(uint8_t*)winios_usd_redirect(F64+rex.offset);
+             break;
+-        case 0xA1:                      /* MOV EAX,Od */
++        case 0xA1: RL(A1)                      /* MOV EAX,Od */
+             if(rex.is32bits && rex.is67)
+                 R_EAX = *(uint32_t*)(uintptr_t)(ptr_t)(rex.offset+F16S);
+             else if(rex.is32bits || rex.is67) {
+@@ -1034,7 +1109,7 @@ x64emurun: ;
+                     R_RAX = *(uint32_t*)winios_usd_redirect(F64+rex.offset);
+             }
+             break;
+-        case 0xA2:                      /* MOV Ob,AL */
++        case 0xA2: RL(A2)                      /* MOV Ob,AL */
+             if(rex.is32bits && rex.is67)
+                 *(uint8_t*)(uintptr_t)(ptr_t)(rex.offset+F16S) = R_AL;
+             else if(rex.is32bits || rex.is67)
+@@ -1042,7 +1117,7 @@ x64emurun: ;
+             else
+                 *(uint8_t*)winios_usd_redirect(F64+rex.offset) = R_AL;
+             break;
+-        case 0xA3:                      /* MOV Od,EAX */
++        case 0xA3: RL(A3)                      /* MOV Od,EAX */
+             if(rex.is32bits && rex.is67)
+                 *(uint32_t*)(uintptr_t)(ptr_t)(rex.offset+F16S) = R_EAX;
+             else if(rex.is32bits || rex.is67) {
+@@ -1057,7 +1132,7 @@ x64emurun: ;
+                     *(uint32_t*)winios_usd_redirect(F64+rex.offset) = R_EAX;
+             }
+             break;
+-        case 0xA4:                      /* MOVSB */
++        case 0xA4: RL(A4)                      /* MOVSB */
+             tmp8s = ACCESS_FLAG(F_DF)?-1:+1;
+             tmp64u = (rex.rep)?R_RCX:1L;
+             if(tmp64u && rex.is67 && !rex.is32bits) {
+@@ -1075,7 +1150,7 @@ x64emurun: ;
+             if(rex.rep)
+                 R_RCX = tmp64u;
+             break;
+-        case 0xA5:              /* (REP) MOVSD */
++        case 0xA5: RL(A5)              /* (REP) MOVSD */
+             tmp8s = ACCESS_FLAG(F_DF)?-1:+1;
+             tmp64u = (rex.rep)?R_RCX:1L;
+             if(tmp64u && rex.is67 && !rex.is32bits) {
+@@ -1106,7 +1181,7 @@ x64emurun: ;
+             if(rex.rep)
+                 R_RCX = tmp64u;
+             break;
+-        case 0xA6:                      /* (REPZ/REPNE) CMPSB */
++        case 0xA6: RL(A6)                      /* (REPZ/REPNE) CMPSB */
+             tmp8s = ACCESS_FLAG(F_DF)?-1:+1;
+             switch(rex.rep) {
+                 case 1:
+@@ -1157,7 +1232,7 @@ x64emurun: ;
+                     cmp8(emu, tmp8u2, tmp8u);
+             }
+             break;
+-        case 0xA7:                      /* (REPZ/REPNE) CMPSD */
++        case 0xA7: RL(A7)                      /* (REPZ/REPNE) CMPSD */
+             if(rex.w)
+                 tmp8s = ACCESS_FLAG(F_DF)?-8:+8;
+             else
+@@ -1245,17 +1320,17 @@ x64emurun: ;
+                     }
+             }
+             break;
+-        case 0xA8:                      /* TEST AL, Ib */
++        case 0xA8: RL(A8)                      /* TEST AL, Ib */
+             test8d(emu, R_AL, F8);
+             break;
+-        case 0xA9:                      /* TEST EAX, Id */
++        case 0xA9: RL(A9)                      /* TEST EAX, Id */
+             if(rex.w)
+                 test64d(emu, R_RAX, F32S64);
+             else
+                 test32d(emu, R_EAX, F32);
+             break;
+ 
+-        case 0xAA:                      /* (REP) STOSB */
++        case 0xAA: RL(AA)                      /* (REP) STOSB */
+             tmp8s = ACCESS_FLAG(F_DF)?-1:+1;
+             tmp64u = (rex.rep)?R_RCX:1L;
+             if(tmp64u && rex.is67 && !rex.is32bits)
+@@ -1270,7 +1345,7 @@ x64emurun: ;
+             if(rex.rep)
+                 R_RCX = tmp64u;
+             break;
+-        case 0xAB:                      /* (REP) STOSD */
++        case 0xAB: RL(AB)                      /* (REP) STOSD */
+             if(rex.w)
+                 tmp8s = ACCESS_FLAG(F_DF)?-8:+8;
+             else
+@@ -1295,7 +1370,7 @@ x64emurun: ;
+             if(rex.rep)
+                 R_RCX = tmp64u;
+             break;
+-        case 0xAC:                      /* LODSB */
++        case 0xAC: RL(AC)                      /* LODSB */
+             tmp8s = ACCESS_FLAG(F_DF)?-1:+1;
+             tmp64u = (rex.rep)?R_RCX:1L;
+             if(tmp64u && rex.is67 && !rex.is32bits)
+@@ -1308,7 +1383,7 @@ x64emurun: ;
+             if(rex.rep)
+                 R_RCX = tmp64u;
+             break;
+-        case 0xAD:                      /* (REP) LODSD */
++        case 0xAD: RL(AD)                      /* (REP) LODSD */
+             if(rex.w)
+                 tmp8s = ACCESS_FLAG(F_DF)?-8:+8;
+             else
+@@ -1331,7 +1406,7 @@ x64emurun: ;
+             if(rex.rep)
+                 R_RCX = tmp64u;
+             break;
+-        case 0xAE:                      /* (REPZ/REPNE) SCASB */
++        case 0xAE: RL(AE)                      /* (REPZ/REPNE) SCASB */
+             tmp8s = ACCESS_FLAG(F_DF)?-1:+1;
+             switch(rex.rep) {
+                 case 1:
+@@ -1370,7 +1445,7 @@ x64emurun: ;
+                     R_RDI += tmp8s;
+             }
+             break;
+-        case 0xAF:                      /* (REPZ/REPNE) SCASD */
++        case 0xAF: RL(AF)                      /* (REPZ/REPNE) SCASD */
+             if(rex.w)
+                 tmp8s = ACCESS_FLAG(F_DF)?-8:+8;
+             else
+@@ -1437,38 +1512,38 @@ x64emurun: ;
+                     R_RDI += tmp8s;
+             }
+             break;
+-        case 0xB0:                      /* MOV AL,Ib */
+-        case 0xB1:                      /* MOV CL,Ib */
+-        case 0xB2:                      /* MOV DL,Ib */
+-        case 0xB3:                      /* MOV BL,Ib */
++        case 0xB0: RL(B0)                      /* MOV AL,Ib */
++        case 0xB1: RL(B1)                      /* MOV CL,Ib */
++        case 0xB2: RL(B2)                      /* MOV DL,Ib */
++        case 0xB3: RL(B3)                      /* MOV BL,Ib */
+             if(rex.rex)
+                 emu->regs[(opcode&7)+(rex.b<<3)].byte[0] = F8;
+             else
+                 emu->regs[opcode&3].byte[0] = F8;
+             break;
+-        case 0xB4:                      /* MOV AH,Ib */
+-        case 0xB5:                      /*    ...    */
+-        case 0xB6:
+-        case 0xB7:
++        case 0xB4: RL(B4)                      /* MOV AH,Ib */
++        case 0xB5: RL(B5)                      /*    ...    */
++        case 0xB6: RL(B6)
++        case 0xB7: RL(B7)
+             if(rex.rex)
+                 emu->regs[(opcode&7)+(rex.b<<3)].byte[0] = F8;
+             else
+                 emu->regs[opcode&3].byte[1] = F8;
+             break;
+-        case 0xB8:                      /* MOV EAX,Id */
+-        case 0xB9:                      /* MOV ECX,Id */
+-        case 0xBA:                      /* MOV EDX,Id */
+-        case 0xBB:                      /* MOV EBX,Id */
+-        case 0xBC:                      /*    ...     */
+-        case 0xBD:
+-        case 0xBE:
+-        case 0xBF:
++        case 0xB8: RL(B8)                      /* MOV EAX,Id */
++        case 0xB9: RL(B9)                      /* MOV ECX,Id */
++        case 0xBA: RL(BA)                      /* MOV EDX,Id */
++        case 0xBB: RL(BB)                      /* MOV EBX,Id */
++        case 0xBC: RL(BC)                      /*    ...     */
++        case 0xBD: RL(BD)
++        case 0xBE: RL(BE)
++        case 0xBF: RL(BF)
+             if(rex.w)
+                 emu->regs[(opcode&7)+(rex.b<<3)].q[0] = F64;
+             else
+                 emu->regs[(opcode&7)+(rex.b<<3)].q[0] = F32;
+             break;
+-        case 0xC0:                      /* GRP2 Eb,Ib */
++        case 0xC0: RL(C0)                      /* GRP2 Eb,Ib */
+             nextop = F8;
+             GETEB(1);
+             tmp8u = F8/* & 0x1f*/; // masking done in each functions
+@@ -1488,7 +1563,7 @@ x64emurun: ;
+             }
+             if (!BOX64ENV(cputype) && MODREG && ((nextop>>3)&7) <= 1 && ((tmp8u&0x1f)>1)) CONDITIONAL_SET_FLAG(tmp8u2, F_OF);
+             break;
+-        case 0xC1:                      /* GRP2 Ed,Ib */
++        case 0xC1: RL(C1)                      /* GRP2 Ed,Ib */
+             nextop = F8;
+             GETED(1);
+             tmp8u = F8/* & 0x1f*/; // masking done in each functions
+@@ -1533,17 +1608,17 @@ x64emurun: ;
+             }
+             if (!BOX64ENV(cputype) && MODREG && ((nextop>>3)&7) <= 1 && ((tmp8u&(rex.w?0x3f:0x1f))>1)) CONDITIONAL_SET_FLAG(tmp8u2, F_OF);
+             break;
+-        case 0xC2:                      /* RETN Iw */
++        case 0xC2: RL(C2)                      /* RETN Iw */
+             tmp16u = F16;
+             addr = rex.is32bits?Pop32(emu):Pop64(emu);
+             R_RSP += tmp16u;
+             STEP2
+             break;
+-        case 0xC3:                      /* RET */
++        case 0xC3: RL(C3)                      /* RET */
+             addr = rex.is32bits?Pop32(emu):Pop64(emu);
+             STEP2
+             break;
+-        case 0xC4:                      /* LES Gd,Ed */
++        case 0xC4: RL(C4)                      /* LES Gd,Ed */
+             nextop = F8;
+             if(rex.is32bits && !(MODREG)) {
+                 GETED(0);
+@@ -1577,7 +1652,7 @@ x64emurun: ;
+                 #endif
+             }
+             break;
+-        case 0xC5:                      /* LDS Gd,Ed */
++        case 0xC5: RL(C5)                      /* LDS Gd,Ed */
+             nextop = F8;
+             if(rex.is32bits && !(MODREG)) {
+                 GETED(0);
+@@ -1610,7 +1685,7 @@ x64emurun: ;
+                 #endif
+             }
+             break;
+-        case 0xC6:                      /* MOV Eb,Ib */
++        case 0xC6: RL(C6)                      /* MOV Eb,Ib */
+             nextop = F8;
+             GETEB(1);
+             switch((nextop>>3)&7) {
+@@ -1621,7 +1696,7 @@ x64emurun: ;
+                     goto fini;
+             }
+             break;
+-        case 0xC7:                      /* MOV Ed,Id */
++        case 0xC7: RL(C7)                      /* MOV Ed,Id */
+             nextop = F8;
+             GETED(4);
+             switch((nextop>>3)&7) {
+@@ -1639,7 +1714,7 @@ x64emurun: ;
+                     goto fini;
+             }
+             break;
+-        case 0xC8:                      /* ENTER Iw,Ib */
++        case 0xC8: RL(C8)                      /* ENTER Iw,Ib */
+             tmp16u = F16;
+             tmp8u = (F8) & 0x1f;
+             if(rex.is32bits) {
+@@ -1667,11 +1742,11 @@ x64emurun: ;
+             }
+             R_RSP -= tmp16u;
+             break;
+-        case 0xC9:                      /* LEAVE */
++        case 0xC9: RL(C9)                      /* LEAVE */
+             R_RSP = R_RBP;
+             R_RBP = rex.is32bits?Pop32(emu):Pop64(emu);
+             break;
+-        case 0xCA:                      /* FAR RETN */
++        case 0xCA: RL(CA)                      /* FAR RETN */
+             tmp16u = F16;
+             if(rex.is32bits || !rex.w) {
+                 addr = Pop32(emu);
+@@ -1681,10 +1756,10 @@ x64emurun: ;
+                 tmp16u = Pop64(emu);    // no check, no use....
+             }
+             R_RSP += tmp16u;
+-            is32bits = (tmp16u==0x23);    // checking if CS changed
++            rexhi = (tmp16u==0x23)?0:0xF0;    // checking if CS changed
+             RUN_RESYNC();
+             #ifndef TEST_INTERPRETER
+-            if(is32bits)
++            if((rexhi==0))
+                 running32bits = 1;
+             #endif
+             if((tmp16u&3)!=3) {
+@@ -1695,7 +1770,7 @@ x64emurun: ;
+                 emu->segs[_CS] = tmp16u;
+             STEP2;
+             break;
+-        case 0xCB:                      /* FAR RET */
++        case 0xCB: RL(CB)                      /* FAR RET */
+             if(rex.is32bits || !rex.w) {
+                 addr = Pop32(emu);
+                 tmp16u = Pop32(emu);    // no check....
+@@ -1703,10 +1778,10 @@ x64emurun: ;
+                 addr = Pop64(emu);
+                 tmp16u = Pop64(emu);    // no check....
+             }
+-            is32bits = (tmp16u==0x23);    // checking if CS changed
++            rexhi = (tmp16u==0x23)?0:0xF0;    // checking if CS changed
+             RUN_RESYNC();
+             #ifndef TEST_INTERPRETER
+-            if(is32bits)
++            if((rexhi==0))
+                 running32bits = 1;
+             #endif
+             if((tmp16u&3)!=3) {
+@@ -1717,7 +1792,7 @@ x64emurun: ;
+                 emu->segs[_CS] = tmp16u;
+             STEP2;
+             break;
+-        case 0xCC:                      /* INT 3 */
++        case 0xCC: RL(CC)                      /* INT 3 */
+             R_RIP = addr;   // update RIP
+             #ifndef TEST_INTERPRETER
+             {
+@@ -1729,7 +1804,7 @@ x64emurun: ;
+             addr = R_RIP;
+             #endif
+             break;
+-        case 0xCD:                      /* INT n */
++        case 0xCD: RL(CD)                      /* INT n */
+             tmp8u = F8;
+             #ifdef _WIN32
+             #ifndef TEST_INTERPRETER
+@@ -1775,7 +1850,7 @@ x64emurun: ;
+             }
+             #endif
+             break;
+-        case 0xCE:                      /* INTO */
++        case 0xCE: RL(CE)                      /* INTO */
+             if(!rex.is32bits) {
+                 unimp = 2;
+                 goto fini;
+@@ -1789,7 +1864,7 @@ x64emurun: ;
+             STEP2;
+             #endif
+             break;
+-        case 0xCF:                      /* IRET */
++        case 0xCF: RL(CF)                      /* IRET */
+             {
+                 uintptr_t new_addr = (!rex.w)?Pop32(emu):Pop64(emu);
+                 uint32_t new_cs = ((!rex.w)?Pop32(emu):Pop64(emu))&0xffff; 
+@@ -1804,7 +1879,7 @@ x64emurun: ;
+                 #endif
+                 RESET_FLAGS(emu);
+                 uint64_t new_flags = ((((!rex.w)?Pop32(emu):Pop64(emu)) & 0x3E7FD7)/* & (0xffff-40)*/ ) | 0x2; // mask off res2 and res3 and on res1 and RF
+-                if(!is32bits || (is32bits && (new_cs!=0x23))) {
++                if(!(rexhi==0) || ((rexhi==0) && (new_cs!=0x23))) {
+                     uintptr_t new_sp = (!rex.w)?Pop32(emu):Pop64(emu);
+                     uint32_t new_ss = ((!rex.w)?Pop32(emu):Pop64(emu))&0xffff;
+                     if(!new_ss || ((new_ss&3)!=3)) {
+@@ -1824,19 +1899,19 @@ x64emurun: ;
+                 emu->segs[_CS] = new_cs;
+                 addr = new_addr;
+                 R_RIP = addr;
+-                if(is32bits!=(emu->segs[_CS]==0x23)) {
+-                    is32bits = (emu->segs[_CS]==0x23);
++                if((rexhi==0)!=(emu->segs[_CS]==0x23)) {
++                    rexhi = (emu->segs[_CS]==0x23)?0:0xF0;
+                     RUN_RESYNC();
+                     #ifndef TEST_INTERPRETER
+-                    if(is32bits)
++                    if((rexhi==0))
+                         running32bits = 1;
+                     #endif
+                 }
+             }
+             STEP;
+             break;
+-        case 0xD0:                      /* GRP2 Eb,1 */
+-        case 0xD2:                      /* GRP2 Eb,CL */
++        case 0xD0: RL(D0)                      /* GRP2 Eb,1 */
++        case 0xD2: RL(D2)                      /* GRP2 Eb,CL */
+             nextop = F8;
+             GETEB(0);
+             tmp8u = (opcode==0xD0)?1:R_CL;
+@@ -1851,8 +1926,8 @@ x64emurun: ;
+                 case 7: EB->byte[0] = sar8(emu, EB->byte[0], tmp8u); break;
+             }
+             break;
+-        case 0xD1:                      /* GRP2 Ed,1 */
+-        case 0xD3:                      /* GRP2 Ed,CL */
++        case 0xD1: RL(D1)                      /* GRP2 Ed,1 */
++        case 0xD3: RL(D3)                      /* GRP2 Ed,CL */
+             nextop = F8;
+             GETED(0);
+             tmp8u = (opcode==0xD1)?1:R_CL;
+@@ -1893,7 +1968,7 @@ x64emurun: ;
+             }
+             break;
+ 
+-        case 0xD4:                      /* AAM Ib */
++        case 0xD4: RL(D4)                      /* AAM Ib */
+             if(rex.is32bits) {
+                 R_AX = aam16(emu, R_AL, F8);
+             } else {
+@@ -1901,7 +1976,7 @@ x64emurun: ;
+                 goto fini;
+             };
+             break;
+-        case 0xD5:                      /* AAD Ib */
++        case 0xD5: RL(D5)                      /* AAD Ib */
+             if(rex.is32bits) {
+                 R_AX = aad16(emu, R_AX, F8);
+             } else {
+@@ -1909,7 +1984,7 @@ x64emurun: ;
+                 goto fini;
+             };
+             break;
+-        case 0xD6:                      /* SALC */
++        case 0xD6: RL(D6)                      /* SALC */
+             if(rex.is32bits) {
+                 CHECK_FLAGS(emu);
+                 R_AL = ACCESS_FLAG(F_CF)?0xff:0x00;
+@@ -1918,10 +1993,10 @@ x64emurun: ;
+                 goto fini;
+             };
+             break;
+-        case 0xD7:                      /* XLAT */
++        case 0xD7: RL(D7)                      /* XLAT */
+             R_AL = *(uint8_t*)(rex.offset + R_RBX + R_AL);
+             break;
+-        case 0xD8:                      /* x87 opcodes */
++        case 0xD8: RL(D8)                      /* x87 opcodes */
+             #ifdef TEST_INTERPRETER
+             if(!(addr = TestD8(test, rex, addr)))
+                 unimp = 1;
+@@ -1936,7 +2011,7 @@ x64emurun: ;
+             }
+             #endif
+             break;
+-        case 0xD9:                      /* x87 opcodes */
++        case 0xD9: RL(D9)                      /* x87 opcodes */
+             #ifdef TEST_INTERPRETER
+             if(!(addr = TestD9(test, rex, addr)))
+                 unimp = 1;
+@@ -1951,7 +2026,7 @@ x64emurun: ;
+             }
+             #endif
+             break;
+-        case 0xDA:                      /* x87 opcodes */
++        case 0xDA: RL(DA)                      /* x87 opcodes */
+             #ifdef TEST_INTERPRETER
+             if(!(addr = TestDA(test, rex, addr)))
+                 unimp = 1;
+@@ -1966,7 +2041,7 @@ x64emurun: ;
+             }
+             #endif
+             break;
+-        case 0xDB:                      /* x87 opcodes */
++        case 0xDB: RL(DB)                      /* x87 opcodes */
+             #ifdef TEST_INTERPRETER
+             if(!(addr = TestDB(test, rex, addr)))
+                 unimp = 1;
+@@ -1981,7 +2056,7 @@ x64emurun: ;
+             }
+             #endif
+             break;
+-        case 0xDC:                      /* x87 opcodes */
++        case 0xDC: RL(DC)                      /* x87 opcodes */
+             #ifdef TEST_INTERPRETER
+             if(!(addr = TestDC(test, rex, addr)))
+                 unimp = 1;
+@@ -1996,7 +2071,7 @@ x64emurun: ;
+             }
+             #endif
+             break;
+-        case 0xDD:                      /* x87 opcodes */
++        case 0xDD: RL(DD)                      /* x87 opcodes */
+             #ifdef TEST_INTERPRETER
+             if(!(addr = TestDD(test, rex, addr)))
+                 unimp = 1;
+@@ -2011,7 +2086,7 @@ x64emurun: ;
+             }
+             #endif
+             break;
+-        case 0xDE:                      /* x87 opcodes */
++        case 0xDE: RL(DE)                      /* x87 opcodes */
+             #ifdef TEST_INTERPRETER
+             if(!(addr = TestDE(test, rex, addr)))
+                 unimp = 1;
+@@ -2026,7 +2101,7 @@ x64emurun: ;
+             }
+             #endif
+             break;
+-        case 0xDF:                      /* x87 opcodes */
++        case 0xDF: RL(DF)                      /* x87 opcodes */
+             #ifdef TEST_INTERPRETER
+             if(!(addr = TestDF(test, rex, addr)))
+                 unimp = 1;
+@@ -2041,7 +2116,7 @@ x64emurun: ;
+             }
+             #endif
+             break;
+-        case 0xE0:                      /* LOOPNZ */
++        case 0xE0: RL(E0)                      /* LOOPNZ */
+             CHECK_FLAGS(emu);
+             tmp8s = F8S;
+             if(rex.is32bits && rex.is67) {
+@@ -2060,7 +2135,7 @@ x64emurun: ;
+             }
+             STEP2
+             break;
+-        case 0xE1:                      /* LOOPZ */
++        case 0xE1: RL(E1)                      /* LOOPZ */
+             CHECK_FLAGS(emu);
+             tmp8s = F8S;
+             if(rex.is32bits && rex.is67) {
+@@ -2079,7 +2154,7 @@ x64emurun: ;
+             }
+             STEP2
+             break;
+-        case 0xE2:                      /* LOOP */
++        case 0xE2: RL(E2)                      /* LOOP */
+             tmp8s = F8S;
+             if(rex.is32bits && rex.is67) {
+                 --R_CX; // don't update flags
+@@ -2097,7 +2172,7 @@ x64emurun: ;
+             }
+             STEP2
+             break;
+-        case 0xE3:                      /* JRCXZ */
++        case 0xE3: RL(E3)                      /* JRCXZ */
+             tmp8s = F8S;
+             if(rex.is32bits && rex.is67) {
+                 if(!R_CX)
+@@ -2111,10 +2186,10 @@ x64emurun: ;
+             }
+             STEP2
+             break;
+-        case 0xE4:                      /* IN AL, XX */
+-        case 0xE5:                      /* IN EAX, XX */
+-        case 0xE6:                      /* OUT XX, AL */
+-        case 0xE7:                      /* OUT XX, EAX */
++        case 0xE4: RL(E4)                      /* IN AL, XX */
++        case 0xE5: RL(E5)                      /* IN EAX, XX */
++        case 0xE6: RL(E6)                      /* OUT XX, AL */
++        case 0xE7: RL(E7)                      /* OUT XX, EAX */
+             // this is a privilege opcode...
+             #ifndef TEST_INTERPRETER
+             (void)F8;
+@@ -2124,7 +2199,7 @@ x64emurun: ;
+             STEP;
+             #endif
+             break;
+-        case 0xE8:                      /* CALL Id */
++        case 0xE8: RL(E8)                      /* CALL Id */
+             tmp32s = (rex.is32bits && rex.is66)?(F16S):(F32S); // call is relative
+             if(rex.is32bits)
+                 Push32(emu, addr);
+@@ -2137,7 +2212,7 @@ x64emurun: ;
+             addr = (uintptr_t)getAlternate((void*)addr);
+             STEP2
+             break;
+-        case 0xE9:                      /* JMP Id */
++        case 0xE9: RL(E9)                      /* JMP Id */
+             tmp32s = (rex.is32bits && rex.is66)?(F16S):(F32S); // jmp is relative
+             if(rex.is32bits)
+                 addr = (uint32_t)(addr+tmp32s);
+@@ -2146,8 +2221,8 @@ x64emurun: ;
+             addr = (uintptr_t)getAlternate((void*)addr);
+             STEP2
+             break;
+-        case 0xEA:                      /* JMP FAR seg:off*/
+-            if(is32bits) {
++        case 0xEA: RL(EA)                      /* JMP FAR seg:off*/
++            if((rexhi==0)) {
+                 uint32_t new_addr = (rex.is32bits && rex.is66)?(F16):(F32);
+                 uint16_t new_cs = F16;
+                 #ifndef TEST_INTERPRETER
+@@ -2160,10 +2235,10 @@ x64emurun: ;
+                 }
+                 emu->segs[_CS] = new_cs;
+                 addr = new_addr;
+-                if(is32bits!=(emu->segs[_CS]==0x23)) {
+-                    is32bits = (emu->segs[_CS]==0x23);
++                if((rexhi==0)!=(emu->segs[_CS]==0x23)) {
++                    rexhi = (emu->segs[_CS]==0x23)?0:0xF0;
+                     RUN_RESYNC();
+-                    if(is32bits)
++                    if((rexhi==0))
+                         running32bits = 1;
+                 }
+                 #endif
+@@ -2173,16 +2248,16 @@ x64emurun: ;
+             }
+             STEP2
+             break;
+-        case 0xEB:                      /* JMP Ib */
++        case 0xEB: RL(EB)                      /* JMP Ib */
+             tmp32s = F8S; // jump is relative
+             addr += tmp32s;
+             addr = (uintptr_t)getAlternate((void*)addr);
+             STEP2
+             break;
+-        case 0xEC:                      /* IN AL, DX */
+-        case 0xED:                      /* IN EAX, DX */
+-        case 0xEE:                      /* OUT DX, AL */
+-        case 0xEF:                      /* OUT DX, EAX */
++        case 0xEC: RL(EC)                      /* IN AL, DX */
++        case 0xED: RL(ED)                      /* IN EAX, DX */
++        case 0xEE: RL(EE)                      /* OUT DX, AL */
++        case 0xEF: RL(EF)                      /* OUT DX, EAX */
+             // this is a privilege opcode...
+             #ifndef TEST_INTERPRETER
+             if(rex.is32bits && BOX64ENV(ignoreint3))
+@@ -2192,14 +2267,14 @@ x64emurun: ;
+             #endif
+             break;
+ 
+-        case 0xF1:                      /* INT1 */
++        case 0xF1: RL(F1)                      /* INT1 */
+             emu->old_ip = R_RIP;
+             #ifndef TEST_INTERPRETER
+             EmitSignal(emu, X64_SIGSEGV, (void*)R_RIP, 128);
+             #endif
+             break;
+ 
+-        case 0xF4:                      /* HLT */
++        case 0xF4: RL(F4)                      /* HLT */
+             // this is a privilege opcode...
+             #ifndef TEST_INTERPRETER
+             if (!box64_unittest_mode) {
+@@ -2214,11 +2289,11 @@ x64emurun: ;
+                 goto fini;
+             }
+             break;
+-        case 0xF5:                      /* CMC */
++        case 0xF5: RL(F5)                      /* CMC */
+             CHECK_FLAGS(emu);
+             CONDITIONAL_SET_FLAG(!ACCESS_FLAG(F_CF), F_CF);
+             break;
+-        case 0xF6:                      /* GRP3 Eb(,Ib) */
++        case 0xF6: RL(F6)                      /* GRP3 Eb(,Ib) */
+             nextop = F8;
+             tmp8u = (nextop>>3)&7;
+             GETEB((tmp8u<2)?1:0);
+@@ -2250,7 +2325,7 @@ x64emurun: ;
+                     break;
+             }
+             break;
+-        case 0xF7:                      /* GRP3 Ed(,Id) */
++        case 0xF7: RL(F7)                      /* GRP3 Ed(,Id) */
+             nextop = F8;
+             tmp8u = (nextop>>3)&7;
+             GETED((tmp8u<2)?4:0);
+@@ -2326,35 +2401,35 @@ x64emurun: ;
+                 }
+             }
+             break;
+-        case 0xF8:                      /* CLC */
++        case 0xF8: RL(F8)                      /* CLC */
+             CHECK_FLAGS(emu);
+             CLEAR_FLAG(F_CF);
+             break;
+-        case 0xF9:                      /* STC */
++        case 0xF9: RL(F9)                      /* STC */
+             CHECK_FLAGS(emu);
+             SET_FLAG(F_CF);
+             break;
+-        case 0xFA:                      /* CLI */
++        case 0xFA: RL(FA)                      /* CLI */
+             // this is a privilege opcode
+             if(rex.is32bits && BOX64ENV(ignoreint3))
+             {} else
+             EmitSignal(emu, X64_SIGSEGV, (void*)R_RIP, 0xbad0);
+             STEP;
+             break;
+-        case 0xFB:                      /* STI */
++        case 0xFB: RL(FB)                      /* STI */
+             // this is a privilege opcode
+             if(rex.is32bits && BOX64ENV(ignoreint3))
+             {} else
+             EmitSignal(emu, X64_SIGSEGV, (void*)R_RIP, 0xbad0);
+             STEP;
+             break;
+-        case 0xFC:                      /* CLD */
++        case 0xFC: RL(FC)                      /* CLD */
+             CLEAR_FLAG(F_DF);
+             break;
+-        case 0xFD:                      /* STD */
++        case 0xFD: RL(FD)                      /* STD */
+             SET_FLAG(F_DF);
+             break;
+-        case 0xFE:                      /* GRP 5 Eb */
++        case 0xFE: RL(FE)                      /* GRP 5 Eb */
+             nextop = F8;
+             GETEB(0);
+             switch((nextop>>3)&7) {
+@@ -2369,7 +2444,7 @@ x64emurun: ;
+                     goto fini;
+             }
+             break;
+-        case 0xFF:                      /* GRP 5 Ed */
++        case 0xFF: RL(FF)                      /* GRP 5 Ed */
+             nextop = F8;
+             switch((nextop>>3)&7) {
+                 case 0:                 /* INC Ed */
+@@ -2445,11 +2520,11 @@ x64emurun: ;
+                         }
+                         addr = (uintptr_t)getAlternate((void*)addr);
+                         STEP2;
+-                        if(is32bits!=(emu->segs[_CS]==0x23)) {
+-                            is32bits = (emu->segs[_CS]==0x23);
++                        if((rexhi==0)!=(emu->segs[_CS]==0x23)) {
++                            rexhi = (emu->segs[_CS]==0x23)?0:0xF0;
+                             RUN_RESYNC();
+                             #ifndef TEST_INTERPRETER
+-                            if(is32bits)
++                            if((rexhi==0))
+                                 running32bits = 1;
+                             #endif
+                         }
+@@ -2485,11 +2560,11 @@ x64emurun: ;
+                         }
+                         addr = (uintptr_t)getAlternate((void*)addr);
+                         STEP2;
+-                        if(is32bits!=(emu->segs[_CS]==0x23)) {
+-                            is32bits = (emu->segs[_CS]==0x23);
++                        if((rexhi==0)!=(emu->segs[_CS]==0x23)) {
++                            rexhi = (emu->segs[_CS]==0x23)?0:0xF0;
+                             RUN_RESYNC();
+                             #ifndef TEST_INTERPRETER
+-                            if(is32bits)
++                            if((rexhi==0))
+                                 running32bits = 1;
+                             #endif
+                         }
+@@ -2510,7 +2585,7 @@ x64emurun: ;
+                     goto fini;
+             }
+             break;
+-        default:
++        default: RL(default)
+             unimp = 1;
+             goto fini;
+         }
+@@ -2619,7 +2694,7 @@ if(emu->segs[_CS]!=0x33 && emu->segs[_CS]!=0x23) printf_log(LOG_NONE, "Warning,
+         //emu->quit = 1;
+         emu->old_ip = R_RIP;    // WiniOS: old_ip is not written for every instruction
+         if(unimp==1 && !(emu->error&ERR_ILLEGAL))
+-            UnimpOpcode(emu, is32bits);
++            UnimpOpcode(emu, (rexhi==0));
+         emu->error &= ~ERR_ILLEGAL;
+         EmitSignal(emu, X64_SIGILL, (void*)R_RIP, 0);
+     }
+diff --git a/src/include/alternate.h b/src/include/alternate.h
+index 89b5711..9f146aa 100644
+--- a/src/include/alternate.h
++++ b/src/include/alternate.h
+@@ -9,6 +9,11 @@
+ 
+ int hasAlternate(void* addr);
+ void* getAlternate(void* addr);
++/* WiniOS: getAlternate() without a call when there are no alternates (the interpreter
++ * asks for every branch target) */
++struct kh_alternate_s;
++extern struct kh_alternate_s *my_alternates;
++static inline void* getAlternateInline(void* addr) { return my_alternates ? getAlternate(addr) : addr; }
+ void addAlternate(void* addr, void* alt);
+ void addCheckAlternate(void* addr, void* alt);
+ void cleanAlternate(void);
+diff --git a/src/tools/alternate.c b/src/tools/alternate.c
+index 3f2da6f..0955487 100644
+--- a/src/tools/alternate.c
++++ b/src/tools/alternate.c
+@@ -20,7 +20,7 @@ typedef struct {
+     #endif
+ } my_alternate_t;
+ KHASH_MAP_INIT_INT64(alternate, my_alternate_t)
+-static kh_alternate_t *my_alternates = NULL;
++kh_alternate_t *my_alternates = NULL;     // WiniOS: not static, see getAlternateInline
+ 
+ int hasAlternate(void* addr) {
+     if(!my_alternates)
+diff --git a/wine/box64ec/CMakeLists.txt b/wine/box64ec/CMakeLists.txt
+index 6481914..c33fe60 100644
+--- a/wine/box64ec/CMakeLists.txt
++++ b/wine/box64ec/CMakeLists.txt
+@@ -38,6 +38,23 @@ if(WINIOS)
+     set(BOX64EC_WINIOS_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/../winios/include" "${WINIOS_SHARED_DIR}")
+ endif()
+ 
++# WiniOS: Run (src/emu/x64run.c) dispatches through a table of label addresses
++# (RUN_THREADED). Code generation must copy the short dispatch block to the end of every
++# opcode (tail duplication), which LLVM only does with higher limits: they are raised for
++# this file only, and it is compiled outside of LTO so that the options apply to its code
++# generation (with LTO they would have to go to the linker, for every function of the DLL).
++# OFF: Run keeps the opcode switch (RUN_NO_THREADED).
++option(BOX64EC_THREADED_DISPATCH "WiniOS: threaded dispatch in the interpreter (Run)" ON)
++foreach(f ${INTERPRETER})
++    if(f MATCHES "/src/emu/x64run\\.c$")
++        if(BOX64EC_THREADED_DISPATCH AND CMAKE_C_COMPILER_ID MATCHES "Clang")
++            set_source_files_properties(${f} PROPERTIES COMPILE_OPTIONS
++                "-fno-lto;-mllvm;-tail-dup-pred-size=1000;-mllvm;-tail-dup-succ-size=1000;-mllvm;-tail-dup-indirect-size=100")
++        else()
++            set_source_files_properties(${f} PROPERTIES COMPILE_DEFINITIONS RUN_NO_THREADED)
++        endif()
++    endif()
++endforeach()
+ add_library(box64ec_interpreter STATIC ${INTERPRETER})
+ 
+ if(WOA)
+-- 
+2.54.0 (Apple Git-157)
+

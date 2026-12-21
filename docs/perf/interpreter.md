@@ -180,3 +180,227 @@ Needs a phone test:
    the interpreter for instructions it does not translate).
 4. Notepad++ x64 without JIT: opens, types, the big-file test still colours correctly.
 5. The crash tests (`null`, `seh`) without a debugger.
+
+## Dispatch (2026-12-22)
+
+Second round on the interpreter, after 0021-0023: the per-instruction checks and the opcode
+dispatch, the two things the profile above left. Two patches, `patches/box64/0024` and `0025`,
+on top of 0001-0010 + 0021-0023. **Mac host only again** (same M2 Pro, host Wine, host-built
+box64ec, same flags `-O3 -g -DNDEBUG -mcpu=apple-a12` + ThinLTO); nothing has run on the phone.
+Method as above: Crispy Doom `-timedemo demo1`, CPU cycles of the game process from
+`/usr/bin/time -l`, 3 runs of every build started together (a batch), builds compared only
+within a batch. The Mac was at a load of 35 to 110 the whole time (base cycles moved between
+735 and 764 G from batch to batch, the spread inside a batch was 0.01 to 2 %).
+
+### Result
+
+Batch I, the final patches (`build/box64-host-dispatch/doompar.sh I b0 v1x fin2`):
+
+| | base (0001-0010 + 0021-0023) | + 0024 | + 0024 + 0025 |
+|---|---:|---:|---:|
+| CPU cycles of the game process (mean of 3) | 752.1 G (spread 0.8 %) | 661.6 G (0.4 %) | 581.8 G (2.2 %) |
+| relative to base | 100 % | 88.0 % | **77.4 %** (1.29x faster) |
+| instructions retired | 3652 G | 3315 G | 3607 G |
+| user CPU time | 242.2 s | 214.5 s | 189.9 s |
+| timedemo fps (wall clock, 9 games at once, load 25-85) | 10.05 | 11.23 | 12.56 (+25 %) |
+| gametics at the end of the demo | 2664 | 2664 | 2664 (every run) |
+
+The earlier batches agree: 0024 alone -11.2 to -12.5 % (A, F, G, I), the final 0025 on top of
+it -11.7 % (H) and -12.1 % (I). Together with 0021-0023 the interpreter now needs about half the
+cycles of the build the phone runs (1171 G -> about 590 G on Doom, from the two rounds'
+batches, which were not measured side by side).
+
+`tests/perf/perf-x86_64.exe`, interpreter, full suite, 3 rounds, builds side by side
+(`perfcmp.sh 3 b0 v1x fin2`, at a load of 70-85), means of the 3 rounds; 0 checksum mismatches
+in every run:
+
+| test | base | + 0024 | + 0024 + 0025 | 0025 alone (final / + 0024) |
+|---|---:|---:|---:|---:|
+| crc32 MB/s | 31.7 | 114 % | 125 % | 110 % |
+| sha256 MB/s | 3.1 | 119 % | 119 % | 100 % |
+| int_divmod it/s | 7.11 M | 111 % | 149 % | 135 % |
+| sort_qsort sorts/s | 370 | 104 % | 101 % | 97 % |
+| sort_inline sorts/s | 934 | 113 % | 113 % | 100 % |
+| fib_recursive calls/s | 17.4 M | 111 % | 136 % | 123 % |
+| vm_switch ops/s | 8.63 M | 112 % | 114 % | 102 % |
+| vm_indirect ops/s | 10 M | 112 % | 117 % | 105 % |
+| vcall calls/s | 16 M | 114 % | 116 % | 102 % |
+| nbody steps/s | 170.7 k | 106 % | 99 % | 93 % |
+| mandelbrot frames/s | 384 | 103 % | 93 % | 91 % |
+| libm calls/s | 5.88 M | 103 % | 101 % | 98 % |
+| simd_int MB/s | 56.1 | 110 % | 98 % | 89 % |
+| simd_ps MB/s | 191 | 106 % | 100 % | 94 % |
+| simd_pd MB/s | 188 | 105 % | 104 % | 99 % |
+| memcpy_1M MB/s | 46.75 k | 87 % | 90 % | 103 % |
+| memset_1M MB/s | 45.67 k | 99 % | 94 % | 96 % |
+| strlen_1M MB/s | 3.2e+03 | 101 % | 99 % | 98 % |
+| xorcopy_1M MB/s | 498 | 109 % | 100 % | 92 % |
+| memcpy_small calls/s | 5.67 M | 103 % | 107 % | 103 % |
+| memset_small calls/s | 5.89 M | 109 % | 107 % | 99 % |
+| strlen_small calls/s | 6.54 M | 106 % | 109 % | 102 % |
+| malloc_free pairs/s | 2.8 M | 107 % | 106 % | 99 % |
+| heapalloc_free pairs/s | 2.88 M | 107 % | 106 % | 99 % |
+| virtualalloc_free pairs/s | 168.4 k | 115 % | 115 % | 100 % |
+| gettickcount calls/s | 9.5 M | 104 % | 110 % | 106 % |
+| getcurrentthreadid calls/s | 9.5 M | 103 % | 110 % | 107 % |
+| critsec pairs/s | 4.6 M | 105 % | 105 % | 101 % |
+| qpc calls/s | 7.18 M | 100 % | 108 % | 108 % |
+| ntqpc calls/s | 2.89 M | 103 % | 106 % | 103 % |
+| setevent_wait pairs/s | 29.41 k | 100 % | 100 % | 99 % |
+| createevent_close pairs/s | 29.63 k | 98 % | 98 % | 100 % |
+| writefile_nul calls/s | 585.3 k | 100 % | 100 % | 100 % |
+| readfile_tmp calls/s | 837.9 k | 100 % | 101 % | 101 % |
+| snprintf_int calls/s | 1.79 M | 110 % | 110 % | 100 % |
+| snprintf_float calls/s | 1.33 M | 106 % | 105 % | 100 % |
+| mbtowc_utf8 calls/s | 2.62 M | 103 % | 103 % | 100 % |
+| coldcode_first fn/s | 7.97 M | 121 % | 118 % | 97 % |
+| coldcode_warm fn/s | 8.15 M | 122 % | 120 % | 99 % |
+| geometric mean (39 tests) | | **106 %** | **107 %** | 101 % |
+
+The full per-test tables are `build/box64-host-dispatch/results/cmp-*.md`
+(`tools/cmp.py results/b0 results/fin2`). Dynarec (`perfcmp-dyn.sh 3 b0 fin2`): geometric mean
+100 %, every test within run-to-run noise, 0 mismatches.
+
+**Trade-off of 0025.** Threaded dispatch wins on integer code (Doom -12 % cycles on top of 0024,
+int_divmod +35 %, fib +23 %, crc32 +10 %) and loses on some SSE/x87 code (mandelbrot -9 %,
+simd_int -11 %, nbody -7 %, xorcopy -8 % against 0024 alone; still within -7 %..+4 % of the
+base); the suite's geometric mean moves by +1 %. The reason is register pressure (below): every SSE instruction is a call
+to `Run0F`/`Run66`/`RunF20F`, and in the threaded `Run` the values every opcode expects in
+registers have to be put back after each call. It is switched by a CMake option
+(`-DBOX64EC_THREADED_DISPATCH=OFF` builds `Run` with the switch, i.e. 0024 alone); the phone
+should decide (see "On the phone").
+
+### The patches
+
+| patch | change | Doom cycles (same batch) |
+|---|---|---|
+| 0024 | One rarely taken check per instruction. `chk_page` holds the page number the fast path is valid for; the slow path (doorbell, CheckExec on a page change, TF, `old_ip`) runs on a page change, for every instruction while TF is set, after an is32bits/TF change (`RUN_RESYNC`, `RUN_SET_TF`), and after a taken branch when the suspend doorbell rings (STEP/STEP2, the 0F opcodes and the LOCK/0x66 paths poll it, so a suspension is still seen in a one-page loop). `emu->old_ip` is written on the slow path only (first instruction of the page, all STEP3 needs; RIP of the current instruction is R_RIP, written after every instruction as before; the unimplemented-opcode message copies it). REX test with `rexhi` (0xF0, or 0 in 32-bit mode). Fast path per instruction: 25 instructions before the opcode's jump instead of 32, one branch instead of four | -12.5 % (A: 734.7 -> 643.1 G), -11.2 % (F), -11.7 % (G: 751.5 -> 663.3 G) |
+| 0025 | Threaded dispatch. Every opcode of `Run`'s switch also has a label (`RL`, `RLB`, `GOCONDF_LABEL` in modrm.h); the next instruction goes through `run_tab[opcode]`, or `run_tab[256]` (`x64run_slow`) when the page check fails. The fast path is one block ending in the indirect jump, which LLVM copies to the end of every opcode (418 indirect branches in `Run` instead of 2). LLVM only duplicates it with `-mllvm -tail-dup-pred-size=1000 -tail-dup-succ-size=1000 -tail-dup-indirect-size=100`; `wine/box64ec/CMakeLists.txt` sets them for `src/emu/x64run.c` alone and compiles that file without LTO so that they apply to its code generation only. Without LTO `Run` no longer inlines `getAlternate()` (every branch target): `getAlternateInline()` in alternate.h skips the call when there are no alternates. The local `is32bits` is folded into `rexhi` (`is32bits` is `rexhi==0`): one value less that every copy of the jump has to keep in a register (-3.3 % cycles, -6 % instructions, tests/perf +1 % with crc32 +8 %, int_divmod +10 %; for the switch build alone it is neutral, +0.8 %, H) | without the fold: -10.6 % (C: 669.6 -> 598.8 G), -10.5 % (E), -10.6 % (F), -9.2 % (G: 663.3 -> 602.1 G); final: -11.7 % (H: 670.1 -> 591.9 G), -12.1 % (I: 661.6 -> 581.8 G) |
+
+The commits are in `build/box64-dispatch-src` (git worktree of `build/box64-interp-src`,
+branch `winios/dispatch`, WIP history); `build/box64-host-dispatch/tools/make-patches.sh`
+rebuilds 0024-0025 from it and checks that the series reproduces the branch.
+
+### Tried and dropped
+
+| change | result (Doom cycles, same batch) |
+|---|---|
+| table of label addresses without the duplication (one shared indirect jump, as the switch) | +6.5 % against 0024 (B: 713.7 vs 670.2 G) |
+| the tail-duplication options given to the linker (`-Wl,-mllvm,...`, `Run` stays in LTO) plus `-enable-tail-merge=false` | 596.4 G, the same as the per-file build (598.8 G, C), but the options then apply to every function: box64ec.dll +4.3 MB. The per-file build without LTO is kept |
+| options at the linker without `-enable-tail-merge=false`, `-tail-dup-indirect-size=40` | no duplication (5 indirect branches) |
+| `rex` written as a fresh value each instruction (so its padding bits need not be kept) | +1.5 % (D: 607.3 vs 598.3 G) |
+| REX test from `is32bits` instead of `rexhi` in the threaded build | tests/perf geometric mean 99 % against 106 % (more SSE loss); dropped without a Doom run |
+| (bug in the first versions, the builds of batches A-E) every `tf = ACCESS_FLAG(F_TF)` forced the slow path, including the one after every 0x66 opcode | SSE tests -15 % with 0025, -3 % with 0024, Doom about the same; fixed for batches F and G and the patches: only a TF change does it (`RUN_SET_TF`) |
+
+### Why 0025 executes more instructions
+
+The threaded build retires 9 % more instructions than 0024 alone (3593 G vs 3306 G, H; 16 %
+before `is32bits` was folded into `rexhi`) in 12 % fewer cycles. The indirect branch is better predicted per opcode, but each copy of the
+dispatch block also has to put every value an opcode may expect in a register into that
+register: with 257 successors that is the union of what every opcode needs (emu, addr,
+the rex fields, opcode, is32bits, chk_page, rexhi ...), on an ABI with seven usable
+callee-saved registers. In the disassembly `emu` itself ends up on the stack
+(`ldr x8, [sp, #0xa0]` before the R_RIP store), and each dispatch copy has 4-8 `mov`/`ldr`
+fix-ups before the `br`. After a call (all the SSE/x87 opcodes) there are more. Shrinking that
+set is the next step (ideas below), and it is what decides whether 0025 also wins on float
+code.
+
+### Correctness checks
+
+* tests/perf interpreter: 0 checksum mismatches, every build above (more than 30 full runs).
+* tests/perf dynarec: 0 mismatches, base and final 3 rounds each, and the final build with the
+  other agents' patches (0001-0014, 0021-0025, 0031-0032; `build/box64-host-dispatch/all`).
+* Crispy Doom demo1 ends at gametic 2664 in all 81 runs (9 batches, every build).
+* `tests/pe-crash` x86-64, interpreter: `seh` (vectored handler sees the access violation at the
+  same instruction offset, process survives) and `null` (exit 84) as with the base build.
+* `tests/box64-usd` not rerun: 0024-0025 do not touch the operand decoders it tests.
+* Device build, compiled only: `build/box64-ios-dispatch/arm64ec/box64ec.dll` = base +
+  0001-0010 + 0021-0025 applied with `patch` as `scripts/build-box64-ios.sh` does, device
+  KUSER address 0x707ffe0000, `-O3 -g -DNDEBUG -mcpu=apple-a12` + ThinLTO: ARM64EC, section
+  alignment 0x4000, imports ntdll.dll only, no x18 operands, 418 indirect branches in `Run`.
+  The same with `-DBOX64EC_THREADED_DISPATCH=OFF` (the opcode switch, i.e. 0024 plus the parts
+  of 0025 that do not matter there):
+  `build/box64-ios-dispatch/nothreaded/box64ec.dll`. **Not run.**
+* All patches 0001-0014, 0021-0025, 0031-0032 apply in order and build (`patch` reports a
+  fuzzy hunk of 0032 in `x64run_private.h`, as before this work).
+
+### On the phone
+
+`scripts/build-box64-ios.sh` applies everything in `patches/box64/`, so the next staged build
+has 0024 and 0025 (threaded dispatch on). Please measure without a debugger:
+
+1. Crispy Doom timedemo with `build/box64-ios-dispatch/arm64ec/box64ec.dll` (threaded) and
+   `build/box64-ios-dispatch/nothreaded/box64ec.dll` (0024 alone), against today's 16.9 fps and
+   the 0021-0023 build. Expect about -23 % and -12 % cycles against the 0021-0023 build if the
+   A-series cores behave like the M2.
+2. `perf-x86_64.exe` with both DLLs: 0 mismatches; look at nbody, mandelbrot, simd_* and
+   xorcopy (where threaded dispatch loses on the Mac) against crc32, int_divmod, fib.
+   If the phone shows the same trade-off, choose by the apps that matter: for SSE-heavy
+   programs build with `-DBOX64EC_THREADED_DISPATCH=OFF` (or drop 0025).
+3. `perf-x86_64.exe` with the debugger (dynarec): unchanged, 0 mismatches.
+4. Suspension under the interpreter: anything that suspends threads (a debugger attach, a
+   game with a watchdog thread, Notepad++'s big-file test): the doorbell is now polled on taken
+   branches, the 0F opcodes and page changes instead of every instruction.
+5. Notepad++ x64 without JIT, and the crash tests (`null`, `seh`) without a debugger.
+
+### Reproduce
+
+```sh
+H=build/box64-host-dispatch
+$H/build-work.sh <name>          # host build of the worktree build/box64-dispatch-src -> $H/<name>
+BOX64_PATCHES=<dir with 0001-0010 + 0021-0025> BOX64_OUT=build/box64-ios-dispatch \
+  BOX64_OPT="-O3 -g -DNDEBUG -mcpu=apple-a12" BOX64_LTO=1 $H/build-interp.sh arm64ec   # device build
+$H/doompar.sh <batch> b0 v1x fin # Doom, 3 runs of each DLL in $H/dlls at once
+python3 $H/tools/doomsum.py <batch>
+$H/perfcmp.sh 3 b0 v1x fin       # tests/perf interpreter; perfcmp-dyn.sh: dynarec
+python3 $H/tools/cmp.py $H/results/b0 $H/results/fin
+```
+
+### Next: a decoded-instruction cache (design, not started)
+
+What is left per guest instruction is decoding (the REX/opcode bytes, ModRM, SIB,
+displacement, immediates: `GetEd_inl` and friends), the dispatch, and the R_RIP store. A
+threaded interpreter over pre-decoded instructions removes the first and makes the second
+cheaper, without executable memory:
+
+* **Unit**: a decoded block per guest address that becomes hot (counted on taken branches
+  in STEP/STEP2, e.g. 16 hits), up to the first unconditional branch, a page end or 64
+  instructions. Stored in a hash table keyed by guest address (khash, as the dynarec's
+  `getDB` but no code).
+* **Record** (16-32 bytes): handler (label address in `Run`, from the same `run_tab`
+  labels, but entry points that take decoded operands), instruction length, and the
+  decoded operands: register numbers, or an EA recipe (base, index, scale, disp32, segment
+  offset, RIP-relative already resolved to an absolute address), immediate. Prefix bits
+  (`rex`, 66/F2/F3) are decided at decode time, so the prefix path disappears.
+* **Execution**: `goto *rec->handler`, handler does its work with `rec->...` operands,
+  `rec++`, R_RIP = `rec->ip` only where a fault is possible (memory operands) or at the
+  block exit. Page/doorbell/TF checks once per block entry. Unknown or rare opcodes get a
+  generic record that runs the existing switch on `rec->ip` for one instruction.
+* **Coverage first**: the 40 opcodes that make most of Doom and tests/perf (MOV forms,
+  ALU r/m, CMP/TEST + Jcc fused as one record, LEA, PUSH/POP, CALL/RET, MOVZX/MOVSX, IMUL,
+  SHL/SHR/SAR, INC/DEC, the scalar SSE moves and arithmetic) — the rest stays on the generic
+  record.
+* **Invalidation**: guest code can change. Use what the dynarec already has: blocks register
+  their pages with `protectDB`/the hot-page logic (on iOS without JIT, `mprotect` of guest
+  data pages works), and a write fault to such a page drops its decoded blocks
+  (`handle_smc_write` path). Cheaper alternative for a first version: hash of the guest bytes
+  checked on block entry, as `always_test` dynarec blocks do.
+* **Expected**: removes 15-30 instructions of fetch/decode per guest instruction (the decode
+  is now a large part of the 600 G); threaded interpreters over pre-decoded code typically
+  run 1.5-2x faster than decode-each-time ones. Also gives a natural place for
+  superinstructions (CMP+Jcc, MOV+ALU) and for register caching of `emu`.
+* **Cost**: a second set of handlers for the covered opcodes (or the existing handlers
+  rewritten to take a decoded operand struct, shared by both paths), block lifetime and
+  memory bounds, and the SMC story: 2-4 days of work, not a night.
+
+### Other ideas
+
+* Fewer values live across the dispatch (the cost behind 0025's SSE loss and its extra
+  instructions): `rex` as one 64-bit word, `tf`/`oldpage_exec`/`step` read from `emu` instead of
+  locals (folding `is32bits` into `rexhi` already gave -3.3 %). Then check that `emu` stays in a register in
+  the disassembly (`ldr x?, [sp, #...]` before `str ..., [x?, #0x88]` is the symptom).
+* Call `Run0F`/`Run66`/`RunF20F` for the hot SSE opcodes with a cheaper convention, or handle
+  the 10 hottest SSE scalar opcodes in `Run` once the register pressure is lower (the earlier
+  attempt at inlining 0F opcodes lost because `Run` grew).
+* Superinstructions in the switch: CMP/TEST followed by Jcc (the commonest pair) as one case
+  that decodes both, saving one dispatch.
