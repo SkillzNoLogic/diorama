@@ -170,7 +170,7 @@ fi
 
 # ---- desktop application set (--apps): scripts/dll-sets/apps.txt + their unix modules -------
 if [ $APPS = 1 ]; then
-  APP_DLLS=$(cat "$ROOT/scripts/dll-sets/apps.txt" "$ROOT/scripts/dll-sets/accessories.txt" | grep -v '^#' | tr '\n' ' ')
+  APP_DLLS=$(cat "$ROOT/scripts/dll-sets/apps.txt" "$ROOT/scripts/dll-sets/accessories.txt" "$ROOT/scripts/dll-sets/runtimes.txt" | grep -v '^#' | tr '\n' ' ')
   DLLS="$DLLS $APP_DLLS"
   for d in $APP_DLLS; do
     b="${d%.*}"

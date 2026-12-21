@@ -46,6 +46,8 @@ team for dev). Repo: https://github.com/SkillzNoLogic/winios (private, branch `m
   RtlGetVersion for win7, win10, win11, XP x64) and can be changed on the bottle page.
   The JIT code cache grows in 4 MB steps when less than 3 MB is free (was 8 and 6): x64 Notepad++
   first window 0.15 s sooner, a third less time with the app stopped (`docs/perf/results.md`).
+  Every bottle carries the Visual C++ 2010 to 2022 runtimes (`scripts/dll-sets/runtimes.txt`,
+  `docs/apps/runtimes.md`, which also lists what games need next).
   Fault port (`0010`): with a debugger attached, TEB/x18, KUSER and code-page-store faults of
   native ARM64 code are emulated in-process on a thread exception port instead of going through
   the debugger: ARM64 Notepad++ reaches its first window in 2.4 s instead of 17.9 s.
@@ -157,6 +159,9 @@ first in PATH (scripts handle it). The current `vendor/` checkouts already have 
   that translate keys themselves (PuTTY) only see the former.
 - An existing bottle keeps what its prefix had when it was created; only `box64ec.dll` is refreshed
   from the bundle at every launch. A changed prefix template does not reach old bottles.
+- An ARM64 process can load an ARM64EC-only DLL (`vcruntime140_1.dll` has no ARM64 view): Wine
+  runs its x64 entry stub as ARM64 code, illegal instruction, then access violations until the
+  stack is used up. On Windows the load fails. Only seen with `tests/pe-runtimes` forcing it.
 - Windows wider than the portrait desktop are cut off (Notepad++ Preferences: 1746 px on a 1206 px
   desktop, centred by the program at x = -270). The landscape screen setting shows it whole.
   Policy for this (pan, zoom, lower scale, turn) is part of the input/display discussion.
