@@ -1,29 +1,39 @@
 # WiniOS: handoff (2026-12-21, evening)
 
-## START HERE: M4 is in progress (2026-12-21 18:20)
+## START HERE: M4 was started and paused (2026-12-21 18:20)
 
 The owner asked for a full gaming environment: input system, controllers, Direct3D on the GPU,
 sound, 32-bit programs, .NET, a settings area. Plan and working rules: **`docs/m4/plan.md`**.
-Five agents were started at 17:58 by the previous session; **a new session does not receive
-their reports**. They were told to commit in their worktrees and keep `docs/m4/<name>.md`
-current. They may have stopped mid-step (session end, usage limit).
+Five agents worked on it for about 20 minutes (17:58 to 18:20) and were then **stopped on
+purpose** by the owner (usage limit, change of session). No agent is running. Each wrote a
+notes file with its findings, design and next steps; most of the time went into reading and
+design, so almost nothing is built and **nothing of M4 has been compiled into the app or run
+on the phone**.
 
-| Workstream | Notes file | Wine worktree (branch) | Build dir |
+| Workstream | Notes | Wine worktree (branch) | Where it stopped |
 |---|---|---|---|
-| Graphics-Vulkan | `docs/m4/graphics.md` | `vendor/wine-graphics` (`winios/graphics`) | `build/wine-ios-graphics` |
-| Audio-Driver | `docs/m4/audio.md` | `vendor/wine-audio` (`winios/audio`) | `build/wine-ios-audio` |
-| Input-System | `docs/m4/input.md` | `vendor/wine-input` (`winios/input`) | `build/wine-ios-input` |
-| WoW64-32bit | `docs/m4/wow64.md` | `vendor/wine-wow64`, `vendor/wine-wow64-host` | `build/wine-ios-wow64` |
-| DotNet-Mono | `docs/m4/dotnet.md` | `vendor/wine-dotnet` only if it needed one | Wine Mono 11.3.0 under `vendor/` |
+| Graphics-Vulkan | `docs/m4/graphics.md` | `vendor/wine-graphics` (`winios/graphics`, 1 WIP commit) | MoltenVK 1.4.2 fetched (`scripts/bootstrap-moltenvk.sh`, `vendor/MoltenVK`); configure finds it. Driver `vulkan.c`, Metal layer host, test programs, wined3d: designed, not written |
+| Audio-Driver | `docs/m4/audio.md` | `vendor/wine-audio` (`winios/audio`, no commits) | Driver port designed from the sources; nothing written. `build/wine-ios-audio` is a clone of `build/wine-ios` |
+| Input-System | `docs/m4/input.md` | `vendor/wine-input` (`winios/input`, 1 WIP commit: `include/wine/winios_input.h`) | Interface header written; hub, touch controls, builder, device sources, XInput backend, tests: designed, not started. Its base build in `build/wine-ios-input` was cut off mid-make |
+| WoW64-32bit | `docs/m4/wow64.md` | `vendor/wine-wow64` (`winios/wow64`), `vendor/wine-wow64-host` (`winios/wow64-host`), no commits of its own | XNU loader research on the 4 GB page zero done. Build with `WINE_ARCHS=i386,aarch64,arm64ec` in `build/wine-ios-wow64` was cut off mid-make (configure had passed). `wowbox64.dll` not started |
+| DotNet-Mono | `docs/m4/dotnet.md` | none needed so far | Wine Mono 11.3.0 fetched (`scripts/bootstrap-wine-mono.sh`, `vendor/wine-mono-11.3.0`); test sources in `tests/pe-dotnet/` (not compiled); staging and prefix top-up designed, not started |
+
+Committed with this hand-over (reviewed only lightly, nothing verified): the five notes files,
+the two bootstrap scripts, `tests/pe-dotnet/` sources, and a small change to
+`scripts/build-wine-ios.sh` (`WINE_ARCHS`, Vulkan only when the tree's configure knows
+MoltenVK; the defaults build the plain tree as before, but that was not re-run).
 
 First steps for whoever continues:
-1. `git status` in the main repository: the agents edit it but never commit (rule). Whatever is
-   uncommitted there is theirs and unreviewed. At 18:17 that was `scripts/build-wine-ios.sh`
-   (modified), `scripts/bootstrap-moltenvk.sh`, `scripts/bootstrap-wine-mono.sh`.
-2. For each workstream: read its notes file, `git -C vendor/wine-<name> log --oneline winios/apps..`
-   and `git -C vendor/wine-<name> status`. If the notes file is missing or stops early, the agent
-   was cut off: restart that workstream with its brief (the briefs are summarised in the plan,
-   section 3; give the new agent the notes file and the worktree to continue from, not a fresh start).
+1. Check that the plain build still works after the script change: `scripts/build-wine-ios.sh -j8`
+   (should be a no-op build of `vendor/wine` into `build/wine-ios`).
+2. Restart the workstreams, one agent each, named as in the table. Give each agent: `HANDOFF.md`,
+   `docs/m4/plan.md` (section 4 are the rules), its notes file and its worktree and build dir to
+   continue from, not a fresh start. The notes files contain the design and the next steps; the
+   full requirements of the owner are summarised in the plan, section 3 (input: hub, touch
+   controls with 8-direction joysticks and W+D style diagonals, Input Builder with profiles and
+   import/export, full on-screen keyboard, Bluetooth keyboard and mouse, controllers as XInput,
+   settings area). The partial builds in `build/wine-ios-input` and `build/wine-ios-wow64` can be
+   resumed with the same build command.
 3. Test on the phone one workstream at a time, in this order: Audio, Input, Graphics, .NET,
    32-bit. Stage that workstream's build (`WINE_BUILD=build/wine-ios-<name> scripts/stage-all.sh
    --x64 --apps`), `scripts/device-build.sh`, run its test programs, write results into its notes.

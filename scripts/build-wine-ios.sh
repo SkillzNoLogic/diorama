@@ -32,7 +32,9 @@
 #   default targets: everything (make all). Output: build/wine-ios. Keep -j at 6 or below.
 #
 # Environment: WINE_SRC (default vendor/wine) and WINE_OUT (default build/wine-ios) select
-# another checkout / build dir, e.g. a worktree of a feature branch.
+# another checkout / build dir, e.g. a worktree of a feature branch. WINE_ARCHS (default
+# aarch64,arm64ec) is the PE architecture list; i386,aarch64,arm64ec adds the 32-bit x86 DLLs
+# (docs/m4/wow64.md).
 #
 # FreeType (docs/m3/fonts.md): when build/freetype-ios exists (scripts/build-freetype-ios.sh)
 # and the checkout has patches/wine/m3-fonts, configure gets --with-freetype=static, so
@@ -115,6 +117,11 @@ if [[ -f "${ROOT}/build/freetype-ios/wine-flags.sh" ]] && grep -q HAVE_FREETYPE_
   FT_STATE="static $(cat "${ROOT}/build/freetype-ios/VERSION")"
 fi
 
+# Vulkan through MoltenVK (docs/m4/graphics.md), if this tree supports it on iOS. Nothing of
+# MoltenVK is needed to build: win32u.so loads the app's MoltenVK.framework by name at run time.
+VK_ARG="--without-vulkan"
+if grep -q 'MoltenVK\.framework' "${SRC}/configure"; then VK_ARG="--with-vulkan"; fi
+
 mkdir -p "${OUT}"
 cd "${OUT}"
 
@@ -126,14 +133,14 @@ if [[ ! -f Makefile || "${SRC}/configure" -nt Makefile || "$(cat .winios-freetyp
     --host=aarch64-apple-darwin --build="$(uname -m | sed s/arm64/aarch64/)-apple-darwin$(uname -r)" \
     --enable-winios \
     --with-wine-tools="${TOOLS}" \
-    --enable-archs=aarch64,arm64ec \
+    --enable-archs="${WINE_ARCHS:-aarch64,arm64ec}" \
     --with-mingw=llvm-mingw \
     --disable-tests \
     --without-x "${FT_ARGS[@]}" --without-fontconfig --without-gnutls \
     --without-gstreamer --without-cups --without-sane --without-gphoto \
     --without-krb5 --without-netapi --without-opencl --without-pcap \
     --without-pcsclite --without-sdl --without-usb --without-v4l2 \
-    --without-vulkan --without-wayland --without-capi --without-dbus \
+    "${VK_ARG}" --without-wayland --without-capi --without-dbus \
     --without-inotify --without-pulse --without-alsa --without-oss \
     --without-udev --without-opengl --without-ffmpeg --without-coreaudio \
     CC="${IOSCC} -target ${IOS_TARGET} -isysroot ${SDK}" \
