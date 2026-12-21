@@ -142,7 +142,7 @@ Profiles live in `Application Support/Input/Profiles/<id>.json`, assignments in
 ## 5. Launch arguments (implemented; read in `WineSession.begin` for `-run-bottle` and `-wine-hello -wine-gui` alike)
 
 ```
--input-profile=<name | builtin key | id>   wasd-mouse, platformer, gamepad, mouse-only or a saved name
+-input-profile=<name | builtin key | id>   wasd-mouse, platformer, gamepad, mouse-only, doom or a saved name
 -input-log                       every hub output + device/profile/cursor events to Documents/selftest.txt
 -input-capture=auto|on|off       mouse capture for the run
 -input-touch-controls=off        hide the touch controls
@@ -315,3 +315,24 @@ Build directories of mine: `build/wine-ios-input` (3.3 GB), `build/DD-input` (0.
 2. DirectInput joystick backend from the gamepad block (section 8).
 3. Builder: undo, snapping/alignment guides, a screenshot of the inspector sheet.
 4. Remove the now unused `ScanCode` table in `DesktopView.swift` when that file is free.
+
+## Ready-made profile for Doom
+
+Built-in profile `doom` ("Doom"), chosen without any setup when the program is
+`crispy-doom.exe`, `crispy-doom-truecolor.exe`, `chocolate-doom.exe`, `doom.exe` or `doom2.exe`
+(`BuiltinProfiles.programs`). A profile the user assigns to the program wins; every other program
+keeps the default (mouse and keys). Doom's keyboard defaults, laid out for landscape:
+
+| Control | Keys |
+|---|---|
+| 8-way joystick, left | arrows: up/down walk, left/right turn, diagonals both |
+| Fire (red, large) | Ctrl |
+| Use | Space (doors, switches) |
+| ◀ Strafe / Strafe ▶ | `,` / `.` |
+| Run (toggle) | Shift |
+| Map, Yes, Enter, Menu (top right) | Tab, Y, Enter, Esc |
+| 1–7 (bottom) | weapons |
+
+Touches outside the controls do nothing (`touchMouse: none`): Doom fires on the left mouse button.
+Phone (2026-12-21): the profile came up by itself for `crispy-doom-truecolor.exe`; three taps on
+Fire took ammo 50 → 47; the joystick walked and turned the player (`build/shots/doomctl3-*`).

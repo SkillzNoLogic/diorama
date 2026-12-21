@@ -362,6 +362,36 @@ do {
     check(BuiltinProfiles.make("gamepad")!.usesGamepad && !BuiltinProfiles.make("wasd-mouse")!.usesGamepad, "usesGamepad")
 }
 
+section("profiles: ready-made Doom controls")
+do {
+    let doom = BuiltinProfiles.make("doom")!
+    check(BuiltinProfiles.key(forProgram: "C:\\Programs\\doom\\crispy-doom.exe") == "doom", "crispy-doom.exe gets the Doom profile")
+    check(BuiltinProfiles.key(forProgram: "C:\\Programs\\doom\\crispy-doom-truecolor.exe") == "doom", "the truecolor build too")
+    check(BuiltinProfiles.key(forProgram: "C:/Games/DOOM2.EXE") == "doom", "case and slashes do not matter")
+    check(BuiltinProfiles.key(forProgram: "C:\\Programs\\npp\\notepad++.exe") == nil, "other programs keep the default")
+    check(doom.controls.filter { $0.kind == .joystick }.count == 1 && doom.controls[0].joystick?.mode == .eightWay
+          && doom.controls[0].joystick?.bindings == .arrows, "one 8-way arrow joystick")
+    let keys = Set(doom.allActions.compactMap { a -> String? in if case .key(let k) = a { return k.id } else { return nil } })
+    for need in ["Up", "Down", "Left", "Right", "LeftCtrl", "Space", "Comma", "Period", "LeftShift", "Escape", "Enter", "Y", "Tab",
+                 "D1", "D2", "D3", "D4", "D5", "D6", "D7"] {
+        check(keys.contains(need), "Doom profile has \(need)")
+    }
+    check(doom.allActions.allSatisfy { if case .key(let k) = $0 { return k.isKnown } else { return false } }, "only known keys")
+    check(doom.touchMouse == .none && !doom.usesGamepad, "no stray clicks, no virtual pad")
+    var notes: [String] = []
+    var copy = doom
+    try? ProfileCodec.validate(&copy, notes: &notes)
+    check(notes.isEmpty && copy == doom, "nothing out of range: \(notes)")
+    // no two controls overlap on a landscape phone (874 x 402 points)
+    let w = 874.0, h = 402.0
+    for (i, a) in doom.controls.enumerated() {
+        for b in doom.controls[(i + 1)...] {
+            let d = ((a.x - b.x) * w * (a.x - b.x) * w + (a.y - b.y) * h * (a.y - b.y) * h).squareRoot()
+            check(d >= (a.size + b.size) / 2, "\(a.displayLabel) and \(b.displayLabel) do not overlap (\(Int(d)) pt)")
+        }
+    }
+}
+
 section("profiles: storage and per-game assignment")
 do {
     let dir = work.appendingPathComponent("Input/Profiles")

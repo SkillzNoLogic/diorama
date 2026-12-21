@@ -214,9 +214,22 @@ enum BuiltinProfiles {
         "platformer": UUID(uuidString: "6A1C0A00-0000-4000-8000-000000000002")!,
         "gamepad": UUID(uuidString: "6A1C0A00-0000-4000-8000-000000000003")!,
         "mouse-only": UUID(uuidString: "6A1C0A00-0000-4000-8000-000000000004")!,
+        "doom": UUID(uuidString: "6A1C0A00-0000-4000-8000-000000000005")!,
     ]
 
-    static var all: [InputProfile] { ["wasd-mouse", "platformer", "gamepad", "mouse-only"].compactMap(make) }
+    static var all: [InputProfile] { ["wasd-mouse", "platformer", "gamepad", "mouse-only", "doom"].compactMap(make) }
+
+    /// Programs that get a built-in profile without being assigned one (the user's assignment
+    /// wins). Only Doom for now: its source ports keep the original keyboard layout.
+    static let programs: [String: String] = [
+        "crispy-doom.exe": "doom", "crispy-doom-truecolor.exe": "doom", "chocolate-doom.exe": "doom", "doom.exe": "doom", "doom2.exe": "doom",
+    ]
+
+    /// The built-in profile key for a program path ("C:\\Programs\\doom\\crispy-doom.exe"), if any.
+    static func key(forProgram path: String) -> String? {
+        let name = path.split(whereSeparator: { $0 == "\\" || $0 == "/" }).last.map { $0.lowercased() } ?? ""
+        return programs[name]
+    }
 
     static func make(_ key: String) -> InputProfile? {
         guard let id = ids[key] else { return nil }
@@ -267,6 +280,30 @@ enum BuiltinProfiles {
                 .button([.pad(.start)], x: 0.58, y: 0.10, size: 40, label: "Menu", shape: .capsule),
             ]
             p.touchMouse = .none
+        case "doom":
+            // Doom's keyboard defaults (Crispy/Chocolate Doom): arrows move and turn, Ctrl
+            // fires, Space opens doors, "," and "." strafe, Shift runs, 1-7 weapons, Tab map,
+            // Esc menu, Enter and Y answer it. Laid out for a landscape screen.
+            p = InputProfile(id: id, name: "Doom")
+            p.controls = [
+                .joystick(JoystickConfig(mode: .eightWay, bindings: .arrows), x: 0.14, y: 0.68, size: 170),
+                .button([k("LeftCtrl")], x: 0.89, y: 0.72, size: 86, label: "Fire"),
+                .button([k("Space")], x: 0.76, y: 0.86, size: 62, label: "Use"),
+                .button([k("Comma")], x: 0.80, y: 0.46, size: 52, label: "◀ Strafe"),
+                .button([k("Period")], x: 0.92, y: 0.46, size: 52, label: "Strafe ▶"),
+                .button([k("LeftShift")], x: 0.06, y: 0.40, size: 50, label: "Run", toggle: true),
+                .button([k("Escape")], x: 0.95, y: 0.10, size: 42, label: "Menu", shape: .roundedRect),
+                .button([k("Enter")], x: 0.86, y: 0.10, size: 42, label: "Enter", shape: .roundedRect),
+                .button([k("Y")], x: 0.77, y: 0.10, size: 42, label: "Yes", shape: .roundedRect),
+                .button([k("Tab")], x: 0.68, y: 0.10, size: 42, label: "Map", shape: .roundedRect),
+            ]
+            for (i, digit) in (1...7).enumerated() {
+                p.controls.append(.button([k("D\(digit)")], x: 0.33 + Double(i) * 0.045, y: 0.92, size: 34, label: "\(digit)",
+                                          shape: .roundedRect))
+            }
+            p.controls[1].style.color = "#FF5A4A"
+            p.controls[1].style.opacity = 0.45
+            p.touchMouse = .none    // a stray touch would click (Doom fires on the left button)
         case "mouse-only":
             p = InputProfile(id: id, name: "Mouse and keys (desktop)")
             p.controls = [

@@ -214,6 +214,10 @@ final class InputSystem {
             chosen = profiles.first { $0.id == id }
             why = "assigned to this program"
         }
+        if chosen == nil, let path = programPath, let key = BuiltinProfiles.key(forProgram: path) {
+            chosen = profiles.first { $0.builtin == key }
+            why = "ready-made for this program"
+        }
         if chosen == nil {
             let id = UUID(uuidString: UserDefaults.standard.string(forKey: "WiniOS.DefaultProfile") ?? "")
             chosen = profiles.first { $0.id == id } ?? profiles.first { $0.builtin == "mouse-only" }

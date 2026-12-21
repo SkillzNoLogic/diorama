@@ -108,6 +108,7 @@ MoltenVK → Metal; sound through SDL on WASAPI; keys through the input hub.
 | Device screenshot while "120 fps" was logged | **screen black: no Metal frame had ever reached the display**, in any earlier test (read-back proved rendering, not display) | Main session, `App/Runtime/wi_vulkan.m`: MoltenVK sets the layer's device, pixel format and drawable size on Wine threads, which have no run loop, so Core Animation never committed them; each setter and each `nextDrawable` now commits (`[CATransaction flush]`). Debug: `WINIOS_VK_TINT=1` paints the layer container red and each layer blue |
 | Playing MAP01 | the level on screen at 30 fps presentation; scripted keys walk, turn and fire (ammo 50 → 48) | |
 | Timed demo without JIT | 16.9 fps (interpreter; the game ticks at 35) | |
+| Ready-made touch controls (built-in profile `doom`, picked by program name) | on screen with nothing set up; Fire ×3: ammo 50 → 47; joystick walks and turns | |
 
 Timed-demo numbers before the display fix (112.6 and 112.9 fps with JIT, 325 fps with SDL's
 software renderer) were not limited by the display and are not comparable. With frames shown,
