@@ -27,6 +27,10 @@ struct DesktopScreen: View {
                 .overlay(alignment: .top) {
                     if session.state == .running { SessionMenu(container: viewSize) }
                 }
+                // touch controls, PC keyboard, Input Builder (App/Input, docs/m4/input.md)
+                .overlay(alignment: .topLeading) {
+                    if session.state == .running { InputSessionMenu().environment(InputSystem.shared) }
+                }
             overlay
         }
         .ignoresSafeArea(.keyboard)     // the desktop is slid, not squeezed: DesktopContainerView
@@ -225,6 +229,7 @@ final class DesktopContainerView: UIView {
         backgroundColor = .black
         clipsToBounds = true
         addSubview(desktop)
+        InputOverlayView.attach(to: self, desktop: desktop)     // touch controls over the desktop (App/Input)
         let center = NotificationCenter.default
         center.addObserver(forName: UIResponder.keyboardWillChangeFrameNotification, object: nil, queue: .main) { [weak self] note in
             let frame = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
@@ -326,6 +331,7 @@ final class WineDesktopUIView: UIView {
             MainActor.assumeIsolated { if self?.window != nil { self?.becomeFirstResponder() } }
         }
         keyboard.attach(to: self)
+        MetalLayerHost.attach(to: self)     // Vulkan/Direct3D output of Windows programs (docs/m4/graphics.md)
         keyboard.onVisibilityChange = { shown in WineSession.shared.softwareKeyboardShown = shown }
         NotificationCenter.default.addObserver(forName: Self.toggleKeyboard, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { if self?.window != nil { self?.keyboard.toggle() } }
@@ -433,11 +439,11 @@ final class WineDesktopUIView: UIView {
     func sendPointer(desktopX x: Int32, desktopY y: Int32, _ flags: Int32, wheel: Int32 = 0) {
         guard WineSession.shared.state != .ended else { return }     // nobody is listening any more
         pointOfInterestDesktopY = y      // touches and -wine-tap alike
-        wi_display_pointer(x, y, UInt32(flags), wheel)
+        InputSystem.shared.desktopPointer(x: x, y: y, flags: flags, wheel: wheel)    // through the input hub
     }
 
     override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent?) {
-        guard primaryTouch == nil, let touch = touches.first else { return }
+        guard primaryTouch == nil, let touch = touches.first, InputSystem.shared.acceptsDesktopTouch(touch) else { return }
         primaryTouch = touch
         touchStart = touch.location(in: self)
         sendPointer(touchStart, WINIOS_POINTER_MOVE)
@@ -521,10 +527,8 @@ final class WineDesktopUIView: UIView {
         guard WineSession.shared.state != .ended else { return false }
         var handled = false
         for press in presses {
-            guard let key = press.key, let scan = ScanCode.from(hidUsage: key.keyCode.rawValue) else { continue }
-            var flags: Int32 = up ? WINIOS_KEY_UP : 0
-            if scan.extended { flags |= WINIOS_KEY_EXTENDED }
-            wi_display_key(UInt32(scan.code), UInt32(flags))
+            // through the input hub (GCKeyboard takes over when it delivers keys: HardwareInput.swift)
+            guard let key = press.key, InputSystem.shared.hardware.uiPress(usage: key.keyCode.rawValue, down: !up) else { continue }
             handled = true
         }
         return handled
@@ -617,9 +621,9 @@ final class DesktopDiagnostics {
             guard parts.count == 2, let scan = UInt32(parts[0], radix: 16), let t = Double(parts[1]) else { continue }
             actions.append(Action(time: t) { _ in
                 DiagnosticReport.log(String(format: "desktop: synthetic key scan 0x%02x", scan))
-                wi_display_key(scan, 0)
+                InputSystem.shared.driverKey(scan, flags: 0, source: .script)
             })
-            actions.append(Action(time: t + 0.08) { _ in wi_display_key(scan, UInt32(WINIOS_KEY_UP)) })
+            actions.append(Action(time: t + 0.08) { _ in InputSystem.shared.driverKey(scan, flags: UInt32(WINIOS_KEY_UP), source: .script) })
         }
         for argument in args where argument.hasPrefix("-wine-type=") {
             for command in TypeCommand.parse(String(argument.dropFirst("-wine-type=".count))) {

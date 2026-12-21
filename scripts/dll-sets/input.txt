@@ -1,0 +1,11 @@
+# Wine builtin modules for game input (docs/m4/input.md), staged with --apps by
+# scripts/stage-wine-runtime.sh: the XInput DLLs (all built from dlls/xinput1_3; on iOS they read
+# the app's gamepad block, branch winios/input) and DirectInput 7 (dinput8.dll and hid.dll are in
+# apps.txt). Without the winios/input branch the XInput DLLs load but report no controllers.
+xinput1_1.dll
+xinput1_2.dll
+xinput1_3.dll
+xinput1_4.dll
+xinput9_1_0.dll
+xinputuap.dll
+dinput.dll

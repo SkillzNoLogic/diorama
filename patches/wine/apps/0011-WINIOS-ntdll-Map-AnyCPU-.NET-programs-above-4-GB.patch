@@ -1,0 +1,32 @@
+From 905abdd0f1bb79d7fe1073e6e3351078278e8185 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 18:32:41 +1100
+Subject: [PATCH 11/21] WINIOS: ntdll: Map AnyCPU .NET programs above 4 GB.
+
+A 32-bit IL-only EXE without the 32-bit-required flag runs as a 64-bit
+process, but its image was still limited to the low 2 GB, where iOS
+has nothing to give: the process failed with STATUS_NO_MEMORY.
+---
+ dlls/ntdll/unix/virtual.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index d5ef40a..970ba67 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4568,6 +4568,12 @@ NTSTATUS virtual_map_main_module( HANDLE mapping, USHORT machine )
+     if (!pe_mapping) return STATUS_INVALID_PARAMETER;
+ 
+     if (!is_machine_64bit( pe_mapping->image.machine )) limit_high = (limit_2g - 1) & ~granularity_mask;
++#ifdef __WINIOS__
++    /* Nothing can be mapped below 4 GB on iOS. A 32-bit IL-only image that may run as a
++     * 64-bit process ("AnyCPU" .NET program) becomes one (server/mapping.c), so like any
++     * 64-bit EXE it can live anywhere; the PE loader converts its header (convert_to_pe64). */
++    if (pe_mapping->image.image_flags & IMAGE_FLAGS_ComPlusNativeReady) limit_high = 0;
++#endif
+     main_module = NULL;
+ 
+     /* check if we can replace that mapping with the builtin */
+-- 
+2.54.0 (Apple Git-157)
+

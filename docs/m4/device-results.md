@@ -1,0 +1,60 @@
+# M4 on the phone: results
+
+iPhone 18 Pro, iOS 27.0.1. Each workstream was first tested on its own Wine build, then all three
+together on the merged `winios/apps` (patches `patches/wine/apps/0011` to `0021`). The app was
+built from a clean tree with only the finished workstreams' files (Audio and WoW64 were still
+being written in the shared tree).
+
+## .NET (DotNet-Mono, `docs/m4/dotnet.md`), 2026-12-21
+
+| Test | Mode | Result |
+|---|---|---|
+| `dnhello-x64.exe`, bottle made before .NET existed | JIT | `[dotnet] ok`; the launch added the link to Mono and the .NET registry keys; 5.1 s |
+| `dnhello-anycpu.exe`, same bottle | no JIT | `[dotnet] ok`, 64-bit process, 2.3 s |
+| `dnhello-anycpu.exe`, new bottle | JIT | `[dotnet] ok`, 6.6 s |
+| `dnforms-anycpu.exe` (Windows Forms) | no JIT | window shown, button clicked by the program, closed, `[winforms] ok` |
+| `dnhello-x86.exe`, `dnhello-anycpu32.exe` | - | refused: "32-bit .NET program (built for x86 only)" / "set to prefer 32-bit" |
+| AnyCPU console on the merged build | no JIT | `[dotnet] ok` |
+
+Notes: .NET programs start faster without JIT than with it here (2.3 s against 5 to 6.6 s): Mono
+writes fresh x86 code, which the dynarec translates again. Windows Forms comes up at 96 DPI, so
+its text is small on the phone (the program is not DPI-aware).
+
+## Graphics (Graphics-Vulkan, `docs/m4/graphics.md`), 2026-12-21
+
+All without JIT unless noted; Wine's Direct3D on Vulkan, MoltenVK 1.4.2, Metal.
+
+| Test | Result |
+|---|---|
+| `vkinfo-aarch64` (no window at all) | first build: hung at start (desktop thread, a once-guard deadlock in win32u's Vulkan setup); fixed (`0019`): `ok, Apple A20 Pro GPU, Vulkan 1.4.357, 126 device extensions` |
+| `vktri-aarch64` | `ok, 600 frames, 120.0 fps`; read-back checksum changes every frame, mean colour differs from the background |
+| `vktri-aarch64`, Vulkan before any window | `ok, 300 frames, 120.0 fps` |
+| `d3d11tri-aarch64` | feature level 11_0, `ok, 119.2 fps` (merged build: 121.1 fps, also with the device made before any window) |
+| `d3d9tri-aarch64` | vertex/pixel shader 3.0, `ok, 119.7 fps` |
+| `d3d11tri-x86_64` with JIT / interpreter | `ok`, 119.2 / 120.5 fps; identical checksum 0x69db30d2 at frame 240 in both modes |
+
+The adapter is reported as "Apple A20 Pro GPU" after `0021`. A window over the game (a dialog or
+menu) hides the game's layer while they overlap (known, `graphics.md`).
+
+## Input (Input-System, `docs/m4/input.md`), 2026-12-21
+
+`tests/pe-input/inputcheck-x86_64.exe` driven by `-input-script`, profile "WASD + mouse".
+
+| Step | Program received |
+|---|---|
+| Joystick at 0, 45, 90 ... 315 degrees, release | W; W+D; D; D+S; S; S+A; A; A+W; all up, each with its key-up |
+| W held by the keyboard and by the stick | one down, one up only after both let go |
+| J held, then focus lost | key repeats (rep 1), one key-up at focus loss, nothing at the later J up |
+| Mouse captured by the user, then by the program (ClipCursor + hidden cursor) | raw deltas 40,-10 and 30,5 / -30,-5 |
+| X1 button, wheel, horizontal wheel | raw buttons 0040/0080, wheel -120, hwheel 120 |
+| Virtual controller: connect, A, left stick, right trigger, disconnect | XInput connect, buttons 1000, lx -32768, rt 255, rumble 40000/20000, disconnect |
+| PC keyboard: Shift + A | Shift down, A down, `char 0041`, ups |
+| No JIT | diagonal, controller right stick, wheel all arrive |
+
+Host tests: input 657 of 657, app-flow 326. Real fingers, Bluetooth keyboard, mouse and
+controller: not tested yet (needs the owner; checklist in `input.md`).
+
+## Regression on the merged build
+
+Crash tests (null and SEH, x64 and ARM64, no JIT) as before; Notepad++ x64 without JIT (first
+window 0.46 s, typing through the input hub) and with JIT (1.53 s); `rtcheck` 20 of 20.

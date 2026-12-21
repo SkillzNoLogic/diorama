@@ -34,6 +34,9 @@ import os
 /// lines go to Documents/selftest.txt; the run's log is the bottle's (logs/run-*.log) and
 /// also Documents/wine.log (the same file under a second name), where the Mac scripts look.
 /// -wine-hello wins if both are given.
+/// Input (App/Input/InputSystem.swift, docs/m4/input.md): -input-profile=<name>, -input-log,
+/// -input-script=<action>@<s>[;…], -input-capture=auto|on|off, -input-touch-controls=off; read
+/// when the run starts (WineSession.begin), for this path and -wine-hello alike.
 enum RunHook {
     static func isRequested(_ args: [String]) -> Bool {
         args.contains { $0.hasPrefix("-run-bottle=") || $0.hasPrefix("-import-from-documents=") }

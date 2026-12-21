@@ -262,7 +262,7 @@ struct ImportSheet: View {
     }
 
     private func row(_ exe: FoundExecutable) -> some View {
-        let state = exe.pe.runnability(jitAttached: jit.debuggerAttached, signedCode: Runtime.hasSignedCode)
+        let state = exe.pe.runnability(jitAttached: jit.debuggerAttached, signedCode: Runtime.hasSignedCode, dotNet: Runtime.hasDotNet)
         return HStack(alignment: .top, spacing: 12) {
             Image(systemName: controller.selection.contains(exe.relativePath) ? "checkmark.circle.fill" : "circle")
                 .foregroundStyle(controller.selection.contains(exe.relativePath) ? Color.accentColor : Color.secondary)

@@ -157,6 +157,11 @@ rm -rf "${P}/drive_c/users/${USERNAME_GENERIC}/AppData/Local/Temp/"* "${P}/drive
 if [[ -n "${BOX64EC}" ]]; then
   cp "${BOX64EC}" "${P}/drive_c/windows/system32/box64ec.dll"
 fi
+# .NET (docs/m4/dotnet.md): the registry keys and C:\windows\Microsoft.NET files of Wine Mono's
+# support MSI; Mono itself stays in the app bundle (linked at launch by wi_wine.c). Needs vendor/wine-mono-*.
+if ls -d "${ROOT}"/vendor/wine-mono-*.*.[0-9] >/dev/null 2>&1; then
+  python3 -I "${HERE}/add-dotnet.py" apply "${P}" --wine-build "${BUILD}"
+fi
 
 MANIFEST="${WORK}/manifest.txt"
 {

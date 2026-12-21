@@ -1,0 +1,388 @@
+From 8e6a5d38f8f054190bdd3b3d3611f67359f7ecbf Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 18:29:00 +1100
+Subject: [PATCH 15/21] WINIOS: wineuikit.drv: Vulkan surfaces on CAMetalLayers
+ of the app (VK_EXT_metal_surface).
+
+The display host table grows by four optional functions (metal_surface_create, _update,
+_presented, _destroy); __wine_uikit_set_host takes the old, shorter table too.
+---
+ dlls/wineuikit.drv/Makefile.in |   1 +
+ dlls/wineuikit.drv/init.c      |  12 +-
+ dlls/wineuikit.drv/uikitdrv.h  |   5 +
+ dlls/wineuikit.drv/vulkan.c    | 227 +++++++++++++++++++++++++++++++++
+ dlls/wineuikit.drv/window.c    |  16 +++
+ include/wine/winios_display.h  |  29 +++++
+ 6 files changed, 288 insertions(+), 2 deletions(-)
+ create mode 100644 dlls/wineuikit.drv/vulkan.c
+
+diff --git a/dlls/wineuikit.drv/Makefile.in b/dlls/wineuikit.drv/Makefile.in
+index 9910be8..1b4518a 100644
+--- a/dlls/wineuikit.drv/Makefile.in
++++ b/dlls/wineuikit.drv/Makefile.in
+@@ -9,4 +9,5 @@ SOURCES = \
+ 	dllmain.c \
+ 	init.c \
+ 	input.c \
++	vulkan.c \
+ 	window.c
+diff --git a/dlls/wineuikit.drv/init.c b/dlls/wineuikit.drv/init.c
+index 4b0845e..1dbd9a8 100644
+--- a/dlls/wineuikit.drv/init.c
++++ b/dlls/wineuikit.drv/init.c
+@@ -49,10 +49,16 @@ static UINT screen_dpi = USER_DEFAULT_SCREEN_DPI;
+ int __wine_uikit_set_host( const struct winios_display_host *host )
+ {
+     if (driver_started) return -2;
+-    if (!host || host->version != WINIOS_DISPLAY_HOST_VERSION || host->size < sizeof(*host) ||
++    if (!host || host->version != WINIOS_DISPLAY_HOST_VERSION || host->size < WINIOS_DISPLAY_HOST_SIZE_V1 ||
+         !host->get_display_info || !host->present)
+         return -1;
+-    uikit_host = *host;
++    /* an app built with an older header passes a shorter table: the rest stays NULL */
++    memset( &uikit_host, 0, sizeof(uikit_host) );
++    memcpy( &uikit_host, host, min( host->size, sizeof(uikit_host) ));
++    uikit_host.size = sizeof(uikit_host);
++    if (!WINIOS_DISPLAY_HOST_HAS( host, metal_surface_create ) || !WINIOS_DISPLAY_HOST_HAS( host, metal_surface_update ) ||
++        !WINIOS_DISPLAY_HOST_HAS( host, metal_surface_presented ) || !WINIOS_DISPLAY_HOST_HAS( host, metal_surface_destroy ))
++        uikit_host.metal_surface_create = NULL;  /* all or nothing */
+     host_set = 1;
+     return 0;
+ }
+@@ -125,6 +131,8 @@ static const struct user_driver_funcs uikit_drv_funcs =
+     .pWindowPosChanging = UIKIT_WindowPosChanging,
+     .pCreateWindowSurface = UIKIT_CreateWindowSurface,
+     .pWindowPosChanged = UIKIT_WindowPosChanged,
++    .pCreateClientSurface = UIKIT_CreateClientSurface,
++    .pVulkanInit = UIKIT_VulkanInit,
+ };
+ 
+ /***********************************************************************
+diff --git a/dlls/wineuikit.drv/uikitdrv.h b/dlls/wineuikit.drv/uikitdrv.h
+index 8fb18c4..fbf2ca3 100644
+--- a/dlls/wineuikit.drv/uikitdrv.h
++++ b/dlls/wineuikit.drv/uikitdrv.h
+@@ -45,6 +45,11 @@ extern struct winios_display_host uikit_host;
+ extern int screen_width;
+ extern int screen_height;
+ 
++/* vulkan.c */
++extern struct client_surface *UIKIT_CreateClientSurface( HWND hwnd, int format, BOOL raw );
++extern UINT UIKIT_VulkanInit( UINT version, void *vulkan_handle, const struct vulkan_driver_funcs **driver_funcs );
++extern BOOL uikit_get_visible_rect( HWND hwnd, RECT *rect );
++
+ /* window.c */
+ extern BOOL UIKIT_CreateWindow( HWND hwnd );
+ extern void UIKIT_DestroyWindow( HWND hwnd );
+diff --git a/dlls/wineuikit.drv/vulkan.c b/dlls/wineuikit.drv/vulkan.c
+new file mode 100644
+index 0000000..da8cead
+--- /dev/null
++++ b/dlls/wineuikit.drv/vulkan.c
+@@ -0,0 +1,227 @@
++/*
++ * wineuikit.drv: Vulkan surfaces on a CAMetalLayer of the app (MoltenVK)
++ *
++ * Copyright 2026 WiniOS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * win32u owns Vulkan instances, surfaces and swapchains (dlls/win32u/vulkan.c) and loads
++ * MoltenVK (SONAME_LIBVULKAN). This file only provides the host surface: every Windows
++ * window that gets a Vulkan surface gets a CAMetalLayer from the app (winios_display.h,
++ * metal_surface_*), which MoltenVK renders into and the app shows above the desktop image
++ * at the window's client rectangle. The bitmap compositor (window.c) is not involved.
++ *
++ * Without the host functions or without vkCreateMetalSurfaceEXT the driver says "not
++ * implemented" and win32u uses headless surfaces: programs run, nothing is shown.
++ * Model: dlls/winemac.drv/vulkan.c and the client surface part of winemac.drv/window.c.
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <dlfcn.h>
++#include <stdarg.h>
++#include <stdlib.h>
++
++#include "uikitdrv.h"
++#include "wine/vulkan_driver.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(vulkan);
++
++struct uikit_client_surface
++{
++    struct client_surface client;
++    void                 *layer;      /* CAMetalLayer of the app, NULL if it gave none */
++    RECT                  rect;       /* last rectangle sent to the app */
++    int                   visible;    /* last visibility sent to the app */
++    BOOL                  sent;       /* rect / visible have been sent at least once */
++};
++
++static const struct client_surface_funcs uikit_client_surface_funcs;
++
++static struct uikit_client_surface *impl_from_client_surface( struct client_surface *client )
++{
++    if (client->funcs != &uikit_client_surface_funcs) return NULL;
++    return CONTAINING_RECORD( client, struct uikit_client_surface, client );
++}
++
++/* tell the app where the layer is; requires win32u's surfaces lock (all callers have it) */
++static void send_placement( struct uikit_client_surface *surface, int visible )
++{
++    struct client_surface *client = &surface->client;
++    RECT top = {0}, rect;
++
++    if (!surface->layer) return;
++    if (visible && client->toplevel && uikit_get_visible_rect( client->toplevel, &top ))
++    {
++        rect = client->monitor_rect;   /* relative to the top-level window's visible rect */
++        OffsetRect( &rect, top.left, top.top );
++        if (!NtUserIsWindowVisible( client->hwnd ) || (NtUserGetWindowLongW( client->toplevel, GWL_STYLE ) & WS_MINIMIZE))
++            visible = 0;
++    }
++    else
++    {
++        SetRectEmpty( &rect );
++        visible = 0;
++    }
++    if (rect.right <= rect.left || rect.bottom <= rect.top) visible = 0;
++    if (surface->sent && surface->visible == visible && EqualRect( &surface->rect, &rect )) return;
++
++    TRACE( "%s layer %p rect %s visible %d\n", debugstr_client_surface( client ), surface->layer,
++           wine_dbgstr_rect( &rect ), visible );
++    surface->rect = rect;
++    surface->visible = visible;
++    surface->sent = TRUE;
++    uikit_host.metal_surface_update( surface->layer, rect.left, rect.top, rect.right, rect.bottom, visible );
++}
++
++static void uikit_client_surface_destroy( struct client_surface *client )
++{
++    struct uikit_client_surface *surface = impl_from_client_surface( client );
++
++    TRACE( "%s layer %p\n", debugstr_client_surface( client ), surface->layer );
++    if (surface->layer) uikit_host.metal_surface_destroy( surface->layer );
++    surface->layer = NULL;
++}
++
++static void uikit_client_surface_detach( struct client_surface *client )
++{
++    struct uikit_client_surface *surface = impl_from_client_surface( client );
++
++    TRACE( "%s\n", debugstr_client_surface( client ));
++    send_placement( surface, 0 );
++}
++
++static void uikit_client_surface_update( struct client_surface *client )
++{
++    struct uikit_client_surface *surface = impl_from_client_surface( client );
++
++    send_placement( surface, 1 );
++}
++
++static void uikit_client_surface_present( struct client_surface *client, HDC hdc )
++{
++    struct uikit_client_surface *surface = impl_from_client_surface( client );
++
++    if (surface->layer) uikit_host.metal_surface_presented( surface->layer );
++}
++
++static const struct client_surface_funcs uikit_client_surface_funcs =
++{
++    .size = sizeof(struct uikit_client_surface),
++    .destroy = uikit_client_surface_destroy,
++    .detach = uikit_client_surface_detach,
++    .update = uikit_client_surface_update,
++    .present = uikit_client_surface_present,
++};
++
++/***********************************************************************
++ *           UIKIT_CreateClientSurface
++ */
++struct client_surface *UIKIT_CreateClientSurface( HWND hwnd, int format, BOOL raw )
++{
++    struct uikit_client_surface *surface;
++
++    if (!(surface = client_surface_create( &uikit_client_surface_funcs, hwnd, format, raw ))) return NULL;
++    /* OpenGL (format != 0) has no host surface here: only Vulkan gets a layer */
++    if (!format && uikit_host.metal_surface_create)
++        surface->layer = uikit_host.metal_surface_create( (UINT_PTR)hwnd );
++    TRACE( "hwnd %p format %d raw %u -> %s layer %p\n", hwnd, format, raw,
++           debugstr_client_surface( &surface->client ), surface->layer );
++    return &surface->client;
++}
++
++/* vulkan driver functions */
++
++static VkResult uikit_vulkan_surface_create( struct client_surface *client, const struct vulkan_instance *instance,
++                                             VkSurfaceKHR *handle )
++{
++    struct uikit_client_surface *surface = impl_from_client_surface( client );
++    VkMetalSurfaceCreateInfoEXT info = { .sType = VK_STRUCTURE_TYPE_METAL_SURFACE_CREATE_INFO_EXT };
++    VkResult res;
++
++    TRACE( "%s %p %p\n", debugstr_client_surface( client ), instance, handle );
++
++    if (!surface || !surface->layer)
++    {
++        ERR( "%s has no Metal layer\n", debugstr_client_surface( client ));
++        return VK_ERROR_INCOMPATIBLE_DRIVER;
++    }
++    if (!instance->p_vkCreateMetalSurfaceEXT) return VK_ERROR_EXTENSION_NOT_PRESENT;
++
++    info.pLayer = surface->layer;
++    if ((res = instance->p_vkCreateMetalSurfaceEXT( instance->host.instance, &info, NULL, handle )))
++    {
++        ERR( "vkCreateMetalSurfaceEXT failed, res %d\n", res );
++        return res;
++    }
++    TRACE( "created surface 0x%s on layer %p\n", wine_dbgstr_longlong( *handle ), surface->layer );
++    return VK_SUCCESS;
++}
++
++static VkBool32 uikit_get_physical_device_presentation_support( struct vulkan_physical_device *physical_device,
++                                                                uint32_t index )
++{
++    return VK_TRUE;
++}
++
++static void uikit_map_instance_extensions( struct vulkan_instance_extensions *extensions )
++{
++    if (extensions->has_VK_KHR_win32_surface) extensions->has_VK_EXT_metal_surface = 1;
++    if (extensions->has_VK_EXT_metal_surface) extensions->has_VK_KHR_win32_surface = 1;
++}
++
++static void uikit_map_device_extensions( struct vulkan_device_extensions *extensions )
++{
++}
++
++static const struct vulkan_driver_funcs uikit_vulkan_driver_funcs =
++{
++    .p_vulkan_surface_create = uikit_vulkan_surface_create,
++    .p_get_physical_device_presentation_support = uikit_get_physical_device_presentation_support,
++    .p_map_instance_extensions = uikit_map_instance_extensions,
++    .p_map_device_extensions = uikit_map_device_extensions,
++};
++
++/***********************************************************************
++ *           UIKIT_VulkanInit
++ */
++UINT UIKIT_VulkanInit( UINT version, void *vulkan_handle, const struct vulkan_driver_funcs **driver_funcs )
++{
++    if (version != WINE_VULKAN_DRIVER_VERSION)
++    {
++        ERR( "version mismatch, win32u wants %u but driver has %u\n", version, WINE_VULKAN_DRIVER_VERSION );
++        return STATUS_INVALID_PARAMETER;
++    }
++    if (!uikit_host.metal_surface_create)
++    {
++        WARN( "the app has no Metal layers: Vulkan renders to headless surfaces\n" );
++        return STATUS_NOT_IMPLEMENTED;
++    }
++    if (!vulkan_handle || !dlsym( vulkan_handle, "vkCreateMetalSurfaceEXT" ))
++    {
++        ERR( "the Vulkan library has no vkCreateMetalSurfaceEXT: Vulkan renders to headless surfaces\n" );
++        return STATUS_NOT_IMPLEMENTED;
++    }
++    TRACE( "Vulkan surfaces on Metal layers of the app\n" );
++    *driver_funcs = &uikit_vulkan_driver_funcs;
++    return STATUS_SUCCESS;
++}
+diff --git a/dlls/wineuikit.drv/window.c b/dlls/wineuikit.drv/window.c
+index 5e099a5..8624319 100644
+--- a/dlls/wineuikit.drv/window.c
++++ b/dlls/wineuikit.drv/window.c
+@@ -134,6 +134,22 @@ static struct uikit_win_data *get_win_data( HWND hwnd )
+     return data;
+ }
+ 
++/* Where a top-level window is on the desktop image, for vulkan.c. FALSE if it is unknown or hidden. */
++BOOL uikit_get_visible_rect( HWND hwnd, RECT *rect )
++{
++    struct uikit_win_data *data;
++    BOOL visible = FALSE;
++
++    pthread_mutex_lock( &win_data_mutex );
++    if ((data = find_win_data( hwnd )))
++    {
++        *rect = data->rect;
++        visible = data->visible;
++    }
++    pthread_mutex_unlock( &win_data_mutex );
++    return visible;
++}
++
+ static BOOL is_top_level( HWND hwnd )
+ {
+     HWND parent = NtUserGetAncestor( hwnd, GA_PARENT );
+diff --git a/include/wine/winios_display.h b/include/wine/winios_display.h
+index 0f5eed8..ec79e01 100644
+--- a/include/wine/winios_display.h
++++ b/include/wine/winios_display.h
+@@ -70,8 +70,36 @@ struct winios_display_host
+      * exits, but its contents change at any time: copy what is needed during the call. */
+     void (*present)( const void *pixels, int width, int height, int stride,
+                      int left, int top, int right, int bottom );
++
++    /* ---- Vulkan (docs/m4/graphics.md). Optional: a shorter table (size ends above) or NULL
++     * functions mean "no Vulkan on screen" (Vulkan still renders, to a headless surface).
++     *
++     * One CAMetalLayer per Vulkan surface of a Windows window. The driver hands the layer to
++     * MoltenVK (VK_EXT_metal_surface), which renders into it from the program's own threads;
++     * the app shows the layer above the desktop image. These are called on Wine threads, the
++     * last three with win32u's client surface lock held: same rules as above (no blocking, no
++     * calls into Wine). Main-thread work (adding the layer to a view, moving it) has to be
++     * dispatched by the app. */
++
++    /* A Windows window wants a Vulkan surface: return a new CAMetalLayer (as a retained
++     * pointer, CFBridgingRetain), or NULL. hwnd is for log messages only. */
++    void *(*metal_surface_create)( unsigned long long hwnd );
++    /* Where the surface is: its client rectangle in desktop image pixels (the same pixels as
++     * present()), and whether it can be seen. Called after create and whenever the window
++     * moves, changes size, is shown or hidden. */
++    void (*metal_surface_update)( void *layer, int left, int top, int right, int bottom, int visible );
++    /* The program presented a frame (after vkQueuePresentKHR, on the rendering thread). */
++    void (*metal_surface_presented)( void *layer );
++    /* The surface is gone: release the layer. */
++    void (*metal_surface_destroy)( void *layer );
+ };
+ 
++/* size of the table before the Vulkan functions were added: the smallest size the driver takes */
++#define WINIOS_DISPLAY_HOST_SIZE_V1 __builtin_offsetof( struct winios_display_host, metal_surface_create )
++/* nonzero if the host table h (of h->size bytes) has the function field f, and it is set */
++#define WINIOS_DISPLAY_HOST_HAS(h, f) \
++    ((h)->size >= __builtin_offsetof( struct winios_display_host, f ) + sizeof((h)->f) && (h)->f)
++
+ /* pointer event flags (same values as the Win32 MOUSEEVENTF_* flags) */
+ #define WINIOS_POINTER_MOVE        0x0001
+ #define WINIOS_POINTER_LEFT_DOWN   0x0002
+@@ -93,6 +121,7 @@ struct winios_display_host
+  * desktop thread. They return 0, or -1 if the driver isn't running or the queue is full. */
+ 
+ /* Sets the host table (copied). Returns 0, -1 for a bad table, -2 if the driver already runs. */
++/* (host->size bytes of it are copied; at least WINIOS_DISPLAY_HOST_SIZE_V1.) */
+ extern WINIOS_DISPLAY_API int __wine_uikit_set_host( const struct winios_display_host *host );
+ /* x, y: desktop pixel coordinates. */
+ extern WINIOS_DISPLAY_API int __wine_uikit_pointer_event( int x, int y, unsigned int flags, int wheel );
+-- 
+2.54.0 (Apple Git-157)
+

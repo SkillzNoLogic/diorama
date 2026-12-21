@@ -43,7 +43,7 @@
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 WB="${WINE_BUILD:-$ROOT/build/wine-ios}"
-OUT="$ROOT/build/wine-runtime"
+OUT="${WINE_RUNTIME:-$ROOT/build/wine-runtime}"   # WINE_RUNTIME: stage somewhere else, e.g. to inspect
 NTDLL_BRANCH="${NTDLL_BRANCH:-HEAD}"
 STRIP=1; ALL_NLS=1; X64=0; PREFIX_TEMPLATE=1; GUI=0; APPS=0
 # PE modules for a windowed program: user32's import closure, plus what user32/win32u load
@@ -170,7 +170,9 @@ fi
 
 # ---- desktop application set (--apps): scripts/dll-sets/apps.txt + their unix modules -------
 if [ $APPS = 1 ]; then
-  APP_DLLS=$(cat "$ROOT/scripts/dll-sets/apps.txt" "$ROOT/scripts/dll-sets/accessories.txt" "$ROOT/scripts/dll-sets/runtimes.txt" | grep -v '^#' | tr '\n' ' ')
+  APP_DLLS=$(cat "$ROOT/scripts/dll-sets/apps.txt" "$ROOT/scripts/dll-sets/accessories.txt" "$ROOT/scripts/dll-sets/runtimes.txt" "$ROOT/scripts/dll-sets/dotnet.txt" "$ROOT/scripts/dll-sets/input.txt" | grep -v '^#' | tr '\n' ' ')
+  grep -qs MoltenVK "$WB/include/config.h" && APP_DLLS="$APP_DLLS $(grep -v '^#' "$ROOT/scripts/dll-sets/graphics.txt" | tr '\n' ' ')"   # Vulkan builds only (docs/m4/graphics.md)
+  if [ -f "$WB/dlls/winecoreaudio.drv/winecoreaudio.so" ]; then APP_DLLS="$APP_DLLS $(grep -v '^#' "$ROOT/scripts/dll-sets/audio.txt" | tr '\n' ' ')"; cp "$WB/dlls/winecoreaudio.drv/winecoreaudio.so" "$OUT/wine/lib/wine/aarch64-unix/"; echo "apps: winecoreaudio.so + audio.txt (sound builds only, docs/m4/audio.md)" | tee -a "$MAN"; cp "$ROOT"/tests/pe-audio/build/*.exe "$OUT/tests/" 2>/dev/null || true; fi
   DLLS="$DLLS $APP_DLLS"
   for d in $APP_DLLS; do
     b="${d%.*}"
@@ -222,10 +224,19 @@ if git -C "$ROOT/vendor/wine" cat-file -e "$NTDLL_BRANCH:include/wine/winios_hos
 fi
 
 if [ $GUI = 1 ]; then
-  # Display driver <-> app interface (docs/m3/display-driver.md); the app has its own copy.
-  cp "$ROOT/vendor/wine/include/wine/winios_display.h" "$OUT/include/winios_display.h"
-  tail -n +3 "$ROOT/App/Runtime/winios_display.h" | cmp -s - "$OUT/include/winios_display.h" \
-    || echo "WARNING: App/Runtime/winios_display.h differs from vendor/wine include/wine/winios_display.h" | tee -a "$MAN"
+  # Display driver <-> app interface (docs/m3/display-driver.md); the app has its own copy. Compared with
+  # the committed header of the tree $WB was built from (its Makefile's srcdir). An older header there is
+  # fine if the app's copy only adds lines to it (the host table grows at its end, docs/m4/graphics.md).
+  WSRC=$(sed -n 's/^srcdir = //p' "$WB/Makefile" 2>/dev/null | head -1); [ -d "${WSRC:-}" ] || WSRC="$ROOT/vendor/wine"
+  git -C "$WSRC" show HEAD:include/wine/winios_display.h > "$OUT/include/winios_display.h" 2>/dev/null \
+    || cp "$WSRC/include/wine/winios_display.h" "$OUT/include/winios_display.h"
+  if ! tail -n +3 "$ROOT/App/Runtime/winios_display.h" | cmp -s - "$OUT/include/winios_display.h"; then
+    if tail -n +3 "$ROOT/App/Runtime/winios_display.h" | diff "$OUT/include/winios_display.h" - | grep -q '^<'; then
+      echo "WARNING: App/Runtime/winios_display.h differs from ${WSRC#$ROOT/} include/wine/winios_display.h" | tee -a "$MAN"
+    else
+      echo "note: App/Runtime/winios_display.h only adds to ${WSRC#$ROOT/}'s include/wine/winios_display.h (compatible)" | tee -a "$MAN"
+    fi
+  fi
 fi
 
 # ---- test program + prefix template ------------------------------------------------------
@@ -246,7 +257,8 @@ if [ $X64 = 1 ]; then
 fi
 if [ $GUI = 1 ]; then
   for t in "$ROOT"/tests/pe-hello/build/hello-gui-*.exe "$ROOT"/tests/pe-gui/build/*.exe \
-           "$ROOT"/tests/pe-crash/build/*.exe "$ROOT"/tests/perf/build/*.exe; do
+           "$ROOT"/tests/pe-crash/build/*.exe "$ROOT"/tests/perf/build/*.exe "$ROOT"/tests/pe-gfx/build/*.exe \
+           "$ROOT"/tests/pe-input/build/*.exe; do
     [ -f "$t" ] && cp "$t" "$OUT/tests/"
   done
 fi

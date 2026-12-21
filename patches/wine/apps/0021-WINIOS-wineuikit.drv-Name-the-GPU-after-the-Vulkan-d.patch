@@ -1,0 +1,28 @@
+From cf972d3d12fa430fdadf96b0397352abfa467a4d Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 19:02:30 +1100
+Subject: [PATCH 21/21] WINIOS: wineuikit.drv: Name the GPU after the Vulkan
+ device.
+
+---
+ dlls/wineuikit.drv/init.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/wineuikit.drv/init.c b/dlls/wineuikit.drv/init.c
+index 1dbd9a8..cb8dd31 100644
+--- a/dlls/wineuikit.drv/init.c
++++ b/dlls/wineuikit.drv/init.c
+@@ -86,7 +86,9 @@ static UINT UIKIT_UpdateDisplayDevices( const struct gdi_device_manager *device_
+     SetRect( &gdi_monitor.rc_monitor, 0, 0, screen_width, screen_height );
+     gdi_monitor.rc_work = gdi_monitor.rc_monitor;
+ 
+-    device_manager->add_gpu( "UIKit", &pci_id, NULL, param );
++    /* "Wine Adapter": win32u then names it after the Vulkan GPU (e.g. "Apple A18 Pro GPU"), which
++     * is what Direct3D programs see as the adapter description */
++    device_manager->add_gpu( "Wine Adapter", &pci_id, NULL, param );
+     device_manager->add_source( "Default", source_flags, screen_dpi, param );
+     device_manager->add_monitor( &gdi_monitor, param );
+ 
+-- 
+2.54.0 (Apple Git-157)
+

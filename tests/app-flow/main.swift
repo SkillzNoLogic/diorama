@@ -375,6 +375,79 @@ group("pe: synthetic") {
     check(!pe.runnability(jitAttached: true, signedCode: true).canRun, "32-bit: blocked")
 }
 
+// .NET programs (docs/m4/dotnet.md): AnyCPU runs as x64 through Wine Mono, x86-only is refused.
+group("pe: .NET synthetic") {
+    // PE32, i386, one section .text at RVA 0x2000 / file 0x200, CLR header at RVA 0x2008
+    func dotnet(flags: UInt32, magic64: Bool = false, machine: UInt16 = 0x014C) throws -> PEInfo {
+        var d = Data(count: 0x400)
+        func put16(_ o: Int, _ v: UInt16) { d[o] = UInt8(v & 0xff); d[o + 1] = UInt8(v >> 8) }
+        func put32(_ o: Int, _ v: UInt32) { put16(o, UInt16(v & 0xffff)); put16(o + 2, UInt16(v >> 16)) }
+        put16(0, 0x5A4D); put32(0x3C, 0x80); put32(0x80, 0x4550)
+        let coff = 0x84, opt = 0x98
+        put16(coff, machine); put16(coff + 2, 1)
+        let optSize = magic64 ? 240 : 224
+        put16(coff + 16, UInt16(optSize))
+        put16(opt, magic64 ? 0x20B : 0x10B); put16(opt + 68, 3)
+        put32(opt + (magic64 ? 108 : 92), 16)
+        put32((opt + (magic64 ? 112 : 96)) + 14 * 8, 0x2008); put32((opt + (magic64 ? 112 : 96)) + 14 * 8 + 4, 72)
+        let sec = opt + optSize
+        put32(sec + 8, 0x1000); put32(sec + 12, 0x2000); put32(sec + 16, 0x200); put32(sec + 20, 0x200)
+        put32(0x208, 72); put32(0x208 + 16, flags)
+        return try PEInfo.parse(d)
+    }
+    let any = try dotnet(flags: 0x1)
+    check(any.isDotNet && any.corFlags == 1 && any.dotNetTarget == .anyCPU && any.processMachine == .x64,
+          "AnyCPU: \(any.summary)")
+    check(any.runnability(jitAttached: true, signedCode: true, dotNet: true).isReady, "AnyCPU + Mono + JIT: ready")
+    check(any.runnability(jitAttached: false, signedCode: true, dotNet: true).canRun, "AnyCPU + Mono, no JIT: runs (interpreter)")
+    check(!any.runnability(jitAttached: true, signedCode: true, dotNet: false).canRun, "AnyCPU without Mono in the bundle: blocked")
+    check(!any.runnability(jitAttached: false, signedCode: false, dotNet: true).canRun, "AnyCPU, no JIT, no signed code: blocked")
+    let pref = try dotnet(flags: 0x2_0003)      // what csc writes for /platform:anycpu32bitpreferred
+    check(pref.dotNetTarget == .prefers32Bit && pref.processMachine == .x86, "prefer 32-bit: a 32-bit process, as in Wine")
+    check(!pref.runnability(jitAttached: true, signedCode: true, dotNet: true).canRun
+          && pref.runnability(jitAttached: true, signedCode: true, dotNet: true).note.contains("prefer 32-bit"), "prefer 32-bit: blocked, says why")
+    let x86 = try dotnet(flags: 0x3)
+    check(x86.dotNetTarget == .x86Only && !x86.runnability(jitAttached: true, signedCode: true, dotNet: true).canRun,
+          "32-bit required: blocked")
+    check(x86.runnability(jitAttached: true, signedCode: true, dotNet: true).note.contains("32-bit .NET"), "32-bit .NET: says why")
+    let mixed = try dotnet(flags: 0x0)
+    check(mixed.dotNetTarget == .x86Only, "PE32 .NET with native code (not IL only): treated as 32-bit")
+    let x64 = try dotnet(flags: 0x1, magic64: true, machine: 0x8664)
+    check(x64.dotNetTarget == .native && x64.processMachine == .x64
+          && x64.runnability(jitAttached: true, signedCode: true, dotNet: true).isReady, "x64 .NET + Mono + JIT: ready")
+    let arm = try dotnet(flags: 0x1, magic64: true, machine: 0xAA64)
+    check(!arm.runnability(jitAttached: true, signedCode: true, dotNet: true).canRun, "ARM64 .NET: blocked (Mono is x64)")
+    // records saved by an older WiniOS have no corFlags
+    let old = try JSONDecoder().decode(PEInfo.self, from: Data(#"{"machine":"x86","subsystem":"console","isDotNet":true}"#.utf8))
+    check(old.corFlags == nil && old.dotNetTarget == .unknown32 && !old.runnability(jitAttached: true, signedCode: true, dotNet: true).canRun,
+          "old record of a 32-bit .NET program: blocked, asks to add it again")
+    let round = try JSONDecoder().decode(PEInfo.self, from: try JSONEncoder().encode(any))
+    check(round == any, "corFlags survive the bottle file")
+    let native = PEInfo(machine: .x64, subsystem: .gui, isDotNet: false)
+    check(native.runnability(jitAttached: true, signedCode: true, dotNet: false) == native.runnability(jitAttached: true, signedCode: true),
+          "the .NET rule changes nothing for other programs")
+}
+let dotnetExes = repo.appendingPathComponent("tests/pe-dotnet/build")
+if fm.fileExists(atPath: dotnetExes.appendingPathComponent("dnhello-anycpu.exe").path) {
+    group("pe: .NET test programs") {
+        func pe(_ n: String) throws -> PEInfo { try PEInfo.read(from: dotnetExes.appendingPathComponent(n)) }
+        let x64 = try pe("dnhello-x64.exe"), any = try pe("dnhello-anycpu.exe"), arm = try pe("dnhello-arm64.exe")
+        check(x64.machine == .x64 && x64.dotNetTarget == .native, "dnhello-x64: \(x64.summary)")
+        check(any.machine == .x86 && any.dotNetTarget == .anyCPU, "dnhello-anycpu: \(any.summary)")
+        check(arm.machine == .arm64 && !arm.runnability(jitAttached: true, signedCode: true, dotNet: true).canRun, "dnhello-arm64: \(arm.summary)")
+        if fm.fileExists(atPath: dotnetExes.appendingPathComponent("dnhello-x86.exe").path) {
+            let x86 = try pe("dnhello-x86.exe"), pref = try pe("dnhello-anycpu32.exe")
+            check(x86.dotNetTarget == .x86Only, "dnhello-x86: \(x86.summary)")
+            check(pref.dotNetTarget == .prefers32Bit && !pref.runnability(jitAttached: true, signedCode: true, dotNet: true).canRun,
+                  "dnhello-anycpu32: \(pref.summary)")
+        }
+        let gui = try pe("dnforms-anycpu.exe")
+        check(gui.subsystem == .gui && gui.processMachine == .x64, "dnforms-anycpu: \(gui.summary)")
+    }
+} else {
+    skippedGroups.append(".NET test programs (tests/pe-dotnet/build.sh not run)")
+}
+
 // MARK: run records
 
 group("run record") {

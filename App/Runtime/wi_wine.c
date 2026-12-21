@@ -659,6 +659,67 @@ static void refresh_shared_drive(const char *prefix_dir) {
         wi_wine_log("prefix: could not link D: to %s: %s", target, strerror(errno));
 }
 
+// .NET programs (docs/m4/dotnet.md): Wine Mono is in the bundle once, wine/share/wine/mono/
+// wine-mono-<version>, and C:\windows\mono\mono-2.0 (where mscoree looks first) links to it; the
+// bundle path changes with every install, so the link is checked at every launch. A bottle that
+// lacks the .NET registry keys (made before they were in the template) also gets those and the
+// C:\windows\Microsoft.NET files, from wine/share/wine/mono/prefix (scripts/stage-wine-mono.sh).
+static bool file_contains(const char *path, const char *text) {
+    int fd = open(path, O_RDONLY);
+    struct stat st;
+    bool found = false;
+    if (fd < 0) return false;
+    if (!fstat(fd, &st) && st.st_size > 0) {
+        void *m = mmap(NULL, (size_t)st.st_size, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (m != MAP_FAILED) { found = memmem(m, (size_t)st.st_size, text, strlen(text)) != NULL; munmap(m, (size_t)st.st_size); }
+    }
+    close(fd);
+    return found;
+}
+
+static void refresh_mono(const char *prefix_dir) {
+    char dir[1200], name[256] = "", target[1500], link[1300], cur[1500], q[1400];
+    struct stat st;
+    bundle_path(dir, sizeof dir, "wine/share/wine/mono");
+    DIR *d = opendir(dir);
+    if (!d) return;   // this build has no .NET
+    struct dirent *e;
+    while ((e = readdir(d)))
+        if (!strncmp(e->d_name, "wine-mono-", 10) && strcmp(e->d_name, name) > 0) strlcpy(name, e->d_name, sizeof name);
+    closedir(d);
+    if (!name[0]) return;
+    snprintf(target, sizeof target, "%s/%s", dir, name);
+    snprintf(link, sizeof link, "%s/drive_c/windows/mono", prefix_dir);
+    mkdirs(link);
+    strlcat(link, "/mono-2.0", sizeof link);
+    ssize_t n = readlink(link, cur, sizeof cur - 1);
+    if (n > 0) cur[n] = 0;
+    if (n <= 0 || strcmp(cur, target)) {
+        if (lstat(link, &st) == 0 && !S_ISLNK(st.st_mode))
+            wi_wine_log("prefix: C:\\windows\\mono\\mono-2.0 is a folder of its own; not linking %s", name);
+        else if (unlink(link), symlink(target, link) == 0)
+            wi_wine_log("prefix: C:\\windows\\mono\\mono-2.0 is the app's %s (.NET)", name);
+        else
+            wi_wine_log("prefix: could not link C:\\windows\\mono\\mono-2.0: %s", strerror(errno));
+    }
+    snprintf(q, sizeof q, "%s/system.reg", prefix_dir);
+    if (!exists(q) || file_contains(q, "[Software\\\\Microsoft\\\\NET Framework Setup\\\\NDP\\\\v4\\\\Full]")) return;
+    char src[1300], dst[1300];
+    snprintf(src, sizeof src, "%s/prefix/drive_c", dir);
+    snprintf(dst, sizeof dst, "%s/drive_c", prefix_dir);
+    int files = exists(src) ? merge_tree(src, dst) : -1;
+    snprintf(src, sizeof src, "%s/prefix/system.reg.add", dir);
+    int in = open(src, O_RDONLY), out = open(q, O_WRONLY | O_APPEND);
+    bool ok = in >= 0 && out >= 0 && write(out, "\n", 1) == 1;
+    char buf[16384];
+    ssize_t r;
+    while (ok && (r = read(in, buf, sizeof buf)) > 0) ok = write(out, buf, (size_t)r) == r;
+    if (in >= 0) close(in);
+    if (out >= 0) close(out);
+    wi_wine_log("prefix: .NET registry keys %s, C:\\windows\\Microsoft.NET files %s", ok ? "added" : "NOT added",
+                files == 0 ? "added" : "NOT added");
+}
+
 int wi_wine_launch_ex(const wi_wine_options *o, const char *prefix_dir,
                       const char *exe_windows_path, int argc, const char *const *argv) {
     if (g_launched) { set_error("Wine was already launched in this process (one run per launch)"); return -1; }
@@ -678,6 +739,7 @@ int wi_wine_launch_ex(const wi_wine_options *o, const char *prefix_dir,
     }
     refresh_translator(prefix_dir);
     refresh_shared_drive(prefix_dir);
+    refresh_mono(prefix_dir);
 
     // 1. Executable memory. Before stdio capture so failures show in the app's own stderr too.
     g_launch_started = true;

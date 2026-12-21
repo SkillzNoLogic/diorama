@@ -7,6 +7,8 @@
 #                        runtime, scripts/bootstrap-wine-mono.sh --arm64; experiments only)
 #   dnforms-x64.exe, dnforms-anycpu.exe, dnforms-arm64.exe   Windows Forms window
 #   dnxna-x64.exe        FNA (XNA replacement) load check
+#   dnhello-x86.exe      PE32 marked "32-bit required": WiniOS refuses it (no 32-bit yet)
+#   dnhello-anycpu32.exe PE32 "AnyCPU, prefer 32-bit" (flags 0x20003): a 32-bit process in Wine too
 #
 # Compiler: the C# compiler (Roslyn) of the `dotnet` SDK that is on the PATH, run as
 # `dotnet <sdk>/Roslyn/bincore/csc.dll`. Nothing is installed or downloaded: the reference
@@ -38,6 +40,9 @@ for p in x64 anycpu arm64; do
   csc "dnhello-$p.exe" exe "$p" dnhello.cs
   csc "dnforms-$p.exe" winexe "$p" dnforms.cs "$API/System.Windows.Forms.dll" "$API/System.Drawing.dll"
 done
+# For the app's PE header rules only (tests/app-flow): x86-only and "prefer 32-bit" programs.
+csc dnhello-x86.exe exe x86 dnhello.cs
+csc dnhello-anycpu32.exe exe anycpu32bitpreferred dnhello.cs
 FNA="$(ls "$MONO"/lib/mono/gac/Microsoft.Xna.Framework/*/Microsoft.Xna.Framework.dll | head -1)"
 FNAGAME="$(ls "$MONO"/lib/mono/gac/Microsoft.Xna.Framework.Game/*/Microsoft.Xna.Framework.Game.dll | head -1)"
 FNAGFX="$(ls "$MONO"/lib/mono/gac/Microsoft.Xna.Framework.Graphics/*/Microsoft.Xna.Framework.Graphics.dll | head -1)"

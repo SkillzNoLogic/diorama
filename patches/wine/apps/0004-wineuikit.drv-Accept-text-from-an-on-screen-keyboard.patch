@@ -1,7 +1,7 @@
 From 26a7b59ccf8ad54572dd4cfefa99909ea3e7c7e5 Mon Sep 17 00:00:00 2001
 From: WiniOS <noreply@winios.invalid>
 Date: Sun, 20 Dec 2026 23:34:18 +1100
-Subject: [PATCH 04/10] wineuikit.drv: Accept text from an on-screen keyboard
+Subject: [PATCH 04/21] wineuikit.drv: Accept text from an on-screen keyboard
  (WINIOS_KEY_UNICODE).
 
 ---

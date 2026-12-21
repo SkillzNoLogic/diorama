@@ -101,7 +101,7 @@ final class DesktopKeyboard {
 
     private func send(_ strokes: [KeyStroke]) {
         guard WineSession.shared.state != .ended else { return }
-        for stroke in strokes { wi_display_key(stroke.code, stroke.flags) }
+        for stroke in strokes { InputSystem.shared.driverKey(stroke.code, flags: stroke.flags, source: .textKeyboard) }
     }
 
     #if DEBUG

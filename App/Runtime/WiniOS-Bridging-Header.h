@@ -4,4 +4,7 @@
 #include "wi_wine.h"
 #include "wi_diag.h"
 #include "wi_display.h"
+#include "wi_vulkan.h"
 #include "winios_display.h"
+#include "wi_input.h"
+#include "winios_input.h"

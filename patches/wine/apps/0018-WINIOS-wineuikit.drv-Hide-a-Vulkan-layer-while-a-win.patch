@@ -1,0 +1,79 @@
+From 19d3eb54f60ea44af416d301a5de4eea75592eb5 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 18:49:02 +1100
+Subject: [PATCH 18/21] WINIOS: wineuikit.drv: Hide a Vulkan layer while a
+ window above it overlaps it.
+
+The app shows Vulkan layers above the whole desktop image; without this a dialog or menu over
+a Vulkan window would be hidden behind the layer.
+---
+ dlls/wineuikit.drv/uikitdrv.h |  1 +
+ dlls/wineuikit.drv/vulkan.c   |  2 ++
+ dlls/wineuikit.drv/window.c   | 26 ++++++++++++++++++++++++++
+ 3 files changed, 29 insertions(+)
+
+diff --git a/dlls/wineuikit.drv/uikitdrv.h b/dlls/wineuikit.drv/uikitdrv.h
+index fbf2ca3..0d0f207 100644
+--- a/dlls/wineuikit.drv/uikitdrv.h
++++ b/dlls/wineuikit.drv/uikitdrv.h
+@@ -49,6 +49,7 @@ extern int screen_height;
+ extern struct client_surface *UIKIT_CreateClientSurface( HWND hwnd, int format, BOOL raw );
+ extern UINT UIKIT_VulkanInit( UINT version, void *vulkan_handle, const struct vulkan_driver_funcs **driver_funcs );
+ extern BOOL uikit_get_visible_rect( HWND hwnd, RECT *rect );
++extern BOOL uikit_is_covered( HWND hwnd, const RECT *rect );
+ 
+ /* window.c */
+ extern BOOL UIKIT_CreateWindow( HWND hwnd );
+diff --git a/dlls/wineuikit.drv/vulkan.c b/dlls/wineuikit.drv/vulkan.c
+index da8cead..bf0ddd0 100644
+--- a/dlls/wineuikit.drv/vulkan.c
++++ b/dlls/wineuikit.drv/vulkan.c
+@@ -76,6 +76,8 @@ static void send_placement( struct uikit_client_surface *surface, int visible )
+         OffsetRect( &rect, top.left, top.top );
+         if (!NtUserIsWindowVisible( client->hwnd ) || (NtUserGetWindowLongW( client->toplevel, GWL_STYLE ) & WS_MINIMIZE))
+             visible = 0;
++        else if (uikit_is_covered( client->toplevel, &rect ))
++            visible = 0;  /* a window above it shows instead (the layer would hide it) */
+     }
+     else
+     {
+diff --git a/dlls/wineuikit.drv/window.c b/dlls/wineuikit.drv/window.c
+index 8624319..7e0266a 100644
+--- a/dlls/wineuikit.drv/window.c
++++ b/dlls/wineuikit.drv/window.c
+@@ -150,6 +150,32 @@ BOOL uikit_get_visible_rect( HWND hwnd, RECT *rect )
+     return visible;
+ }
+ 
++/* For vulkan.c: whether a visible window above top-level window hwnd overlaps rect (desktop
++ * pixels). The app shows Vulkan layers above the whole desktop image, so a dialog or menu over
++ * the window would be hidden behind its layer: the layer is hidden instead while that lasts. */
++static BOOL get_buffer_rect( const struct uikit_win_data *data, RECT *rect );
++
++BOOL uikit_is_covered( HWND hwnd, const RECT *rect )
++{
++    struct uikit_win_data *data;
++    BOOL covered = FALSE;
++    RECT above, overlap;
++    UINT i;
++
++    pthread_mutex_lock( &win_data_mutex );
++    for (i = 0; i < zorder_count && zorder[i] != hwnd; i++)
++    {
++        if (!(data = find_win_data( zorder[i] )) || !data->visible || !data->bits) continue;
++        if (get_buffer_rect( data, &above ) && intersect_rect( &overlap, &above, rect ))
++        {
++            covered = TRUE;
++            break;
++        }
++    }
++    pthread_mutex_unlock( &win_data_mutex );
++    return covered;
++}
++
+ static BOOL is_top_level( HWND hwnd )
+ {
+     HWND parent = NtUserGetAncestor( hwnd, GA_PARENT );
+-- 
+2.54.0 (Apple Git-157)
+

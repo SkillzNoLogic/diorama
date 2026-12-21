@@ -1,0 +1,69 @@
+From ffaaaea4c5494b7ff6064f359337b69d8e69a7a6 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 18:45:06 +1100
+Subject: [PATCH 17/21] WINIOS: wined3d: Report feature level 10 and up without
+ geometry shaders on MoltenVK.
+
+Metal has no geometry shaders, pipeline statistics or cull distances, so wined3d stopped at
+feature level 9_3 and Direct3D 10/11 programs that never use them refused to start.
+WINIOS_D3D_STRICT=1 restores the strict check.
+---
+ dlls/wined3d/adapter_vk.c | 33 +++++++++++++++++++++++++++++++++
+ 1 file changed, 33 insertions(+)
+
+diff --git a/dlls/wined3d/adapter_vk.c b/dlls/wined3d/adapter_vk.c
+index cbcadac..9e540cc 100644
+--- a/dlls/wined3d/adapter_vk.c
++++ b/dlls/wined3d/adapter_vk.c
+@@ -20,6 +20,9 @@
+ #include "wined3d_vk.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(d3d);
++#ifdef __WINIOS__
++WINE_DECLARE_DEBUG_CHANNEL(winediag);
++#endif
+ 
+ static const struct wined3d_state_entry_template misc_state_template_vk[] =
+ {
+@@ -2228,8 +2231,38 @@ static bool feature_level_9_3_supported(const struct wined3d_physical_device_inf
+             && info->features2.features.independentBlend;
+ }
+ 
++#ifdef __WINIOS__
++/* MoltenVK on Apple GPUs has no geometry shaders, pipeline statistics or cull distances (Metal
++ * has none of them). Without them wined3d stops at feature level 9_3, and most Direct3D 10/11
++ * programs (FNA3D, Unity, ...) refuse to start although they never use these. Report the
++ * feature level anyway; a program that does use them fails at that call. WINIOS_D3D_STRICT=1
++ * turns this off. docs/m4/graphics.md */
++static bool winios_relax_feature_level(const struct wined3d_physical_device_info *info)
++{
++    const VkPhysicalDeviceFeatures *f = &info->features2.features;
++    const char *strict = getenv("WINIOS_D3D_STRICT");
++
++    if (strict && *strict && *strict != '0') return false;
++    if (f->geometryShader && f->pipelineStatisticsQuery && f->shaderCullDistance) return false;
++    ERR_(winediag)("Device lacks%s%s%s: reporting feature level 10+ anyway (WINIOS_D3D_STRICT=1 to stop).\n",
++            f->geometryShader ? "" : " geometryShader", f->pipelineStatisticsQuery ? "" : " pipelineStatisticsQuery",
++            f->shaderCullDistance ? "" : " shaderCullDistance");
++    return true;
++}
++#endif
++
+ static bool feature_level_10_supported(const struct wined3d_physical_device_info *info, unsigned int shader_model)
+ {
++#ifdef __WINIOS__
++    if (winios_relax_feature_level(info))
++        return shader_model >= 4
++                && info->features2.features.multiViewport
++                && info->features2.features.depthClamp
++                && info->features2.features.depthBiasClamp
++                && info->features2.features.shaderClipDistance
++                && info->draw_parameters_features.shaderDrawParameters
++                && info->vertex_divisor_features.vertexAttributeInstanceRateDivisor;
++#endif
+     return shader_model >= 4
+             && info->features2.features.multiViewport
+             && info->features2.features.geometryShader
+-- 
+2.54.0 (Apple Git-157)
+

@@ -6,6 +6,7 @@ struct RootView: View {
     @State private var showNewBottle = false
     @State private var showJIT = false
     @State private var showAbout = false
+    @State private var showSettings = false     // input, graphics, sound, 32-bit, .NET (App/Input/SettingsView.swift)
     @State private var path: [UUID] = []
     @State private var openedLastRun = false
 
@@ -51,12 +52,16 @@ struct RootView: View {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button { showNewBottle = true } label: { Label("New Bottle", systemImage: "plus") }
                 }
+                ToolbarItem(placement: .topBarTrailing) {
+                    Button { showSettings = true } label: { Label("Settings", systemImage: "gearshape") }
+                }
             }
         }
         .fullScreenCover(isPresented: $session.isPresented) { DesktopScreen().environment(session) }
         .sheet(isPresented: $showNewBottle) { NewBottleView().environment(store) }
         .sheet(isPresented: $showJIT) { NavigationStack { JITStatusView() } }
         .sheet(isPresented: $showAbout) { NavigationStack { AboutView() } }
+        .sheet(isPresented: $showSettings) { SettingsView().environment(InputSystem.shared) }
         .alert("Error", isPresented: Binding(get: { store.lastError != nil },
                                              set: { if !$0 { store.lastError = nil } })) {
             Button("OK") {}
@@ -79,6 +84,7 @@ struct RootView: View {
                 case "about": showAbout = true
                 case "new-bottle": showNewBottle = true
                 case "jit": showJIT = true
+                case "settings", "input-profiles", "input-builder", "input-keyboard": showSettings = true
                 default: break
                 }
             }

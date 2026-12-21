@@ -72,7 +72,35 @@ struct winios_display_host
      * exits, but its contents change at any time: copy what is needed during the call. */
     void (*present)( const void *pixels, int width, int height, int stride,
                      int left, int top, int right, int bottom );
+
+    /* ---- Vulkan (docs/m4/graphics.md). Optional: a shorter table (size ends above) or NULL
+     * functions mean "no Vulkan on screen" (Vulkan still renders, to a headless surface).
+     *
+     * One CAMetalLayer per Vulkan surface of a Windows window. The driver hands the layer to
+     * MoltenVK (VK_EXT_metal_surface), which renders into it from the program's own threads;
+     * the app shows the layer above the desktop image. These are called on Wine threads, the
+     * last three with win32u's client surface lock held: same rules as above (no blocking, no
+     * calls into Wine). Main-thread work (adding the layer to a view, moving it) has to be
+     * dispatched by the app. */
+
+    /* A Windows window wants a Vulkan surface: return a new CAMetalLayer (as a retained
+     * pointer, CFBridgingRetain), or NULL. hwnd is for log messages only. */
+    void *(*metal_surface_create)( unsigned long long hwnd );
+    /* Where the surface is: its client rectangle in desktop image pixels (the same pixels as
+     * present()), and whether it can be seen. Called after create and whenever the window
+     * moves, changes size, is shown or hidden. */
+    void (*metal_surface_update)( void *layer, int left, int top, int right, int bottom, int visible );
+    /* The program presented a frame (after vkQueuePresentKHR, on the rendering thread). */
+    void (*metal_surface_presented)( void *layer );
+    /* The surface is gone: release the layer. */
+    void (*metal_surface_destroy)( void *layer );
 };
+
+/* size of the table before the Vulkan functions were added: the smallest size the driver takes */
+#define WINIOS_DISPLAY_HOST_SIZE_V1 __builtin_offsetof( struct winios_display_host, metal_surface_create )
+/* nonzero if the host table h (of h->size bytes) has the function field f, and it is set */
+#define WINIOS_DISPLAY_HOST_HAS(h, f) \
+    ((h)->size >= __builtin_offsetof( struct winios_display_host, f ) + sizeof((h)->f) && (h)->f)
 
 /* pointer event flags (same values as the Win32 MOUSEEVENTF_* flags) */
 #define WINIOS_POINTER_MOVE        0x0001
@@ -95,6 +123,7 @@ struct winios_display_host
  * desktop thread. They return 0, or -1 if the driver isn't running or the queue is full. */
 
 /* Sets the host table (copied). Returns 0, -1 for a bad table, -2 if the driver already runs. */
+/* (host->size bytes of it are copied; at least WINIOS_DISPLAY_HOST_SIZE_V1.) */
 extern WINIOS_DISPLAY_API int __wine_uikit_set_host( const struct winios_display_host *host );
 /* x, y: desktop pixel coordinates. */
 extern WINIOS_DISPLAY_API int __wine_uikit_pointer_event( int x, int y, unsigned int flags, int wheel );

@@ -1,0 +1,30 @@
+# .NET programs through Wine Mono (docs/m4/dotnet.md), staged with --apps. Wine Mono itself
+# (x86-64 code, run by Box64) is staged by scripts/stage-wine-mono.sh into wine/share/wine/mono.
+# This list is the Wine side: mscoree (the .NET loader, the only native code involved) and what
+# Mono's own DLLs import or load (scripts/dll-closure.py over bin/libmono-2.0-x86_64.dll and
+# lib/x86_64/{libmono-btls-shared,MonoPosixHelper,SDL3,monodx,PresentationNative_cor3,
+# wmwpfdwhelper}.dll, plus +loaddll of tests/pe-dotnet dnhello and dnforms on the Mac host Wine).
+# The other 66 modules of that closure are already staged (base and GUI sets, apps.txt).
+# Left out on purpose: FAudio.dll and FNAMF.dll (FNA sound and video) import mfplat/mfreadwrite,
+# whose closure pulls in mf, rtworkq, evr, dxva2, d3d9, wined3d, opengl32: add them together
+# with the Direct3D and audio work; WPF's wpfgfx_cor3.dll (d3dx9_43, wined3d) likewise.
+mscoree.dll
+fusion.dll
+diasymreader.dll
+wsock32.dll
+mswsock.dll
+# imported by libmono-2.0-x86_64.dll or loaded at run time (also in apps.txt)
+bcrypt.dll
+ws2_32.dll
+winmm.dll
+oleaut32.dll
+shell32.dll
+dbghelp.dll
+cryptbase.dll
+msacm32.dll
+shcore.dll
+shlwapi.dll
+# System.Drawing / Windows Forms (also in apps.txt)
+gdiplus.dll
+windowscodecs.dll
+comctl32.dll

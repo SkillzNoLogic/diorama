@@ -132,6 +132,14 @@ enum Runtime {
     static var isInstalled: Bool { wi_wine_runtime_present() }
     /// The bundle has Wine's own code as signed pages: programs can start without a debugger.
     static var hasSignedCode: Bool { wi_wine_signed_code_present() }
+    /// The bundle has Wine Mono (.NET programs, docs/m4/dotnet.md; wi_wine.c links it into
+    /// every bottle as C:\windows\mono\mono-2.0).
+    static let hasDotNet: Bool = {
+        let dir = Bundle.main.bundlePath + "/wine/share/wine/mono"
+        let names = (try? FileManager.default.contentsOfDirectory(atPath: dir)) ?? []
+        return names.contains { $0.hasPrefix("wine-mono-")
+            && FileManager.default.fileExists(atPath: dir + "/" + $0 + "/bin/libmono-2.0-x86_64.dll") }
+    }()
 
     /// The bundle has Wine's module `file` (lowercase, e.g. "winemine.exe") as ARM64 code.
     static func bundleHasWindowsProgram(_ file: String) -> Bool {
@@ -143,7 +151,8 @@ enum Runtime {
     /// programs, which run without JIT although they are ARM64.
     static func runnability(of pe: PEInfo, relativePath: String, jitAttached: Bool) -> Runnability {
         pe.runnability(jitAttached: jitAttached, signedCode: hasSignedCode,
-                       wineOwn: IncludedProgram.isWineOwn(relativePath: relativePath, bundleHas: bundleHasWindowsProgram))
+                       wineOwn: IncludedProgram.isWineOwn(relativePath: relativePath, bundleHas: bundleHasWindowsProgram),
+                       dotNet: hasDotNet)
     }
 
     /// The included programs this bundle has, ready to run (the bottle page's "Included

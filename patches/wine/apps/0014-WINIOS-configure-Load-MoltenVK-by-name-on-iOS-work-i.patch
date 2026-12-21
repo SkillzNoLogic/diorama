@@ -1,0 +1,66 @@
+From 9cf03a11ca4f50663bd6b43a9cbf8aeef25f4240 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 18:17:46 +1100
+Subject: [PATCH 14/21] WINIOS: configure: Load MoltenVK by name on iOS (work
+ in progress).
+
+With --enable-winios and Vulkan not disabled, SONAME_LIBVULKAN is the install
+name of the MoltenVK framework the app embeds; nothing links against it.
+First step of the graphics work, the display driver part is not written yet.
+
+Co-Authored-By: Claude Fable 5.2 <noreply@anthropic.com>
+---
+ configure    | 7 +++++++
+ configure.ac | 8 ++++++++
+ 2 files changed, 15 insertions(+)
+
+diff --git a/configure b/configure
+index f4a3d86..419393c 100755
+--- a/configure
++++ b/configure
+@@ -19839,6 +19839,12 @@ fi
+ 
+ if test "x$with_vulkan" != "xno"
+ then
++    if test "x$enable_winios" = xyes
++    then
++                        ac_cv_lib_soname_MoltenVK="@rpath/MoltenVK.framework/MoltenVK"
++        printf '%s\n' "#define SONAME_LIBVULKAN \"$ac_cv_lib_soname_MoltenVK\"" >>confdefs.h
++
++    else
+     { printf '%s\n' "$as_me:${as_lineno-$LINENO}: checking for -lvulkan" >&5
+ printf %s "checking for -lvulkan... " >&6; }
+ if test ${ac_cv_lib_soname_vulkan+y}
+@@ -19965,6 +19971,7 @@ printf '%s\n' "#define SONAME_LIBVULKAN \"$ac_cv_lib_soname_vulkan\"" >>confdefs
+         ;;
+ esac
+ fi
++    fi
+ fi
+ if test "x$ac_cv_lib_soname_vulkan$ac_cv_lib_soname_MoltenVK" = "x"
+ then :
+diff --git a/configure.ac b/configure.ac
+index c3425d8..398192a 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -1984,9 +1984,17 @@ fi
+ dnl *** Check for Vulkan ***
+ if test "x$with_vulkan" != "xno"
+ then
++    if test "x$enable_winios" = xyes
++    then
++        dnl WiniOS: MoltenVK is a framework that the app embeds (scripts/bootstrap-moltenvk.sh).
++        dnl win32u loads it by its install name at run time; nothing links against it.
++        ac_cv_lib_soname_MoltenVK="@rpath/MoltenVK.framework/MoltenVK"
++        AC_DEFINE_UNQUOTED(SONAME_LIBVULKAN,["$ac_cv_lib_soname_MoltenVK"])
++    else
+     WINE_CHECK_SONAME(vulkan, vkGetInstanceProcAddr,,
+         [WINE_CHECK_SONAME(MoltenVK, vkGetInstanceProcAddr,
+             [AC_DEFINE_UNQUOTED(SONAME_LIBVULKAN,["$ac_cv_lib_soname_MoltenVK"])])])
++    fi
+ fi
+ WINE_NOTICE_WITH(vulkan,[test "x$ac_cv_lib_soname_vulkan$ac_cv_lib_soname_MoltenVK" = "x"],
+                  [libvulkan and libMoltenVK ${notice_platform}development files not found, Vulkan won't be supported.])
+-- 
+2.54.0 (Apple Git-157)
+

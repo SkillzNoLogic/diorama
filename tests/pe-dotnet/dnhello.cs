@@ -84,7 +84,7 @@ static class DnHello
         for (int i = 1; i <= 100000; i++) sum += (long)i * i % 7;
         decimal money = 1234.5m * 3;
         double root = Math.Sqrt(2.0);
-        Check("arithmetic", sum == 299997 && money == 3703.5m && Math.Abs(root * root - 2.0) < 1e-12,
+        Check("arithmetic", sum == 200003 && money == 3703.5m && Math.Abs(root * root - 2.0) < 1e-12,
               string.Format("sum {0}, decimal {1}, sqrt2 {2:R}", sum, money, root));
 
         // string formatting (culture-independent and current culture)

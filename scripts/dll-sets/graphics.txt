@@ -1,0 +1,33 @@
+# Direct3D through Wine's wined3d on its Vulkan renderer -> winevulkan/win32u -> MoltenVK
+# (docs/m4/graphics.md). Staged with --apps; Unix libraries (wined3d.so, winevulkan.so,
+# opengl32.so if built) go with them. Needs a Wine tree with Vulkan (branch winios/graphics).
+# Core
+d3d9.dll
+d3d10.dll
+d3d10_1.dll
+d3d10core.dll
+d3d11.dll
+dxgi.dll
+dxcore.dll
+wined3d.dll
+# wined3d imports opengl32 statically (it is never used on iOS: no OpenGL), opengl32 imports glu32
+opengl32.dll
+glu32.dll
+# Vulkan for programs and for wined3d
+vulkan-1.dll
+winevulkan.dll
+# Direct3D 12 through Wine's vkd3d (to evaluate; docs/m4/graphics.md section 6)
+d3d12.dll
+d3d12core.dll
+# DirectDraw (64-bit ddraw is rare; d3d8 is not built for 64-bit Windows: Wine has it for i386 only)
+ddraw.dll
+# Shader compilers and D3DX (the DirectX redistributable installer is a 32-bit program: games
+# get these from Wine). d3dx9_24..42, d3dx10_33..42, d3dcompiler_33..46 are built too; add them
+# here when a game asks for one (about 2 MB each).
+d3dcompiler_39.dll
+d3dcompiler_43.dll
+d3dcompiler_47.dll
+d3dx9_43.dll
+d3dxof.dll
+d3dx10_43.dll
+d3dx11_43.dll

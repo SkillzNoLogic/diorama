@@ -91,6 +91,9 @@ final class WineSession {
         request.stayAfterEnd = EndScreenPolicy.staysUp(requested: request.stayAfterEnd,
                                                        launchArguments: ProcessInfo.processInfo.arguments)
         self.request = request
+        // gamepad block into the environment, the program's touch-control profile (App/Input)
+        InputSystem.shared.sessionWillStart(bottleID: request.record?.bottleID, programPath: request.record?.programPath ?? request.program,
+                                            title: request.title)
         statusText = "Starting Windows…"
         lastViewSize = .zero
         state = .waitingForView
@@ -191,10 +194,11 @@ final class WineSession {
     func sendCloseWindow() {
         guard state == .running else { return }
         let alt: UInt32 = 0x38, f4: UInt32 = 0x3E
-        wi_display_key(alt, 0)
-        wi_display_key(f4, 0)
-        wi_display_key(f4, UInt32(WINIOS_KEY_UP))
-        wi_display_key(alt, UInt32(WINIOS_KEY_UP))
+        let input = InputSystem.shared      // through the input hub
+        input.driverKey(alt, flags: 0, source: .system)
+        input.driverKey(f4, flags: 0, source: .system)
+        input.driverKey(f4, flags: UInt32(WINIOS_KEY_UP), source: .system)
+        input.driverKey(alt, flags: UInt32(WINIOS_KEY_UP), source: .system)
     }
 
     /// Ends the Windows program now by ending the process (the only way: Wine can't be

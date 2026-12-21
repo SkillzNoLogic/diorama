@@ -1,0 +1,585 @@
+From 63f53e6358058a4a5c5cf0c4a4a7b9a90834c8da Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 18:42:03 +1100
+Subject: [PATCH 13/21] WINIOS: wineuikit.drv, xinput: Relative mouse, cursor
+ state and an XInput backend for the iOS app.
+
+wineuikit.drv: __wine_uikit_mouse_event (relative motion, X buttons, both wheels) in the input
+events section of window.c; input.c keeps what the program does with the cursor (ClipCursor,
+hidden cursor, SetCursorPos) for __wine_uikit_get_cursor_state and calls the app's
+wi_input_cursor_state_changed. xinput: under __WINIOS__ the controllers come from the app's
+gamepad block (WINIOS_GAMEPAD_BLOCK), rumble goes back through it; the HID path stays for
+builds without the block.
+---
+ dlls/wineuikit.drv/Makefile.in |   1 +
+ dlls/wineuikit.drv/init.c      |   3 +
+ dlls/wineuikit.drv/input.c     | 138 ++++++++++++++++++++++
+ dlls/wineuikit.drv/uikitdrv.h  |   6 +
+ dlls/wineuikit.drv/window.c    |  34 ++++++
+ dlls/xinput1_3/main.c          |  33 ++++++
+ dlls/xinput1_3/winios_pads.h   | 202 +++++++++++++++++++++++++++++++++
+ include/Makefile.in            |   1 +
+ 8 files changed, 418 insertions(+)
+ create mode 100644 dlls/wineuikit.drv/input.c
+ create mode 100644 dlls/xinput1_3/winios_pads.h
+
+diff --git a/dlls/wineuikit.drv/Makefile.in b/dlls/wineuikit.drv/Makefile.in
+index 4602c0a..9910be8 100644
+--- a/dlls/wineuikit.drv/Makefile.in
++++ b/dlls/wineuikit.drv/Makefile.in
+@@ -8,4 +8,5 @@ VER_FILEDESCRIPTION_STR = "Wine UIKit (iOS) driver"
+ SOURCES = \
+ 	dllmain.c \
+ 	init.c \
++	input.c \
+ 	window.c
+diff --git a/dlls/wineuikit.drv/init.c b/dlls/wineuikit.drv/init.c
+index 1f40ceb..4b0845e 100644
+--- a/dlls/wineuikit.drv/init.c
++++ b/dlls/wineuikit.drv/init.c
+@@ -111,6 +111,9 @@ static LRESULT UIKIT_DesktopWindowProc( HWND hwnd, UINT msg, WPARAM wp, LPARAM l
+ static const struct user_driver_funcs uikit_drv_funcs =
+ {
+     .pChangeDisplaySettings = UIKIT_ChangeDisplaySettings,
++    .pClipCursor = UIKIT_ClipCursor,
++    .pSetCursor = UIKIT_SetCursor,
++    .pSetCursorPos = UIKIT_SetCursorPos,
+     .pUpdateDisplayDevices = UIKIT_UpdateDisplayDevices,
+     .pCreateWindow = UIKIT_CreateWindow,
+     .pDesktopWindowProc = UIKIT_DesktopWindowProc,
+diff --git a/dlls/wineuikit.drv/input.c b/dlls/wineuikit.drv/input.c
+new file mode 100644
+index 0000000..74f7eda
+--- /dev/null
++++ b/dlls/wineuikit.drv/input.c
+@@ -0,0 +1,138 @@
++/*
++ * wineuikit.drv: what the Windows program does with the cursor (include/wine/winios_input.h)
++ *
++ * Copyright 2026 WiniOS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * There is no host cursor: the app draws its own pointer (or none) and decides whether a
++ * hardware mouse moves the Windows cursor absolutely or sends relative motion ("capture").
++ * For that it needs what only the driver sees: ClipCursor, a hidden cursor (ShowCursor /
++ * SetCursor(NULL) arrive as SetCursor with no cursor) and SetCursorPos. These callbacks
++ * keep that state; __wine_uikit_get_cursor_state() hands it out, and the app's
++ * wi_input_cursor_state_changed() (if it has one) is called after each change.
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include <dlfcn.h>
++#include <stdarg.h>
++#include <string.h>
++
++#include "uikitdrv.h"
++#include "wine/debug.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(uikit);
++
++static pthread_mutex_t cursor_mutex = PTHREAD_MUTEX_INITIALIZER;
++static struct winios_cursor_state cursor_state = { .size = sizeof(cursor_state), .visible = 1 };
++
++static void notify_app(void)
++{
++    static winios_input_cursor_changed_fn hook;
++    static int looked_up;
++
++    if (!looked_up)
++    {
++        hook = (winios_input_cursor_changed_fn)dlsym( RTLD_DEFAULT, WINIOS_CURSOR_CHANGED_HOOK );
++        looked_up = 1;
++    }
++    if (hook) hook();
++}
++
++/***********************************************************************
++ *           UIKIT_SetCursor
++ */
++void UIKIT_SetCursor( HWND hwnd, HCURSOR cursor )
++{
++    int visible = cursor != NULL, changed;
++
++    pthread_mutex_lock( &cursor_mutex );
++    if ((changed = cursor_state.visible != visible))
++    {
++        cursor_state.visible = visible;
++        cursor_state.serial++;
++    }
++    pthread_mutex_unlock( &cursor_mutex );
++
++    TRACE( "hwnd %p cursor %p%s\n", hwnd, cursor, changed ? (visible ? ": shown" : ": hidden") : "" );
++    if (changed) notify_app();
++}
++
++/***********************************************************************
++ *           UIKIT_SetCursorPos
++ *
++ * SetCursorPos and injected input (SendInput) that moved the cursor. Mouse-look games warp
++ * the cursor back to the window's centre after each move: the app must not take that for
++ * a move of its own pointer.
++ */
++BOOL UIKIT_SetCursorPos( INT x, INT y )
++{
++    pthread_mutex_lock( &cursor_mutex );
++    cursor_state.warp_x = x;
++    cursor_state.warp_y = y;
++    cursor_state.warp_serial++;
++    cursor_state.serial++;
++    pthread_mutex_unlock( &cursor_mutex );
++
++    TRACE( "%d,%d\n", x, y );
++    notify_app();
++    return TRUE;
++}
++
++/***********************************************************************
++ *           UIKIT_ClipCursor
++ *
++ * clip: the rectangle (desktop pixels) or NULL for none; reset: the clipping thread is
++ * going away. The server confines the cursor itself; this only records it.
++ */
++BOOL UIKIT_ClipCursor( const RECT *clip, BOOL reset )
++{
++    int clipped = clip != NULL && !reset;
++
++    pthread_mutex_lock( &cursor_mutex );
++    cursor_state.clipped = clipped;
++    if (clipped)
++    {
++        cursor_state.clip_left   = clip->left;
++        cursor_state.clip_top    = clip->top;
++        cursor_state.clip_right  = clip->right;
++        cursor_state.clip_bottom = clip->bottom;
++    }
++    cursor_state.serial++;
++    pthread_mutex_unlock( &cursor_mutex );
++
++    TRACE( "clip %s reset %u\n", clip ? wine_dbgstr_rect( clip ) : "(none)", reset );
++    notify_app();
++    return TRUE;
++}
++
++/***********************************************************************
++ *           __wine_uikit_get_cursor_state
++ */
++int __wine_uikit_get_cursor_state( struct winios_cursor_state *state )
++{
++    if (!state || state->size < sizeof(*state)) return -1;
++    pthread_mutex_lock( &cursor_mutex );
++    *state = cursor_state;
++    pthread_mutex_unlock( &cursor_mutex );
++    return 0;
++}
+diff --git a/dlls/wineuikit.drv/uikitdrv.h b/dlls/wineuikit.drv/uikitdrv.h
+index f3452e5..8fb18c4 100644
+--- a/dlls/wineuikit.drv/uikitdrv.h
++++ b/dlls/wineuikit.drv/uikitdrv.h
+@@ -37,6 +37,7 @@
+ #include "ntuser.h"
+ #include "wine/unixlib.h"
+ #include "wine/winios_display.h"
++#include "wine/winios_input.h"
+ #include "unixlib.h"
+ 
+ /* init.c */
+@@ -58,6 +59,11 @@ extern void UIKIT_UpdateLayeredWindow( HWND hwnd, BYTE alpha, UINT flags );
+ extern void UIKIT_SetWindowRgn( HWND hwnd, HRGN hrgn, BOOL redraw );
+ 
+ extern BOOL uikit_init_display( void );
++
++/* input.c */
++extern void UIKIT_SetCursor( HWND hwnd, HCURSOR cursor );
++extern BOOL UIKIT_SetCursorPos( INT x, INT y );
++extern BOOL UIKIT_ClipCursor( const RECT *clip, BOOL reset );
+ extern NTSTATUS uikit_desktop_init( void *arg );
+ 
+ #endif /* __WINE_UIKITDRV_H */
+diff --git a/dlls/wineuikit.drv/window.c b/dlls/wineuikit.drv/window.c
+index 556f8e0..5e099a5 100644
+--- a/dlls/wineuikit.drv/window.c
++++ b/dlls/wineuikit.drv/window.c
+@@ -561,6 +561,7 @@ enum event_type
+ {
+     EVENT_POINTER = 1,
+     EVENT_KEY,
++    EVENT_MOUSE,    /* __wine_uikit_mouse_event (winios_input.h) */
+ };
+ 
+ struct host_event
+@@ -598,6 +599,13 @@ int __wine_uikit_is_running(void)
+     return events_running;
+ }
+ 
++/* winios_input.h: relative motion, X buttons, both wheels */
++int __wine_uikit_mouse_event( int x, int y, unsigned int flags, int data )
++{
++    struct host_event event = { .type = EVENT_MOUSE, .x = x, .y = y, .flags = flags, .data = data };
++    return queue_event( &event );
++}
++
+ static void process_event( const struct host_event *event )
+ {
+     INPUT input = {0};
+@@ -637,6 +645,32 @@ static void process_event( const struct host_event *event )
+         NtUserSendHardwareInput( 0, 0, &input, 0 );
+         break;
+ 
++    case EVENT_MOUSE:
++        input.type         = INPUT_MOUSE;
++        input.mi.dwFlags   = event->flags & (MOUSEEVENTF_MOVE | MOUSEEVENTF_LEFTDOWN | MOUSEEVENTF_LEFTUP |
++                                             MOUSEEVENTF_RIGHTDOWN | MOUSEEVENTF_RIGHTUP | MOUSEEVENTF_MIDDLEDOWN |
++                                             MOUSEEVENTF_MIDDLEUP | MOUSEEVENTF_XDOWN | MOUSEEVENTF_XUP |
++                                             MOUSEEVENTF_WHEEL | MOUSEEVENTF_HWHEEL | MOUSEEVENTF_ABSOLUTE);
++        if (input.mi.dwFlags & MOUSEEVENTF_ABSOLUTE)
++        {
++            input.mi.dwFlags |= MOUSEEVENTF_MOVE;
++            input.mi.dx = max( 0, min( event->x, screen_width - 1 ) );
++            input.mi.dy = max( 0, min( event->y, screen_height - 1 ) );
++        }
++        else if (input.mi.dwFlags & MOUSEEVENTF_MOVE)
++        {
++            /* relative: the server moves the cursor (within the clip rectangle) and makes
++             * WM_INPUT for programs that registered for raw mouse input from these deltas */
++            input.mi.dx = event->x;
++            input.mi.dy = event->y;
++        }
++        if (input.mi.dwFlags & (MOUSEEVENTF_XDOWN | MOUSEEVENTF_XUP | MOUSEEVENTF_WHEEL | MOUSEEVENTF_HWHEEL))
++            input.mi.mouseData = event->data;
++        TRACE( "mouse %d,%d flags %#x data %d\n", (int)input.mi.dx, (int)input.mi.dy,
++               (int)input.mi.dwFlags, (int)input.mi.mouseData );
++        NtUserSendHardwareInput( 0, 0, &input, 0 );
++        break;
++
+     default:
+         FIXME( "unknown event %d\n", event->type );
+         break;
+diff --git a/dlls/xinput1_3/main.c b/dlls/xinput1_3/main.c
+index 5b8b749..0fe1ebb 100644
+--- a/dlls/xinput1_3/main.c
++++ b/dlls/xinput1_3/main.c
+@@ -124,6 +124,11 @@ static BOOL get_current_state(UINT index, XINPUT_STATE *state)
+     return state->dwPacketNumber;
+ }
+ 
++#ifdef __WINIOS__
++#define WINIOS_DISPLAY_API
++#include "winios_pads.h"
++#endif
++
+ static void check_value_caps(struct xinput_controller *controller, USHORT usage, HIDP_VALUE_CAPS *caps)
+ {
+     switch (usage)
+@@ -846,6 +851,10 @@ void WINAPI DECLSPEC_HOTPATCH XInputEnable(BOOL enable)
+ 
+     TRACE("enable %d.\n", enable);
+ 
++#ifdef __WINIOS__
++    if (winios_pads()) { winios_enable(enable); return; }
++#endif
++
+     /* Setting to false will stop messages from XInputSetState being sent
+     to the controllers. Setting to true will send the last vibration
+     value (sent to XInputSetState) to the controller and allow messages to
+@@ -868,6 +877,10 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputSetState(DWORD index, XINPUT_VIBRATION *vib
+ 
+     TRACE("index %lu, vibration %p.\n", index, vibration);
+ 
++#ifdef __WINIOS__
++    if (winios_pads()) return index < XUSER_MAX_COUNT ? winios_set_state(index, vibration) : ERROR_BAD_ARGUMENTS;
++#endif
++
+     start_update_thread();
+ 
+     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
+@@ -891,6 +904,10 @@ static DWORD xinput_get_state(DWORD index, XINPUT_STATE *state)
+ 
+     if (!state) return ERROR_BAD_ARGUMENTS;
+ 
++#ifdef __WINIOS__
++    if (winios_pads()) return index < XUSER_MAX_COUNT ? winios_get_state(index, state) : ERROR_BAD_ARGUMENTS;
++#endif
++
+     start_update_thread();
+ 
+     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
+@@ -1162,6 +1179,14 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetDSoundAudioDeviceGuids(DWORD index, GUID
+ 
+     if (index >= XUSER_MAX_COUNT || !render_guid || !capture_guid) return ERROR_BAD_ARGUMENTS;
+ 
++#ifdef __WINIOS__
++    if (winios_pads())
++    {
++        XINPUT_STATE state;
++        return winios_get_state(index, &state) == ERROR_SUCCESS ? ERROR_NOT_SUPPORTED : ERROR_DEVICE_NOT_CONNECTED;
++    }
++#endif
++
+     EnterCriticalSection(&xinput_cs);
+     ret = controllers[index].device ? ERROR_NOT_SUPPORTED : ERROR_DEVICE_NOT_CONNECTED;
+     LeaveCriticalSection(&xinput_cs);
+@@ -1178,6 +1203,10 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetBatteryInformation(DWORD index, BYTE typ
+ 
+     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
+ 
++#ifdef __WINIOS__
++    if (winios_pads()) return winios_get_battery(index, type, battery);
++#endif
++
+     EnterCriticalSection(&xinput_cs);
+     ret = controllers[index].device ? ERROR_NOT_SUPPORTED : ERROR_DEVICE_NOT_CONNECTED;
+     LeaveCriticalSection(&xinput_cs);
+@@ -1192,6 +1221,10 @@ DWORD WINAPI DECLSPEC_HOTPATCH XInputGetCapabilitiesEx(DWORD unk, DWORD index, D
+ 
+     TRACE("unk %lu, index %lu, flags %#lx, capabilities %p.\n", unk, index, flags, caps);
+ 
++#ifdef __WINIOS__
++    if (winios_pads()) return index < XUSER_MAX_COUNT ? winios_get_capabilities(index, flags, caps) : ERROR_BAD_ARGUMENTS;
++#endif
++
+     start_update_thread();
+ 
+     if (index >= XUSER_MAX_COUNT) return ERROR_BAD_ARGUMENTS;
+diff --git a/dlls/xinput1_3/winios_pads.h b/dlls/xinput1_3/winios_pads.h
+new file mode 100644
+index 0000000..34fb82f
+--- /dev/null
++++ b/dlls/xinput1_3/winios_pads.h
+@@ -0,0 +1,202 @@
++/*
++ * XInput on iOS (WiniOS): controllers from the app's gamepad block (include/wine/winios_input.h)
++ *
++ * Copyright 2026 WiniOS contributors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/*
++ * Included by main.c under __WINIOS__. The HID path (winebus.sys, hidclass, setupapi device
++ * notifications) does not run in the one-process iOS app; the app keeps the state of up to
++ * four controllers (GameController framework, touch controls) in a block of its own memory
++ * and puts its address into the environment. Everything is one address space, so reading a
++ * controller is a few loads; there is no thread, no device and no call into Unix code.
++ * Without the variable (or with a block that does not match) the normal HID path is used.
++ */
++
++#include "wine/winios_input.h"
++
++static struct winios_gamepad_block *winios_block;
++static BOOL winios_disabled;    /* XInputEnable(FALSE) */
++
++static BOOL WINAPI winios_find_block( INIT_ONCE *once, void *param, void **context )
++{
++    struct winios_gamepad_block *block;
++    char value[32];
++    ULONG_PTR address = 0;
++    DWORD len, i;
++
++    len = GetEnvironmentVariableA( WINIOS_GAMEPAD_ENV, value, sizeof(value) );
++    if (!len || len >= sizeof(value)) return TRUE;
++    for (i = 0; i < len; i++)
++    {
++        char c = value[i];
++        int digit = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 :
++                    c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
++        if (digit < 0) { ERR( "bad %s value %s\n", WINIOS_GAMEPAD_ENV, debugstr_a(value) ); return TRUE; }
++        address = address * 16 + digit;
++    }
++    block = (struct winios_gamepad_block *)address;
++    if (!block || block->magic != WINIOS_GAMEPAD_MAGIC || block->version != WINIOS_GAMEPAD_VERSION ||
++        block->size != sizeof(*block) || block->slot_size != sizeof(block->slots[0]))
++    {
++        ERR( "gamepad block at %p does not match this build\n", block );
++        return TRUE;
++    }
++    TRACE( "gamepad block at %p\n", block );
++    winios_block = block;
++    return TRUE;
++}
++
++/* The app's block, or NULL: then the HID path of main.c is used. */
++static struct winios_gamepad_block *winios_pads(void)
++{
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++    InitOnceExecuteOnce( &once, winios_find_block, NULL, NULL );
++    return winios_block;
++}
++
++/* A consistent copy of a slot (seqlock, see the header). */
++static void winios_read_slot( DWORD index, struct winios_gamepad_slot *copy )
++{
++    struct winios_gamepad_slot *slot = &winios_block->slots[index];
++    unsigned int before, after;
++    int tries = 0;
++
++    for (;;)
++    {
++        before = __atomic_load_n( &slot->sequence, __ATOMIC_ACQUIRE );
++        if (!(before & 1))
++        {
++            copy->connected     = __atomic_load_n( &slot->connected, __ATOMIC_RELAXED );
++            copy->packet        = __atomic_load_n( &slot->packet, __ATOMIC_RELAXED );
++            copy->buttons       = __atomic_load_n( &slot->buttons, __ATOMIC_RELAXED );
++            copy->left_trigger  = __atomic_load_n( &slot->left_trigger, __ATOMIC_RELAXED );
++            copy->right_trigger = __atomic_load_n( &slot->right_trigger, __ATOMIC_RELAXED );
++            copy->thumb_lx      = __atomic_load_n( &slot->thumb_lx, __ATOMIC_RELAXED );
++            copy->thumb_ly      = __atomic_load_n( &slot->thumb_ly, __ATOMIC_RELAXED );
++            copy->thumb_rx      = __atomic_load_n( &slot->thumb_rx, __ATOMIC_RELAXED );
++            copy->thumb_ry      = __atomic_load_n( &slot->thumb_ry, __ATOMIC_RELAXED );
++            copy->vendor_id     = __atomic_load_n( &slot->vendor_id, __ATOMIC_RELAXED );
++            copy->product_id    = __atomic_load_n( &slot->product_id, __ATOMIC_RELAXED );
++            copy->has_rumble    = __atomic_load_n( &slot->has_rumble, __ATOMIC_RELAXED );
++            copy->battery_type  = __atomic_load_n( &slot->battery_type, __ATOMIC_RELAXED );
++            copy->battery_level = __atomic_load_n( &slot->battery_level, __ATOMIC_RELAXED );
++            __atomic_thread_fence( __ATOMIC_ACQUIRE );
++            after = __atomic_load_n( &slot->sequence, __ATOMIC_RELAXED );
++            if (before == after) return;
++        }
++        if (++tries > 64) Sleep( 0 );   /* the writer was preempted half way */
++    }
++}
++
++static DWORD winios_get_state( DWORD index, XINPUT_STATE *state )
++{
++    struct winios_gamepad_slot slot;
++
++    winios_read_slot( index, &slot );
++    if (!slot.connected) return ERROR_DEVICE_NOT_CONNECTED;
++    memset( state, 0, sizeof(*state) );
++    state->dwPacketNumber = slot.packet;
++    if (winios_disabled) return ERROR_SUCCESS;   /* XInputEnable(FALSE): neutral data */
++    state->Gamepad.wButtons      = slot.buttons;
++    state->Gamepad.bLeftTrigger  = slot.left_trigger;
++    state->Gamepad.bRightTrigger = slot.right_trigger;
++    state->Gamepad.sThumbLX      = slot.thumb_lx;
++    state->Gamepad.sThumbLY      = slot.thumb_ly;
++    state->Gamepad.sThumbRX      = slot.thumb_rx;
++    state->Gamepad.sThumbRY      = slot.thumb_ry;
++    return ERROR_SUCCESS;
++}
++
++static void winios_write_rumble( DWORD index, WORD left, WORD right )
++{
++    struct winios_gamepad_slot *slot = &winios_block->slots[index];
++
++    __atomic_store_n( &slot->rumble_left, left, __ATOMIC_RELAXED );
++    __atomic_store_n( &slot->rumble_right, right, __ATOMIC_RELAXED );
++    __atomic_fetch_add( &slot->rumble_serial, 1, __ATOMIC_RELEASE );
++}
++
++static DWORD winios_set_state( DWORD index, XINPUT_VIBRATION *vibration )
++{
++    static XINPUT_VIBRATION last[XUSER_MAX_COUNT];
++    struct winios_gamepad_slot slot;
++
++    winios_read_slot( index, &slot );
++    if (!slot.connected) return ERROR_DEVICE_NOT_CONNECTED;
++    if (!vibration) return ERROR_BAD_ARGUMENTS;
++    last[index] = *vibration;
++    if (!winios_disabled && slot.has_rumble)
++        winios_write_rumble( index, vibration->wLeftMotorSpeed, vibration->wRightMotorSpeed );
++    return ERROR_SUCCESS;
++}
++
++static void winios_enable( BOOL enable )
++{
++    DWORD i;
++
++    winios_disabled = !enable;
++    /* disabling stops the motors; enabling does not restart them (the program sets them again) */
++    if (!enable) for (i = 0; i < XUSER_MAX_COUNT; i++) winios_write_rumble( i, 0, 0 );
++}
++
++static DWORD winios_get_capabilities( DWORD index, DWORD flags, XINPUT_CAPABILITIES_EX *caps )
++{
++    struct winios_gamepad_slot slot;
++
++    winios_read_slot( index, &slot );
++    if (!slot.connected) return ERROR_DEVICE_NOT_CONNECTED;
++    memset( caps, 0, sizeof(*caps) );
++    caps->Capabilities.Type    = XINPUT_DEVTYPE_GAMEPAD;
++    caps->Capabilities.SubType = XINPUT_DEVSUBTYPE_GAMEPAD;
++    caps->Capabilities.Flags   = 0;
++    /* every control is there, at full resolution */
++    caps->Capabilities.Gamepad.wButtons      = 0xf3ff;
++    caps->Capabilities.Gamepad.bLeftTrigger  = 0xff;
++    caps->Capabilities.Gamepad.bRightTrigger = 0xff;
++    caps->Capabilities.Gamepad.sThumbLX      = (SHORT)0xffc0;
++    caps->Capabilities.Gamepad.sThumbLY      = (SHORT)0xffc0;
++    caps->Capabilities.Gamepad.sThumbRX      = (SHORT)0xffc0;
++    caps->Capabilities.Gamepad.sThumbRY      = (SHORT)0xffc0;
++    if (slot.has_rumble)
++    {
++        caps->Capabilities.Vibration.wLeftMotorSpeed  = 0xffff;
++        caps->Capabilities.Vibration.wRightMotorSpeed = 0xffff;
++    }
++    caps->VendorId      = slot.vendor_id ? slot.vendor_id : 0x045e;
++    caps->ProductId     = slot.vendor_id ? slot.product_id : 0x028e;
++    caps->VersionNumber = 0x0114;
++    return ERROR_SUCCESS;
++}
++
++static DWORD winios_get_battery( DWORD index, BYTE type, XINPUT_BATTERY_INFORMATION *battery )
++{
++    struct winios_gamepad_slot slot;
++
++    winios_read_slot( index, &slot );
++    if (!battery) return ERROR_BAD_ARGUMENTS;
++    if (!slot.connected) return ERROR_DEVICE_NOT_CONNECTED;
++    if (type != BATTERY_DEVTYPE_GAMEPAD)
++    {
++        battery->BatteryType  = BATTERY_TYPE_DISCONNECTED;   /* no headset */
++        battery->BatteryLevel = BATTERY_LEVEL_EMPTY;
++        return ERROR_SUCCESS;
++    }
++    battery->BatteryType  = slot.battery_type ? slot.battery_type : BATTERY_TYPE_UNKNOWN;
++    battery->BatteryLevel = slot.battery_level <= BATTERY_LEVEL_FULL ? slot.battery_level : BATTERY_LEVEL_FULL;
++    return ERROR_SUCCESS;
++}
+diff --git a/include/Makefile.in b/include/Makefile.in
+index c1efe9f..30fa820 100644
+--- a/include/Makefile.in
++++ b/include/Makefile.in
+@@ -1163,6 +1163,7 @@ SOURCES = \
+ 	wine/wingdi16.h \
+ 	wine/winios.h \
+ 	wine/winios_display.h \
++	wine/winios_input.h \
+ 	wine/winios_host.h \
+ 	wine/winnet16.h \
+ 	wine/winuser16.h \
+-- 
+2.54.0 (Apple Git-157)
+

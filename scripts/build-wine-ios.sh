@@ -122,6 +122,11 @@ fi
 VK_ARG="--without-vulkan"
 if grep -q 'MoltenVK\.framework' "${SRC}/configure"; then VK_ARG="--with-vulkan"; fi
 
+# Sound (docs/m4/audio.md): only trees with the iOS port of winecoreaudio.drv (AVFAudio in
+# configure) build it; every other tree gets --without-coreaudio as before.
+CA_ARG="--without-coreaudio"
+if grep -q 'framework AVFAudio' "${SRC}/configure"; then CA_ARG="--with-coreaudio"; fi
+
 mkdir -p "${OUT}"
 cd "${OUT}"
 
@@ -142,7 +147,7 @@ if [[ ! -f Makefile || "${SRC}/configure" -nt Makefile || "$(cat .winios-freetyp
     --without-pcsclite --without-sdl --without-usb --without-v4l2 \
     "${VK_ARG}" --without-wayland --without-capi --without-dbus \
     --without-inotify --without-pulse --without-alsa --without-oss \
-    --without-udev --without-opengl --without-ffmpeg --without-coreaudio \
+    --without-udev --without-opengl --without-ffmpeg "${CA_ARG}" \
     CC="${IOSCC} -target ${IOS_TARGET} -isysroot ${SDK}" \
     CXX="${IOSCXX} -target ${IOS_TARGET} -isysroot ${SDK}" \
     CFLAGS="-O2 -g" \

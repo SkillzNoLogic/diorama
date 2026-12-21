@@ -1,28 +1,27 @@
 # M4 Input-System: state and handover
 
 Workstream "Input-System" of `docs/m4/plan.md`. This file is kept current after every finished
-step; read it instead of waiting for a final report.
+step; it is the only thing the next person needs to read.
 
-**Last update: 2026-12-21, checkpoint 1 (design fixed, interface header committed, nothing
-else implemented yet).**
+**Last update: 2026-12-21 19:10, checkpoint 3: everything below is written and compiles; the Wine
+side ran on the Mac host Wine, the app's input path ran in a Mac Catalyst build of the app;
+nothing has run on the phone yet.**
 
 ## 1. State in one table
 
 | Part | State | Verified how |
 |---|---|---|
-| Reading of the existing input path (app + `wineuikit.drv` + xinput) | done | - |
-| Wine worktree `vendor/wine-input`, branch `winios/input` | created from `winios/apps` (af60c16) | - |
-| Base Wine build `build/wine-ios-input` | **running** (`build/wine-ios-input-first.log`, `build/wine-ios-input/build.log`); first try died because `scripts/build-wine-ios.sh` was edited by somebody while bash was reading it, restarted | not finished |
-| `include/wine/winios_input.h` (interface: mouse event, cursor state, gamepad block) | written, committed (a39e2b7, WIP) | not compiled by anything yet |
-| Wine: `__wine_uikit_mouse_event`, cursor state, XInput backend | **not started** | - |
-| App: input hub, touch controls, builder, keyboards, GameController sources, settings | **not started** | - |
-| Host tests `tests/input/run.sh` | **not started** | - |
-| Windows test program `tests/pe-input/inputcheck` | **not started** | - |
-| Launch arguments (`-input-script=` etc.) | designed (section 4), **not implemented** | - |
-| Device test commands | cannot be given yet: nothing to run | - |
-
-Nothing in this workstream has run anywhere yet. No file of the main repository has been
-changed except this one.
+| Wine worktree `vendor/wine-input`, branch `winios/input` | 2 commits on `winios/apps` (af60c16) | - |
+| Base Wine build `build/wine-ios-input` | done | `scripts/build-wine-ios.sh` exit 0 (`build/wine-ios-input-resume.log`) |
+| `include/wine/winios_input.h` (mouse event, cursor state, gamepad block) | committed a39e2b7, listed in `include/Makefile.in` (bbe29a9) | compiled into driver, xinput and app |
+| Wine: `__wine_uikit_mouse_event` (window.c input section), cursor state (`wineuikit.drv/input.c`), XInput backend (`xinput1_3/winios_pads.h`) | committed bbe29a9 | iOS build: **compiled only** (`nm`: exports present; `xinput1_4.dll` ARM64X contains the backend). Same sources built for macOS and **run under the host Wine** (`tests/pe-input/host/run-wine.sh`, all 26 expected lines found, see 6.1) |
+| App core `App/Input/Core/` (PC key table, hub, joystick, profiles, controller mapping, script, capture policy) | done | **host tests**: `tests/input/run.sh`, 657 checks pass |
+| App C glue `App/Runtime/wi_input.[ch]` | done | ran in the host-Wine test (it is the "app" there) |
+| App UI `App/Input/*.swift`, `App/Input/Builder/*.swift`, `App/Models/Capabilities.swift` | done | **compiled** for the device (xcodebuild generic iOS, unsigned, `build/DD-input`) and for Mac Catalyst (`build/DD-input-catalyst`); **ran in Mac Catalyst**: screenshots + a scripted run of touch controls / PC keyboard / virtual devices through the real overlay views and the hub (6.2). Not run on a phone |
+| `tests/pe-input/inputcheck.c` (x86_64 + aarch64) | built | aarch64 ran under the host Wine |
+| Launch arguments `-input-*` | done | `-input-script`, `-input-log`, `-input-profile` ran in Catalyst |
+| Staging of the XInput DLLs + `inputcheck` | `scripts/dll-sets/input.txt`, 2 lines in `scripts/stage-wine-runtime.sh` | `bash -n`; closure checked with `scripts/dll-closure.py` (nothing missing). Staging itself **not run** (other people stage into the shared `build/wine-runtime`) |
+| On the phone | **nothing run** | commands in section 7 |
 
 ## 2. Wine worktree
 
@@ -30,61 +29,289 @@ changed except this one.
 |---|---|
 | Worktree | `vendor/wine-input` |
 | Branch | `winios/input` (from `winios/apps` af60c16) |
-| Build dir | `build/wine-ios-input` (`WINE_SRC=$PWD/vendor/wine-input WINE_OUT=$PWD/build/wine-ios-input scripts/build-wine-ios.sh -j4`) |
-| Commits | a39e2b7 `WINIOS: include: Add the input interface header (work in progress, nothing uses it yet).` |
+| Build dir | `build/wine-ios-input`: `WINE_SRC=$PWD/vendor/wine-input WINE_OUT=$PWD/build/wine-ios-input scripts/build-wine-ios.sh -j4` |
+| a39e2b7 | `WINIOS: include: Add the input interface header (work in progress, nothing uses it yet).` |
+| bbe29a9 | `WINIOS: wineuikit.drv, xinput: Relative mouse, cursor state and an XInput backend for the iOS app.` (window.c input section +34 lines, new `input.c`, 3 lines in `init.c`'s driver table, 6 in `uikitdrv.h`, 1 in the driver's `Makefile.in`, `xinput1_3/main.c` 7 `#ifdef __WINIOS__` hooks + new `winios_pads.h`, 1 line `include/Makefile.in`) |
+
+`struct winios_display_host` and `winios_display.h` are untouched. Graphics-Vulkan's parts of
+`window.c` are untouched (only the "input events" section changed).
 
 ## 3. Design decisions (fixed, with the reason)
 
+All decisions of checkpoint 1 were kept; none turned out wrong.
+
 | Topic | Decision | Why |
 |---|---|---|
-| Where the new Wine/app interface is declared | A new header `include/wine/winios_input.h` (app copy: `App/Runtime/winios_input.h`), **not** a block at the end of `winios_display.h` | `scripts/stage-wine-runtime.sh` compares `App/Runtime/winios_display.h` with the one in `vendor/wine` (the main branch, not `$WINE_BUILD`'s source) and `stage-all.sh` refuses to finish when they differ. A changed `winios_display.h` would break staging for everybody until the merge, and Graphics-Vulkan edits that header too. |
-| Mouse | One new export `__wine_uikit_mouse_event(x, y, flags, data)` with the Win32 `MOUSEEVENTF_*` values: relative motion (no `ABSOLUTE`), X buttons, horizontal wheel. `__wine_uikit_pointer_event` is unchanged. Code goes into the "input events" section of `window.c` (it needs the event pipe there). | Smallest change; raw input (`WM_INPUT`) is produced by the server from relative hardware events as on any Wine. |
-| Cursor state | Driver callbacks `pClipCursor`, `pSetCursor`, `pSetCursorPos` in a new file `dlls/wineuikit.drv/input.c`; export `__wine_uikit_get_cursor_state`; the driver calls the app's `wi_input_cursor_state_changed` (found with `dlsym(RTLD_DEFAULT)`) after a change. Needs three lines in the driver table in `init.c` and three declarations in `uikitdrv.h` (files Graphics-Vulkan also edits: smallest possible edit). | These callbacks are the only place where ClipCursor / ShowCursor / SetCursorPos of the program are visible to a driver. |
-| Mouse capture policy | Automatic by default: relative motion while the program hides the cursor or confines it to less than the desktop; a user toggle (session menu, settings) forces capture on or off. | Follows what the program does, with a manual override for programs that do neither. |
-| Gamepads to Windows | A memory block owned by the app (`struct winios_gamepad_block`, 4 slots, seqlock per slot); its address goes into the environment variable `WINIOS_GAMEPAD_BLOCK` before Wine starts; the XInput DLLs (`xinput1_1` ... `1_4`, `xinputuap`, all built from `dlls/xinput1_3/main.c`; `xinput9_1_0` forwards to `1_4`) read it under `__WINIOS__` instead of opening HID devices. Rumble: `XInputSetState` writes the motor speeds into the slot and bumps `rumble_serial`; the app polls it. | XInput is PE code: it cannot call into `wineuikit.so` without a Unix-call table, which would mean a fifth `.so` or an edit of the display driver's call table. One process means one address space: a shared block needs no call at all (`XInputGetState` becomes a few loads, also under Box64), works for console programs without the display driver, and is shared by all the DLLs by construction. |
-| Key repeat | The hub generates it (delay 500 ms, 30 per second, both settings): the most recently pressed key that is still down repeats as repeated key-downs. | Neither `GCKeyboard` nor `UIPress` delivers repeats, and Windows programs expect them. |
-| On-screen keyboards | The existing `DesktopKeyboard` (iOS keyboard + key bar) stays for typing text (other languages, dictation, paste arrive as `WM_CHAR`); a new full PC keyboard view is added for real key down / up with several fingers. Both go through the hub. | The iOS keyboard cannot report key down / up or two keys at once; the PC keyboard cannot type text of other layouts. |
-| Latency path | touch (main thread, where UIKit delivers it) or GameController callback (the hub's own queue, set as `handlerQueue`; no main-thread hop) -> hub (one unfair lock) -> `wi_input.c` -> write to the driver's event pipe -> Windows desktop thread -> `NtUserSendHardwareInput`. | - |
-| Layouts | Scan codes are sent; the Windows keyboard layout of the bottle turns them into characters. A non-US hardware keyboard therefore types what a US layout has at that key position until the bottle's layout is changed. | Games bind scan codes / virtual keys by position. |
+| Interface | New header `include/wine/winios_input.h` (app copy `App/Runtime/winios_input.h`), not a change of `winios_display.h` | stage-all compares `winios_display.h` with `vendor/wine`; Graphics edits that header |
+| Mouse | Export `__wine_uikit_mouse_event(x, y, flags, data)`, `MOUSEEVENTF_*` values: relative motion, X buttons, horizontal wheel. The server makes WM_INPUT from it | smallest change |
+| Cursor state | `pClipCursor` / `pSetCursor` / `pSetCursorPos` in `input.c`, export `__wine_uikit_get_cursor_state`, the driver calls the app's `wi_input_cursor_state_changed` (dlsym RTLD_DEFAULT); the app also polls every frame | the only place a driver sees ClipCursor / hidden cursor / SetCursorPos |
+| Capture | Automatic: relative motion while the program hides the cursor or confines it to less than the desktop; user override (session menu, Settings, `-input-capture=`) | follows the program |
+| Gamepads | App-owned `struct winios_gamepad_block` (4 slots, seqlock), address in `WINIOS_GAMEPAD_BLOCK`; all XInput DLLs read it; rumble written back (motor speeds + serial) | no Unix call needed, works for every xinput DLL and under Box64 |
+| Key repeat | Generated by the hub (0.5 s, 30/s, settings): the last pressed non-modifier key repeats as key-downs; Wine sets the repeat bit | GCKeyboard / UIPress don't repeat |
+| On-screen keyboards | The iOS keyboard + key bar stay for text (now through the hub as source `textKeyboard`); a new full PC keyboard for real down/up with several fingers | iOS keyboard has no key up / no two keys |
+| Layouts | Scan codes are sent; the bottle's Windows layout makes characters (non-US keyboard = US positions until the bottle's layout changes) | games bind by position |
+| Hardware keyboard | GCKeyboard (on the input queue) is the source; UIPress feeds the hub as a separate source until GCKeyboard has delivered a key, then presses are swallowed | no double keys, nothing stuck in the hand-over |
+| Latency | touch (main thread) or GameController callback on the input queue (`handlerQueue`) -> hub (one unfair lock, output emitted under it) -> driver pipe write | no main-thread hop for devices |
 
-## 4. Launch arguments (planned, not implemented yet)
+## 4. What was built
+
+### 4.1 The hub (`App/Input/Core/InputHub.swift`)
+- Targets: PC keys, mouse buttons, buttons of 4 virtual XInput controllers. Per target a count
+  per source (`touch:<control id>`, `pcKeyboard`, `textKeyboard`, `hardwareKeyboard`
+  (+ `hardwareKeyboard:uipress`), `mouse`, `controller:<n>`, `script`, `system`). Press is sent
+  when the first holder takes it, release when the last lets go.
+- `setHeld(targets, source)`: a control says what it holds now; new ones are pressed in order
+  (modifiers first), dropped ones released in reverse (Ctrl+C chord, W+D diagonal).
+- Release rules (all implemented): control lifted (its source), profile change / touch controls
+  hidden / builder opened (all `touch` sources), PC keyboard hidden (`pcKeyboard`), keyboard /
+  mouse / controller disconnect (that source), app resigns active or goes to the background,
+  the Windows program ends (`releaseEverything`).
+- Virtual controllers: slot connected while it has a user (`attachPad`); buttons OR-merged,
+  sticks: the larger deflection wins, triggers max.
+- Relative motion with sub-pixel carry; absolute pointer; wheels; text (WM_CHAR).
+- `-input-log`: every output as a line.
+
+### 4.2 Sources
+| Source | File | Notes |
+|---|---|---|
+| Touch controls: buttons (keys / mouse / pad buttons, several per button, hold or toggle), joysticks (4-way, 8-way, analogue -> left/right stick or mouse; dead zone, sensitivity, hysteresis, floating, 8 bindings), mouse-look area (relative while captured, pointer otherwise, tap = click) | `App/Input/TouchControlsView.swift` | overlay in `DesktopContainerView`, touches that miss controls fall through to the desktop |
+| Desktop touches (tap/drag/long press/two-finger wheel), `-wine-tap`, `-wine-rtap` | `DesktopView.swift` -> `InputSystem.desktopPointer` | source `touch:desktop` |
+| iOS keyboard + key bar, `-wine-type`, `-wine-chord` | `DesktopKeyboard.swift` -> `InputSystem.driverKey` | scan codes mapped to PCKeys; unicode -> text |
+| `-wine-key`, Close Window (Alt+F4) | `DesktopView.swift`, `WineSession.swift` | sources `script`, `system` |
+| Full PC keyboard (two pages: main block with F-keys / arrows / modifiers; navigation + numpad), multi-touch, modifiers held or latched by a tap | `App/Input/PCKeyboardView.swift` | shown from the session menu / `osk:show` |
+| Hardware keyboard: GCKeyboard (HID usage -> PCKey, 122 keys incl. F13-F24, numpad, left/right modifiers, JIS/ABNT keys), UIPress fallback | `App/Input/HardwareInput.swift` | Pause can't be sent (needs the E1 prefix the driver interface lacks) |
+| Mouse: GCMouse deltas, left/right/middle + 2 auxiliary buttons (X1/X2), scroll | same | own pointer arrow drawn when not captured; iPadOS click-touches ignored while GCMouse is connected |
+| Controllers: GCController extended (and micro) gamepads, both sticks, d-pad, ABXY, shoulders, analogue triggers, stick clicks, menu/options/home; up to 4 (player LEDs set), hot-plug; mapping per element (XInput button, other button, keys, mouse), stick routes (stick / mouse / keys 8-way / none), dead zones, sensitivity, invert; rumble from XInputSetState through CoreHaptics | same + `Core/ControllerMapping.swift` | built-in mappings: XInput, keyboard+mouse; per profile override |
+| Scripts | `-input-script` (section 5) | enters at the level of each real source |
+
+### 4.3 Input Builder, profiles, settings
+- `App/Input/Builder/InputBuilderView.swift`: canvas (over the running program when opened from
+  the session menu: live preview), drag to move, corner handle to resize, tap for the
+  inspector sheet (bottom, 260 pt / medium / large: one thumb): actions with the key picker
+  (full PC key set grouped, mouse, controller, search), toggle, joystick mode / target /
+  floating / dead zone / sensitivity / hysteresis / 8 directions (own binding on/off, keys),
+  mouse-area sensitivity / tap click, label, shape, colour, opacity, size; duplicate, delete;
+  add button / joystick / mouse-look area; profile sheet: name, touch outside controls,
+  controller player, physical controller mapping, reset to default (built-ins). Save / discard.
+- `InputProfilesView.swift`: list, select (in a run: active; else: default), per-program
+  assignment ("Profile for <program>", chosen automatically at launch, key = bottle id + program
+  path), new, duplicate, delete, import (Files, `.json`, damaged files rejected with the reason,
+  out-of-range values repaired and listed), export (share sheet, `<name>.winios-profile.json`).
+- Built-ins: "WASD + mouse", "Arrows + Z/X/C", "Gamepad" (two analogue sticks, d-pad, ABXY,
+  shoulders, triggers, View/Menu = virtual controller 1), "Mouse and keys (desktop)" (default).
+- `App/Input/SettingsView.swift` (gear on the bottle list, and "Profiles and settings…" in the
+  session menu): input devices (live), touch controls, keyboard and mouse (repeat, delay, rate,
+  capture mode, mouse speed, layout note), controllers (on/off, mapping, per-element editor,
+  sticks, triggers, rumble), and capability sections for input, graphics, sound, 32-bit, .NET
+  from `App/Models/Capabilities.swift`, which looks at the bundle (wineuikit.so contains
+  `__wine_uikit_mouse_event`, xinput1_4.dll contains `WINIOS_GAMEPAD_BLOCK`, MoltenVK.framework
+  + winevulkan/wined3d, winecoreaudio.so + mmdevapi, i386-windows + wowbox64, wine-mono +
+  mscoree) and shows "Unavailable" with a one-line reason; DirectInput controllers always
+  unavailable (reason in section 8).
+- Session menu: a small gamepad capsule at the top left of the running desktop
+  (`InputSessionMenu.swift`): touch controls on/off, profile, PC keyboard, edit controls,
+  profiles and settings, mouse capture.
+
+### 4.4 Profile JSON (import / export)
+```json
+{ "format": "winios-input-profile", "version": 1, "id": "<uuid>", "name": "WASD + mouse",
+  "padSlot": 0, "touchMouse": "pointer",
+  "controller": null,
+  "controls": [
+    { "id": "<uuid>", "kind": "joystick", "x": 0.17, "y": 0.72, "size": 150,
+      "style": { "shape": "circle", "color": "#FFFFFF", "opacity": 0.3, "label": "" },
+      "joystick": { "mode": "8-way", "deadZone": 0.25, "sensitivity": 1, "hysteresis": 8,
+                    "floating": false, "analogTarget": "leftStick",
+                    "directions": [ {"enabled": true, "actions": ["key:W"]}, {"enabled": false, "actions": []},
+                                    {"enabled": true, "actions": ["key:D"]}, ... 8 entries clockwise from up ] } },
+    { "kind": "button", "x": 0.9, "y": 0.8, "size": 70, "style": {...},
+      "button": { "actions": ["key:LeftCtrl", "key:C"], "toggle": false } },
+    { "kind": "trackpad", "x": 0.66, "y": 0.42, "size": 220, "height": 170, "style": {...},
+      "trackpad": { "sensitivity": 1.5, "tapClick": true } } ] }
+```
+x, y = centre as a fraction of the screen (works in portrait and landscape), sizes in points.
+Actions: `key:<PCKey id>` (A-Z, D0-D9, F1-F24, Escape, Enter, Tab, Space, Backspace, Minus,
+Equals, LeftBracket, RightBracket, Backslash, Semicolon, Quote, Grave, Comma, Period, Slash,
+IntlBackslash, CapsLock, PrintScreen, ScrollLock, Insert, Home, PageUp, Delete, End, PageDown,
+Up/Down/Left/Right, NumLock, Numpad0-9, NumpadDivide/Multiply/Subtract/Add/Enter/Decimal, Menu,
+Left/RightCtrl, Left/RightShift, Left/RightAlt, Left/RightWin, IntlRo, KanaMode, IntlYen,
+Convert, NonConvert), `mouse:left|right|middle|x1|x2`, `pad:a|b|x|y|lb|rb|lt|rt|back|start|guide|l3|r3|up|down|left|right`.
+Profiles live in `Application Support/Input/Profiles/<id>.json`, assignments in
+`Application Support/Input/assignments.json`, settings in UserDefaults `WiniOS.InputSettings`.
+
+## 5. Launch arguments (implemented; read in `WineSession.begin` for `-run-bottle` and `-wine-hello -wine-gui` alike)
 
 ```
--input-profile=<name>            use that touch-control profile for the run
--input-log                       log every event the hub emits to Documents/selftest.txt
--input-script=<action>@<s>[;...] timed actions, s seconds after the desktop started:
-   stick:<n>:<degrees>[:<0..1>]  joystick n of the profile to that angle (0 = up, clockwise)
+-input-profile=<name | builtin key | id>   wasd-mouse, platformer, gamepad, mouse-only or a saved name
+-input-log                       every hub output + device/profile/cursor events to Documents/selftest.txt
+-input-capture=auto|on|off       mouse capture for the run
+-input-touch-controls=off        hide the touch controls
+-input-script=<action>@<s>[;...] seconds after the Windows desktop started:
+   stick:<n>:<degrees>[:<0..1>]  joystick n of the profile (1 = first), 0 = up, clockwise
    stick:<n>:release
-   btn:<label or n>:down|up|tap  a touch button
-   key:<name>:down|up|tap        virtual hardware keyboard (same level as the GCKeyboard callback)
-   mouse:move:<dx>,<dy>          virtual hardware mouse (same level as the GCMouse callback)
-   mouse:btn:<left|right|middle|x1|x2>:down|up
-   mouse:wheel:<dy>[,<dx>]
-   pad:<slot>:connect|disconnect virtual controller (same level as the GCController callback)
-   pad:<slot>:btn:<name>:down|up
-   pad:<slot>:axis:<lx|ly|rx|ry|lt|rt>:<-1..1>
-   profile:<name>   focus:lost   focus:back   capture:on|off|auto
+   btn:<n or label>:down|up|tap  touch button n (1 = first) or by label (toggle buttons toggle)
+   osk:show | osk:hide | osk:<key>:down|up|tap      the PC keyboard
+   key:<key>:down|up|tap         hardware keyboard (GCKeyboard level)
+   mouse:move:<dx>,<dy>          hardware mouse (GCMouse level; screen direction, y down)
+   mouse:btn:<left|right|middle|x1|x2>:down|up|tap
+   mouse:wheel:<dy>[,<dx>]       notches
+   pad:<n>:connect|disconnect    a virtual controller at XInput slot n (0-3), same mapping code as a real one
+   pad:<n>:btn:<a|b|x|y|lb|rb|lt|rt|l3|r3|menu|options|home|up|down|left|right>:down|up|tap
+   pad:<n>:axis:<lx|ly|rx|ry|lt|rt>:<-1..1>
+   profile:<name>   focus:lost   focus:back   capture:on|off|auto   log:<text>
+-ui-show=settings | input-profiles | input-builder[:<profile>] | input-keyboard   (screenshots, with -ui-shot=)
 ```
 
-## 5. Files changed in the main repository
+## 6. Runs on the Mac
+
+### 6.1 Wine side under the host Wine: `tests/pe-input/host/run-wine.sh`
+APFS clone of `build/wine-host-fonts` into `build/wine-host-input`, win32u relinked with the
+WiniOS desktop (as `tests/pe-gui/host/run-wine.sh`), `wineuikit.so`/`.drv` from
+`vendor/wine-input` (with `input.c`), `xinput1_4.dll` built from `vendor/wine-input` with
+`-D__WINIOS__` replacing the clone's, the app's committed `wi_display.c` + `wi_input.c` as the
+"app" (`tests/pe-input/host/shim.c`), `inputcheck-aarch64.exe` with `INPUTCHECK_CAPTURE=1`.
+Result (`build/input-host-test/inputcheck.log`), all expected:
+```
+[inputcheck] +1202 capture: ClipCursor 4,30-398,386 -> 1, ShowCursor(FALSE) -> -1
+[inputcheck] +1644 key down vk 57 scan 11 ext 0 rep 0 (count 1)      W
+[inputcheck] +1846 key down vk 44 scan 20 ext 0 rep 0 (count 1)      D while W is down
+[inputcheck] +2045 key up vk 57 scan 11 ext 0 rep 1 (count 1)
+[inputcheck] +2231 key down vk 11 scan 1d ext 1 rep 0 (count 1)      Right Ctrl (extended)
+[inputcheck] +2745 raw mouse dx 40 dy -10 flags 0000 buttons 0000 data 0
+[inputcheck] +2946 X1 down / M down / wheel -120 / hwheel 120 (and their WM_INPUT button flags 0040 0010 0400 0800)
+[host] cursor: known 1 visible 0 clipped 1 (4,30-398,386) warp #1 to 201,208, changed flag 1
+[inputcheck] +3454 pad1 connected (caps rc 0 type 1 subtype 1 rumble 65535)
+[inputcheck] +3651 pad1 buttons 1000 ... / pad1 rumble 40000/20000 -> 0 (XInputSetState)
+[host] rumble pad1: serial 1 left 40000 right 20000
+[inputcheck] +3951 pad1 buttons 1000 lt 0 rt 255 lx -32768 ly 0 rx 0 ry 32767 (packet 3)
+[inputcheck] +4490 pad1 disconnected
+```
+Differences from the phone: macOS, separate wineserver process, aarch64 program, no Box64.
+
+### 6.2 App input path in Mac Catalyst
+`build/input-proj/snap.sh` with `CATALYST=1` builds a copy of `App/` (`build/input-snap`, so a
+half-finished edit of another workstream can be patched in the copy only) into
+`build/DD-input-catalyst`. Run with `-ui-show=desktop-demo:fit-landscape -input-log
+-input-profile=wasd-mouse -input-script=…` (DEBUG demo desktop, no Wine: the hub's outputs are
+logged, the driver calls fail). Log: `docs/m4/input/catalyst-desktop-demo-log.txt`. It shows,
+through the real overlay views: the 8-direction sweep with W+D style diagonals, the hysteresis
+(20°/28° up, 32° up-right, 17° stays, 13° up), W held by keyboard and stick released only after
+both, hold and toggle buttons, Shift+A on the PC keyboard, focus loss releasing a held key, X1,
+wheel, a virtual controller's buttons/axes/disconnect, the Gamepad profile's analogue stick
+(0.5 deflection -> lx 10922 after the dead zone) and its 4-way d-pad stick (buttons 0x0002).
+Screenshots: `docs/m4/input/catalyst-*.png` (builder, settings, profiles, PC keyboard, demo
+desktop with controls and PC keyboard). Not done: a screenshot of the builder's inspector sheet
+(the Catalyst sheet window was not captured by `-ui-shot`).
+
+## 7. Device test commands for the main session
+
+```
+WINE_SRC=$PWD/vendor/wine-input WINE_OUT=$PWD/build/wine-ios-input scripts/build-wine-ios.sh -j4   # up to date already
+tests/pe-input/build.sh
+WINE_BUILD=build/wine-ios-input scripts/stage-all.sh --x64 --apps
+scripts/device-build.sh 00008160-001529522180000A 46656N78RW
+```
+Run 1 (everything except the cursor capture by the program), zsh:
+```
+S="stick:1:0@8;stick:1:45@8.5;stick:1:90@9;stick:1:135@9.5;stick:1:180@10;stick:1:225@10.5;stick:1:270@11;stick:1:315@11.5;stick:1:release@12;"
+S+="key:W:down@13;stick:1:0@13.3;key:W:up@13.6;stick:1:release@13.9;key:J:down@14.5;focus:lost@15.5;key:J:up@15.8;"
+S+="mouse:move:40,-10@16.5;capture:on@17;mouse:move:40,-10@17.5;mouse:btn:x1:tap@18;mouse:wheel:-1@18.5;mouse:wheel:0,1@18.8;capture:auto@19;"
+S+="pad:0:connect@20;pad:0:btn:a:down@20.5;pad:0:axis:lx:-1@21;pad:0:axis:rt:1@21.3;pad:0:btn:a:up@21.6;pad:0:disconnect@22;"
+S+="osk:show@23;osk:LeftShift:down@23.3;osk:A:tap@23.5;osk:LeftShift:up@23.8;osk:hide@24"
+P=(-wine-hello -wine-gui -wine-exe=inputcheck-x86_64.exe -wine-env=INPUTCHECK_SECONDS=30 -wine-timeout=60
+   -input-profile=wasd-mouse -input-log "-input-script=$S")
+scripts/device-jit-test.sh 00008160-001529522180000A dev.winios.app.46656N78RW $P
+```
+Expected in `build/wine.log` (the program) and `selftest.txt` (`input:` lines), in this order:
+
+| Step | selftest.txt (`input: …`) | wine.log (`[inputcheck] +ms …`) |
+|---|---|---|
+| start | `session …, profile WASD + mouse (-input-profile), gamepad block published`, `script with 34 steps` | `start: 30 s, xinput loaded`, `raw input mouse: registered` |
+| stick 0° (up) | `key W down (scan 0x11 vk 0x57)` | `key down vk 57 scan 11 ext 0 rep 0` |
+| 45° up-right | `key D down` (W stays) | `key down vk 44 scan 20` |
+| 90° right | `key W up` | `key up vk 57 scan 11` |
+| 135° down-right | `key S down` | `key down vk 53 scan 1f` |
+| 180° down | `key D up` | `key up vk 44` |
+| 225° down-left | `key A down` | `key down vk 41 scan 1e` |
+| 270° left | `key S up` | `key up vk 53` |
+| 315° up-left | `key W down` | `key down vk 57` |
+| release | `key W up`, `key A up` | both ups |
+| W by keyboard + stick up | one `key W down`, `key W up` only after the stick is released (13.9) | one down, one up |
+| J held | `key J down`, then from +0.5 s `key J down repeat` about 15 times | `key down vk 4a scan 24 … rep 1` lines |
+| focus:lost | `key J up`, `released 1 held (script focus:lost)`; nothing at 15.8 | `key up vk 4a` once |
+| mouse move (not captured) | `mouse to x,y` | `move x y` |
+| capture:on | `mouse captured (relative motion) [on]`, then `mouse move 40,-10` | `raw mouse dx 40 dy -10` |
+| X1, wheels | `mouse x1 down/up`, `wheel -120`, `wheel 0 h 120` | `X1 down`, `X1 up`, `wheel -120`, `hwheel 120` |
+| controller | `virtual controller connected as XInput player 1`, `pad0 on buttons 0x1000 …`, `… l -32768,0`, `… rt 255`, `rumble player 1 left 40000 right 20000 (virtual controller)` | `pad0 connected (caps rc 0 type 1 subtype 1 rumble 65535)`, `pad0 buttons 1000 …`, `lx -32768`, `rt 255`, `pad0 rumble 40000/20000 -> 0`, `pad0 disconnected` |
+| PC keyboard | `PC keyboard shown`, `key LeftShift down`, `key A down/up`, `key LeftShift up`, `PC keyboard hidden, its keys released` | `key down vk a0 scan 2a`, `key down vk 41`, `char 0041` |
+
+Run 2 (capture by the program): same `P` with `-wine-env=INPUTCHECK_CAPTURE=1` and
+`S="mouse:move:30,5@8;mouse:move:-30,-5@8.5"`. Expected: `input: cursor hidden, clipped to …`,
+`input: mouse captured (relative motion) [auto]`, then `[inputcheck] … raw mouse dx 30 dy 5`.
+
+Run 3 (no JIT): add `--no-debugger` after the bundle id (Box64 interpreter; the timings above
+may need +10 s).
+
+## 8. iOS limits hit / gaps
+
+| What | Exactly |
+|---|---|
+| Pointer lock | `UIViewController.prefersPointerLocked` is honoured only on iPadOS, full screen (not Slide Over / Split View / partial Stage Manager windows). The app asks for it whenever the mouse is captured (getter exchanged on UIViewController, `PointerLock.swift`) and logs `pointer lock granted / not granted`. On an iPhone there is no system pointer: nothing to lock; GCMouse should deliver deltas anyway (documented for iOS 14+), **not measured**. Fallback: our own pointer arrow and GCMouse deltas; with no GCMouse, the mouse-look area. |
+| Mouse clicks on iPad | iPadOS turns pointer clicks into touches (`UITouch.type == .indirectPointer`); they are ignored while a GCMouse is connected (GCMouse delivers the clicks), so there are no double clicks. |
+| GCMouse scroll units | assumed 10 per notch (-> 120 wheel units); **not measured** with a real mouse. |
+| Pause/Break | not sendable: needs the E1 prefix; `__wine_uikit_key_event` takes 8-bit scan + E0. Listed but excluded from the PC keyboard and picker. |
+| DirectInput controllers | gap: `dinput` enumerates game controllers through Wine's HID stack (`winebus.sys` + `hidclass` via setupapi), which does not run in the one-process app. A backend like the XInput one (dinput's joystick from the gamepad block) is contained work in `dlls/dinput/joystick_hid.c`'s place but not done. Keyboard and mouse through DirectInput work (they use the normal Windows messages / raw input). |
+| Key layout | scan codes only; a non-US hardware keyboard types US positions unless the bottle's layout is changed. |
+| Rumble | CoreHaptics on `GCController.haptics`; not every controller has it (then nothing happens, logged). |
+
+## 9. Files changed in the main repository
 
 | File | Shared | Change |
 |---|---|---|
-| `docs/m4/input.md` | no (mine) | this file |
+| `App/Input/Core/{PCKey,InputHub,JoystickLogic,InputProfile,ControllerMapping,InputScript}.swift` | no (new) | core, host-tested |
+| `App/Input/{InputSystem,WineInputSink,HardwareInput,TouchControlsView,PCKeyboardView,PointerLock,InputSessionMenu,SettingsView}.swift` | no (new) | app side |
+| `App/Input/Builder/{InputBuilderView,InputProfilesView,KeyPickerView}.swift` | no (new) | builder |
+| `App/Models/Capabilities.swift` | no (new) | build contents |
+| `App/Runtime/wi_input.c`, `wi_input.h`, `winios_input.h` | no (new) | C glue, header copy |
+| `App/Runtime/WiniOS-Bridging-Header.h` | **shared** | +2 includes |
+| `App/Views/DesktopView.swift` | **shared** | +4 lines overlay / session button, `sendPointer` -> hub, touch filter in `touchesBegan`, `sendKeys` -> hub (UIPress), `-wine-key` -> hub (the old `ScanCode` table is now unused; left in place) |
+| `App/Views/DesktopKeyboard.swift` | shared (not mine) | `send` -> hub (1 line) |
+| `App/Runtime/WineSession.swift` | shared (not mine) | `begin` calls `InputSystem.sessionWillStart` (+3 lines); Close Window through the hub |
+| `App/Views/RootView.swift` | shared (not mine) | Settings gear + sheet + `-ui-show=settings…` (+8 lines) |
+| `App/RunHook.swift` | **shared** | 3 comment lines naming the `-input-*` arguments |
+| `scripts/stage-wine-runtime.sh` | **shared** | `input.txt` in the `--apps` list; `tests/pe-input/build/*.exe` staged with the GUI tests (written to a temp file, then `mv`) |
+| `scripts/dll-sets/input.txt` | no (new) | xinput1_1…1_4, 9_1_0, uap, dinput |
+| `tests/input/run.sh`, `main.swift` | no (new) | host tests |
+| `tests/pe-input/inputcheck.c`, `build.sh`, `host/run-wine.sh`, `host/shim.c` | no (new) | Windows test program, host-Wine harness |
+| `docs/m4/input.md`, `docs/m4/input/*` | no | this file, screenshots, Catalyst log |
 
-## 6. Next steps, in order
+`project.yml` and the shared `WiniOS.xcodeproj` were not touched: my builds generate the project
+into `build/input-proj` / `build/input-snap` (scripts there). New files under `App/` are picked
+up by `xcodegen` automatically.
 
-1. Wine: `window.c` input section (`__wine_uikit_mouse_event`), `input.c` (cursor state),
-   XInput backend in `dlls/xinput1_3/main.c`; build in `build/wine-ios-input`.
-2. `tests/pe-input/inputcheck.c` + `build.sh`; run it on the Mac under the host Wine with
-   the driver (as `tests/pe-gui/host/run-wine.sh` does) to check the Wine side without a phone.
-3. App core without UIKit (`App/Input/Core/`): PC key table, hub, joystick maths, profiles,
-   controller mapping, script parser; `tests/input/run.sh`.
-4. App UI: touch-control overlay, PC keyboard, Input Builder, profiles, GameController
-   sources, settings, `App/Models/Capabilities.swift`; hooks in the shared files.
-5. `xcodebuild` for the device with `-derivedDataPath build/DD-input`; screenshots of the
-   builder; device test commands and expected log lines here.
+Build directories of mine: `build/wine-ios-input` (3.3 GB), `build/DD-input` (0.5 GB),
+`build/DD-input-catalyst`, `build/input-snap`, `build/input-proj`, `build/wine-host-input`
+(APFS clone of `wine-host-fonts`, shares its blocks), `build/input-host-test`. Free disk was
+13 GB at the end (other workstreams were building at the same time).
 
-## 7. Open problems
+## 10. What only the owner can check
 
-- None found yet beyond the build-script race noted above.
+- A real Bluetooth keyboard: every key incl. F-keys, numpad, right Ctrl/Alt/Win; no double
+  characters while the iOS keyboard is up; nothing stuck after Cmd-Tab / Control Centre.
+- A real mouse on the iPhone: does GCMouse connect and deliver deltas / buttons / scroll (log:
+  `input: mouse connected (GCMouse …, n extra buttons)`)? Scroll step size. On the iPad:
+  pointer lock granted in a captured game (`input: pointer lock granted`).
+- A real controller (Xbox, PlayStation, MFi): player LED, all buttons and axes in inputcheck,
+  rumble felt when A is pressed in inputcheck, hot-plug while a program runs.
+- Fingers on the touch controls (several at once: stick + two buttons), the 8 directions by
+  thumb, the mouse-look area, the PC keyboard with two fingers (Shift held + letter).
+- The Input Builder by hand, portrait and landscape, one thumb: drag, resize handle, inspector
+  sheet, key picker, colour, import a profile from Files, export to Files / AirDrop.
+- Per-game profile: assign one in a running program, quit, start the program again: it is chosen.
+
+## 11. Next steps
+
+1. Device runs of section 7 (main session); fix what they show.
+2. DirectInput joystick backend from the gamepad block (section 8).
+3. Builder: undo, snapping/alignment guides, a screenshot of the inspector sheet.
+4. Remove the now unused `ScanCode` table in `DesktopView.swift` when that file is free.

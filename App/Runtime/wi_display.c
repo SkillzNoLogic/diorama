@@ -1,5 +1,6 @@
 // Host side of Wine's UIKit display driver. See wi_display.h and docs/m3/display-driver.md.
 #include "wi_display.h"
+#include "wi_vulkan.h"
 #include "wi_wine.h"
 #include "winios_display.h"
 
@@ -125,6 +126,9 @@ int wi_display_install(const char *unix_dir) {
     static const struct winios_display_host host = {
         .size = sizeof(host), .version = WINIOS_DISPLAY_HOST_VERSION,
         .get_display_info = h_get_display_info, .present = h_present,
+        // Vulkan surfaces on Metal layers (wi_vulkan.m, docs/m4/graphics.md)
+        .metal_surface_create = wi_vulkan_surface_create, .metal_surface_update = wi_vulkan_surface_update,
+        .metal_surface_presented = wi_vulkan_surface_presented, .metal_surface_destroy = wi_vulkan_surface_destroy,
     };
     g_t0 = now();
     int rc = set_host(&host);

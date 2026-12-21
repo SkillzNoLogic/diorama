@@ -35,15 +35,55 @@ struct PEInfo: Codable, Hashable {
     var isDotNet: Bool
     /// IMAGE_FILE_DLL: a library, whatever its file name says.
     var isDLL = false
+    /// Flags of a .NET program's CLR header (COMIMAGE_FLAGS_*); nil when not .NET, or when
+    /// the record predates them (imported with an older WiniOS).
+    var corFlags: UInt32?
 
-    init(machine: Machine, subsystem: Subsystem, isDotNet: Bool, isDLL: Bool = false) {
+    init(machine: Machine, subsystem: Subsystem, isDotNet: Bool, isDLL: Bool = false, corFlags: UInt32? = nil) {
         self.machine = machine
         self.subsystem = subsystem
         self.isDotNet = isDotNet
         self.isDLL = isDLL
+        self.corFlags = corFlags
     }
 
-    enum CodingKeys: String, CodingKey { case machine, subsystem, isDotNet, isDLL }
+    enum CodingKeys: String, CodingKey { case machine, subsystem, isDotNet, isDLL, corFlags }
+
+    static let corILOnly: UInt32 = 0x1            // COMIMAGE_FLAGS_ILONLY: no native code
+    static let cor32BitRequired: UInt32 = 0x2     // COMIMAGE_FLAGS_32BITREQUIRED ("x86" target)
+    static let cor32BitPreferred: UInt32 = 0x2_0000  // COMIMAGE_FLAGS_32BITPREFERRED, always with 32BITREQUIRED
+
+    /// What kind of process a .NET program becomes in Wine (docs/m4/dotnet.md section 4).
+    enum DotNetTarget: Equatable {
+        case notDotNet
+        /// PE32+ (x64, ARM64): a 64-bit process like any other program of that machine.
+        case native
+        /// IL-only PE32 without "32-bit required" ("Any CPU"): Wine runs it as an x86-64
+        /// process (server/mapping.c ComPlusNativeReady).
+        case anyCPU
+        /// "Any CPU, prefer 32-bit" (the default of Visual Studio 2012 and later for programs):
+        /// flags 32BITREQUIRED | 32BITPREFERRED, which Windows and Wine run as a 32-bit process.
+        case prefers32Bit
+        /// PE32 marked "32-bit required" ("x86"), or with native 32-bit code (mixed mode).
+        case x86Only
+        /// PE32 .NET program whose CLR flags weren't recorded (imported with an older WiniOS).
+        case unknown32
+    }
+
+    var dotNetTarget: DotNetTarget {
+        guard isDotNet else { return .notDotNet }
+        guard machine == .x86 else { return .native }
+        guard let f = corFlags else { return .unknown32 }
+        if f & Self.corILOnly == 0 { return .x86Only }
+        if f & Self.cor32BitRequired != 0 { return f & Self.cor32BitPreferred != 0 ? .prefers32Bit : .x86Only }
+        return .anyCPU
+    }
+
+    /// The machine the process runs as: x64 for an AnyCPU .NET program, else `machine`.
+    var processMachine: Machine {
+        if case .anyCPU = dotNetTarget { return .x64 }
+        return machine
+    }
 
     init(from decoder: Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
@@ -51,10 +91,17 @@ struct PEInfo: Codable, Hashable {
         subsystem = (try? c.decode(Subsystem.self, forKey: .subsystem)) ?? .other
         isDotNet = (try? c.decode(Bool.self, forKey: .isDotNet)) ?? false
         isDLL = (try? c.decode(Bool.self, forKey: .isDLL)) ?? false
+        corFlags = try? c.decode(UInt32.self, forKey: .corFlags)
     }
 
     var summary: String {
-        [machine.label, subsystem.label, isDotNet ? ".NET" : nil, isDLL ? "DLL" : nil]
+        let arch: String = switch dotNetTarget {
+        case .anyCPU: "Any CPU (runs as 64-bit)"
+        case .x86Only: "32-bit x86 only"
+        case .prefers32Bit: "Any CPU, prefers 32-bit"
+        default: machine.label
+        }
+        return [arch, subsystem.label, isDotNet ? ".NET" : nil, isDLL ? "DLL" : nil]
             .compactMap { $0 }.joined(separator: " · ")
     }
 
@@ -77,7 +124,41 @@ struct PEInfo: Codable, Hashable {
                 data = try handle.read(upToCount: needed) ?? data
             }
         }
-        return try parse(data)
+        var info = try parse(data)
+        // The CLR header is in a section, usually within the first KB; read it if it wasn't.
+        if info.isDotNet, info.corFlags == nil, let off = corFlagsOffset(in: data), off >= data.count, off < 64 << 20 {
+            try handle.seek(toOffset: UInt64(off))
+            if let f = try handle.read(upToCount: 4), f.count == 4 {
+                info.corFlags = UInt32(f[f.startIndex]) | UInt32(f[f.startIndex + 1]) << 8
+                    | UInt32(f[f.startIndex + 2]) << 16 | UInt32(f[f.startIndex + 3]) << 24
+            }
+        }
+        return info
+    }
+
+    /// File offset of the Flags field of the CLR header, from the headers in `d`.
+    static func corFlagsOffset(in d: Data) -> Int? {
+        func u16(_ o: Int) -> Int? {
+            guard o >= 0, o + 2 <= d.count else { return nil }
+            return Int(d[d.startIndex + o]) | Int(d[d.startIndex + o + 1]) << 8
+        }
+        func u32(_ o: Int) -> Int? {
+            guard let lo = u16(o), let hi = u16(o + 2) else { return nil }
+            return lo | hi << 16
+        }
+        guard let lfanew = u32(0x3C), let nsec = u16(lfanew + 6), let optSize = u16(lfanew + 20) else { return nil }
+        let opt = lfanew + 24
+        guard let magic = u16(opt) else { return nil }
+        let dirs = opt + (magic == 0x20B ? 112 : 96)
+        guard let dirCount = u32(opt + (magic == 0x20B ? 108 : 92)), dirCount > 14,
+              let rva = u32(dirs + 14 * 8), rva != 0 else { return nil }
+        let sections = opt + optSize
+        for i in 0 ..< min(nsec, 96) {
+            let s = sections + 40 * i
+            guard let vsize = u32(s + 8), let va = u32(s + 12), let rawSize = u32(s + 16), let raw = u32(s + 20) else { return nil }
+            if rva >= va, rva < va + max(vsize, rawSize) { return raw + (rva - va) + 16 }
+        }
+        return nil
     }
 
     static func parse(_ d: Data) throws -> PEInfo {
@@ -115,8 +196,9 @@ struct PEInfo: Codable, Hashable {
         let dirs = opt + (magic == 0x20B ? 112 : 96)
         let dirCount = u32(opt + (magic == 0x20B ? 108 : 92)) ?? 0
         let isDotNet = dirCount > 14 && (u32(dirs + 14 * 8) ?? 0) != 0
+        let corFlags = isDotNet ? corFlagsOffset(in: d).flatMap { u32($0) } : nil
 
-        return PEInfo(machine: machine, subsystem: subsystem, isDotNet: isDotNet, isDLL: isDLL)
+        return PEInfo(machine: machine, subsystem: subsystem, isDotNet: isDotNet, isDLL: isDLL, corFlags: corFlags)
     }
 }
 
@@ -146,16 +228,36 @@ extension PEInfo {
     /// modules as signed code, which is what a run without a debugger uses
     /// (docs/m3/signed-dlls.md). Mirrors wi_wine.c setup_jit(). `wineOwn`: the program is one
     /// of Wine's own in C:\windows\system32 with its code in the bundle
-    /// (IncludedProgram.isWineOwn): signed native code, so no JIT is needed.
-    func runnability(jitAttached: Bool, signedCode: Bool, wineOwn: Bool = false) -> Runnability {
+    /// (IncludedProgram.isWineOwn): signed native code, so no JIT is needed. `dotNet`: the
+    /// bundle has Wine Mono, the .NET runtime (Runtime.hasDotNet, docs/m4/dotnet.md).
+    func runnability(jitAttached: Bool, signedCode: Bool, wineOwn: Bool = false, dotNet: Bool = false) -> Runnability {
         if isDLL { return .blocked("A library (DLL), not a program.") }
+        switch dotNetTarget {
+        case .x86Only:
+            return .blocked("32-bit .NET program (built for x86 only): 32-bit programs aren't supported yet.")
+        case .prefers32Bit:
+            return .blocked(".NET program set to \"prefer 32-bit\": Windows runs it as a 32-bit program, and 32-bit programs aren't supported yet.")
+        case .unknown32:
+            return .blocked("32-bit .NET program, or one added by an older WiniOS: add it again to check whether it can run as 64-bit.")
+        case .notDotNet, .native, .anyCPU:
+            break
+        }
+        if isDotNet, machine == .arm64 || machine == .arm64ec {
+            return .blocked(".NET program built for ARM64 only: WiniOS runs .NET programs as x64. Look for the x64 or \"Any CPU\" version.")
+        }
+        if isDotNet, processMachine == .x64 {
+            // Wine Mono is x86-64 code: it runs through Box64 whatever the program's own target.
+            guard dotNet else { return .blocked(".NET program: this build of WiniOS has no .NET runtime (Wine Mono).") }
+            if !jitAttached && !signedCode { return .blocked("Needs JIT, and this build has no signed Wine code to run without it.") }
+            return jitAttached ? .ready(".NET program: runs through Wine Mono and Box64 with JIT.")
+                               : .warning(".NET program: runs through Wine Mono without JIT, in the Box64 interpreter (slow).")
+        }
         switch machine {
         case .unknown:
             return .blocked("Not built for a processor WiniOS can run.")
         case .x86:
             return .blocked("32-bit programs aren't supported yet. Look for a 64-bit (x64) version.")
         case .x64:
-            if isDotNet { return .warning(".NET program: the .NET runtime (Mono) isn't installed, so it will probably not start.") }
             if jitAttached { return .ready("Runs through Box64 with JIT.") }
             if signedCode { return .warning("No JIT right now: runs in the Box64 interpreter, which is slow.") }
             return .blocked("Needs JIT, and this build has no signed Wine code to run without it.")

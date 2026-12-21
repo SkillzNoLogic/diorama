@@ -1,0 +1,45 @@
+From ac937794b2dbe3dc16288ae0f5c178b22998fe2d Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 18:41:53 +1100
+Subject: [PATCH 16/21] WINIOS: wined3d: Use the Vulkan renderer by default on
+ iOS.
+
+There is no OpenGL on iOS here; Vulkan goes through MoltenVK. WINE_D3D_CONFIG=renderer=...
+and HKCU\Software\Wine\Direct3D\renderer still choose.
+---
+ dlls/wined3d/directx.c      | 2 +-
+ dlls/wined3d/wined3d_main.c | 4 ++++
+ 2 files changed, 5 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/wined3d/directx.c b/dlls/wined3d/directx.c
+index 48965cd..52655a4 100644
+--- a/dlls/wined3d/directx.c
++++ b/dlls/wined3d/directx.c
+@@ -3516,7 +3516,7 @@ static struct wined3d_adapter *wined3d_adapter_create(unsigned int ordinal, DWOR
+     if (wined3d_creation_flags & WINED3D_NO3D)
+         return wined3d_adapter_no3d_create(ordinal, wined3d_creation_flags);
+ 
+-    if (wined3d_settings.renderer == WINED3D_RENDERER_VULKAN)
++    if (wined3d_get_renderer() == WINED3D_RENDERER_VULKAN)
+         return wined3d_adapter_vk_create(ordinal, wined3d_creation_flags);
+ 
+     return wined3d_adapter_gl_create(ordinal, wined3d_creation_flags);
+diff --git a/dlls/wined3d/wined3d_main.c b/dlls/wined3d/wined3d_main.c
+index ba6a77d..aaa033b 100644
+--- a/dlls/wined3d/wined3d_main.c
++++ b/dlls/wined3d/wined3d_main.c
+@@ -140,7 +140,11 @@ struct wined3d_settings wined3d_settings =
+ enum wined3d_renderer CDECL wined3d_get_renderer(void)
+ {
+     if (wined3d_settings.renderer == WINED3D_RENDERER_AUTO)
++#ifdef __WINIOS__
++        return WINED3D_RENDERER_VULKAN;  /* iOS has no OpenGL here: Vulkan through MoltenVK */
++#else
+         return WINED3D_RENDERER_OPENGL;
++#endif
+ 
+     return wined3d_settings.renderer;
+ }
+-- 
+2.54.0 (Apple Git-157)
+

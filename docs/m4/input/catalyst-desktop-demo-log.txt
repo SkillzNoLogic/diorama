@@ -1,0 +1,119 @@
+2026-12-21 18:54:08.687 WiniOS[16165:6180247] WiniOS: orientation request refused: The current windowing mode does not allow for programmatic changes to interface orientation.
+[input] input: profile WASD + mouse
+[input] input: session Demo, profile WASD + mouse (-input-profile), gamepad block published
+[input] input: script with 50 steps
+[input] input: script starts
+[input] input: mouse connected (GCMouse Apple Internal Keyboard / Trackpad, 0 extra buttons)
+[input] input: mouse connected (GCMouse <a Bluetooth mouse>, 0 extra buttons)
+[input] input: hardware keyboard connected (GCKeyboard)
+[input] input: script log("joystick sweep")
+[input] input: mark joystick sweep
+[input] input: script stick(1, degrees: 0.0, amount: 1.0)
+[input] input: key W down (scan 0x11 vk 0x57)
+[input] input: script stick(1, degrees: 45.0, amount: 1.0)
+[input] input: key D down (scan 0x20 vk 0x44)
+[input] input: script stick(1, degrees: 90.0, amount: 1.0)
+[input] input: key W up (scan 0x11 vk 0x57)
+[input] input: script stick(1, degrees: 135.0, amount: 1.0)
+[input] input: key S down (scan 0x1f vk 0x53)
+[input] input: mouse to 100,1722
+[input] input: mouse to 100,1244
+[input] input: mouse to 100,382
+[input] input: key LeftCtrl down (scan 0x1d vk 0xa2)
+[input] input: key LeftShift down (scan 0x2a vk 0xa0)
+[input] input: key LeftShift up (scan 0x2a vk 0xa0)
+[input] input: key LeftCtrl up (scan 0x1d vk 0xa2)
+[input] input: script stick(1, degrees: 180.0, amount: 1.0)
+[input] input: key D up (scan 0x20 vk 0x44)
+[input] input: script stick(1, degrees: 225.0, amount: 1.0)
+[input] input: key A down (scan 0x1e vk 0x41)
+[input] input: script stick(1, degrees: 270.0, amount: 1.0)
+[input] input: key S up (scan 0x1f vk 0x53)
+[input] input: script stick(1, degrees: 315.0, amount: 1.0)
+[input] input: key W down (scan 0x11 vk 0x57)
+[input] input: script stickRelease(1)
+[input] input: key W up (scan 0x11 vk 0x57)
+[input] input: key A up (scan 0x1e vk 0x41)
+[input] input: script log("hysteresis")
+[input] input: mark hysteresis
+[input] input: script stick(1, degrees: 20.0, amount: 1.0)
+[input] input: key W down (scan 0x11 vk 0x57)
+[input] input: script stick(1, degrees: 28.0, amount: 1.0)
+[input] input: script stick(1, degrees: 32.0, amount: 1.0)
+[input] input: key D down (scan 0x20 vk 0x44)
+[input] input: script stick(1, degrees: 17.0, amount: 1.0)
+[input] input: script stick(1, degrees: 13.0, amount: 1.0)
+[input] input: key D up (scan 0x20 vk 0x44)
+[input] input: script stickRelease(1)
+[input] input: key W up (scan 0x11 vk 0x57)
+[input] input: script log("two sources")
+[input] input: mark two sources
+[input] input: script key(W, WiniOS.Press.down)
+[input] input: key W down (scan 0x11 vk 0x57)
+[input] input: script stick(1, degrees: 0.0, amount: 1.0)
+[input] input: script key(W, WiniOS.Press.up)
+[input] input: script stickRelease(1)
+[input] input: key W up (scan 0x11 vk 0x57)
+[input] input: script button("Jump", WiniOS.Press.down)
+[input] input: key Space down (scan 0x39 vk 0x20)
+[input] input: script button("Jump", WiniOS.Press.up)
+[input] input: key Space up (scan 0x39 vk 0x20)
+[input] input: script button("Run", WiniOS.Press.tap)
+[input] input: key LeftShift down (scan 0x2a vk 0xa0)
+[input] input: script button("Run", WiniOS.Press.tap)
+[input] input: key LeftShift up (scan 0x2a vk 0xa0)
+[input] input: script oskVisible(true)
+[input] input: PC keyboard shown
+[input] input: script osk(LeftShift, WiniOS.Press.down)
+[input] input: key LeftShift down (scan 0x2a vk 0xa0)
+[input] input: script osk(A, WiniOS.Press.tap)
+[input] input: key A down (scan 0x1e vk 0x41)
+[input] input: key A up (scan 0x1e vk 0x41)
+[input] input: script osk(LeftShift, WiniOS.Press.up)
+[input] input: key LeftShift up (scan 0x2a vk 0xa0)
+[input] input: script key(D, WiniOS.Press.down)
+[input] input: key D down (scan 0x20 vk 0x44)
+[input] input: script focus(false)
+[input] input: key D up (scan 0x20 vk 0x44)
+[input] input: released 1 held (script focus:lost)
+[input] input: script key(D, WiniOS.Press.up)
+[input] input: script mouseMove(40.0, -10.0)
+[input] input: mouse to 140,372
+[input] input: script mouseButton(WiniOS.MouseButton.x1, WiniOS.Press.tap)
+[input] input: mouse x1 down
+[input] input: mouse x1 up
+[input] input: script wheel(-1.0, 0.0)
+[input] input: wheel -120
+[input] input: script padConnect(0, true)
+[input] input: pad0 on buttons 0x0000 lt 0 rt 0 l 0,0 r 0,0
+[input] input: virtual controller connected as XInput player 1
+[input] input: script padButton(0, WiniOS.ControllerElement.a, WiniOS.Press.down)
+[input] input: pad0 on buttons 0x1000 lt 0 rt 0 l 0,0 r 0,0
+[input] input: script padAxis(0, "lx", -1.0)
+[input] input: pad0 on buttons 0x1000 lt 0 rt 0 l -32768,0 r 0,0
+[input] input: script padAxis(0, "rt", 1.0)
+[input] input: pad0 on buttons 0x1000 lt 0 rt 255 l -32768,0 r 0,0
+[input] input: script padButton(0, WiniOS.ControllerElement.a, WiniOS.Press.up)
+[input] input: pad0 on buttons 0x0000 lt 0 rt 255 l -32768,0 r 0,0
+[input] input: script padConnect(0, false)
+[input] input: pad0 on buttons 0x0000 lt 0 rt 0 l 0,0 r 0,0
+[input] input: pad0 off buttons 0x0000 lt 0 rt 0 l 0,0 r 0,0
+[input] input: virtual controller 1 disconnected
+[input] input: script profile("Gamepad")
+[input] input: profile Gamepad
+[input] input: pad0 on buttons 0x0000 lt 0 rt 0 l 0,0 r 0,0
+[input] input: script stick(1, degrees: 90.0, amount: 0.5)
+[input] input: pad0 on buttons 0x0000 lt 0 rt 0 l 10922,0 r 0,0
+[input] input: script button("A", WiniOS.Press.tap)
+[input] input: pad0 on buttons 0x1000 lt 0 rt 0 l 10922,0 r 0,0
+[input] input: pad0 on buttons 0x0000 lt 0 rt 0 l 10922,0 r 0,0
+[input] input: script stickRelease(1)
+[input] input: pad0 on buttons 0x0000 lt 0 rt 0 l 0,0 r 0,0
+[input] input: script stick(3, degrees: 180.0, amount: 1.0)
+[input] input: pad0 on buttons 0x0002 lt 0 rt 0 l 0,0 r 0,0
+[input] input: script stickRelease(3)
+[input] input: pad0 on buttons 0x0000 lt 0 rt 0 l 0,0 r 0,0
+[input] input: script oskVisible(false)
+[input] input: PC keyboard hidden, its keys released
+[input] input: script log("end")
+[input] input: mark end

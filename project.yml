@@ -59,6 +59,23 @@ targets:
               "$APP/Frameworks/libwineserver_inproc.dylib"
           fi
           echo "bundled Wine runtime: $(du -sh "$APP/wine" | cut -f1)"
+      # MoltenVK (Vulkan on Metal, Apache-2.0; scripts/bootstrap-moltenvk.sh, docs/m4/graphics.md):
+      # win32u.so dlopens @rpath/MoltenVK.framework/MoltenVK. Device builds only (no simulator slice).
+      - name: Embed MoltenVK
+        basedOnDependencyAnalysis: false
+        script: |
+          set -e
+          FW="$SRCROOT/vendor/MoltenVK/ios/MoltenVK.xcframework/ios-arm64/MoltenVK.framework"
+          APP="$TARGET_BUILD_DIR/$WRAPPER_NAME"
+          rm -rf "$APP/Frameworks/MoltenVK.framework"
+          if [ "$PLATFORM_NAME" != iphoneos ] || [ ! -f "$FW/MoltenVK" ]; then
+            echo "note: MoltenVK not embedded (scripts/bootstrap-moltenvk.sh; device builds only)"; exit 0
+          fi
+          mkdir -p "$APP/Frameworks"
+          cp -R "$FW" "$APP/Frameworks/"
+          if [ "$CODE_SIGNING_ALLOWED" = YES ] && [ -n "$EXPANDED_CODE_SIGN_IDENTITY" ]; then
+            codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none "$APP/Frameworks/MoltenVK.framework"
+          fi
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.winios.app
