@@ -40,6 +40,11 @@
 # and the checkout has patches/wine/m3-fonts, configure gets --with-freetype=static, so
 # win32u.so and dwrite.so contain FreeType. fonts/ stays off here either way: the .fon files
 # need a host sfnt2fon with FreeType, which scripts/stage-fonts.sh builds itself.
+#
+# GnuTLS (docs/m5/tls.md), opt-in for now: WINE_GNUTLS=1 with build/tls-gnutls-ios built
+# (scripts/build-gnutls-ios.sh) configures --with-gnutls, so secur32.so (schannel: WinHTTP,
+# WinINet, SSPI) and crypt32.so (PFX import) dlopen the app's GnuTLS.framework by its install
+# name @rpath/GnuTLS.framework/GnuTLS. Nothing links against it.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -127,10 +132,22 @@ if grep -q 'MoltenVK\.framework' "${SRC}/configure"; then VK_ARG="--with-vulkan"
 CA_ARG="--without-coreaudio"
 if grep -q 'framework AVFAudio' "${SRC}/configure"; then CA_ARG="--with-coreaudio"; fi
 
+# GnuTLS for schannel (docs/m5/tls.md), opt-in: WINE_GNUTLS=1. The cache variable gives
+# configure the run-time name (its own soname probe only knows lib*.dylib names).
+TLS_ARGS=(--without-gnutls)
+if [[ "${WINE_GNUTLS:-0}" == 1 ]]; then
+  [[ -f "${ROOT}/build/tls-gnutls-ios/wine-flags.sh" ]] || { echo "error: WINE_GNUTLS=1 needs scripts/build-gnutls-ios.sh first" >&2; exit 1; }
+  # shellcheck disable=SC1091
+  source "${ROOT}/build/tls-gnutls-ios/wine-flags.sh"
+  TLS_ARGS=(--with-gnutls "GNUTLS_CFLAGS=${GNUTLS_CFLAGS}" "GNUTLS_LIBS=${GNUTLS_LIBS}"
+            "ac_cv_lib_soname_gnutls=${GNUTLS_SONAME}")
+  FT_STATE="${FT_STATE} gnutls $(cat "${ROOT}/build/tls-gnutls-ios/VERSION")"
+fi
+
 mkdir -p "${OUT}"
 cd "${OUT}"
 
-# Reconfigure when configure changed or FreeType appeared / went away since the last run.
+# Reconfigure when configure changed or FreeType (or GnuTLS) appeared / went away since the last run.
 if [[ ! -f Makefile || "${SRC}/configure" -nt Makefile || "$(cat .winios-freetype 2>/dev/null || echo none)" != "${FT_STATE}" ]]; then
   # --host=aarch64-apple-darwin (not -ios): configure keys all Darwin logic on darwin*.
   # --enable-winios then switches the macOS-only bits off (see configure.ac).
@@ -141,7 +158,7 @@ if [[ ! -f Makefile || "${SRC}/configure" -nt Makefile || "$(cat .winios-freetyp
     --enable-archs="${WINE_ARCHS:-aarch64,arm64ec}" \
     --with-mingw=llvm-mingw \
     --disable-tests \
-    --without-x "${FT_ARGS[@]}" --without-fontconfig --without-gnutls \
+    --without-x "${FT_ARGS[@]}" --without-fontconfig "${TLS_ARGS[@]}" \
     --without-gstreamer --without-cups --without-sane --without-gphoto \
     --without-krb5 --without-netapi --without-opencl --without-pcap \
     --without-pcsclite --without-sdl --without-usb --without-v4l2 \

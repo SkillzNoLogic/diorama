@@ -76,6 +76,24 @@ targets:
           if [ "$CODE_SIGNING_ALLOWED" = YES ] && [ -n "$EXPANDED_CODE_SIGN_IDENTITY" ]; then
             codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none "$APP/Frameworks/MoltenVK.framework"
           fi
+      # GnuTLS (LGPL-2.1+, with Nettle, GMP, libtasn1 inside; scripts/build-gnutls-ios.sh,
+      # docs/m5/tls.md): Wine's secur32.so (schannel: WinHTTP, WinINet, SSPI) and crypt32.so
+      # dlopen @rpath/GnuTLS.framework/GnuTLS when Wine was built with WINE_GNUTLS=1.
+      - name: Embed GnuTLS
+        basedOnDependencyAnalysis: false
+        script: |
+          set -e
+          FW="$SRCROOT/build/tls-gnutls-ios/GnuTLS.framework"
+          APP="$TARGET_BUILD_DIR/$WRAPPER_NAME"
+          rm -rf "$APP/Frameworks/GnuTLS.framework"
+          if [ "$PLATFORM_NAME" != iphoneos ] || [ ! -f "$FW/GnuTLS" ]; then
+            echo "note: GnuTLS not embedded (scripts/build-gnutls-ios.sh; device builds only)"; exit 0
+          fi
+          mkdir -p "$APP/Frameworks"
+          cp -R "$FW" "$APP/Frameworks/"
+          if [ "$CODE_SIGNING_ALLOWED" = YES ] && [ -n "$EXPANDED_CODE_SIGN_IDENTITY" ]; then
+            codesign --force --sign "$EXPANDED_CODE_SIGN_IDENTITY" --timestamp=none "$APP/Frameworks/GnuTLS.framework"
+          fi
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.winios.app

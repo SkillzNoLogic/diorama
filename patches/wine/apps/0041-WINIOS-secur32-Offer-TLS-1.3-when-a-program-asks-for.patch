@@ -1,0 +1,57 @@
+From bdf38232287937dafad086eeb5e72ce42e687aa4 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Tue, 22 Dec 2026 01:24:04 +1100
+Subject: [PATCH] WINIOS: secur32: Offer TLS 1.3 when a program asks for it.
+
+schannel's protocol table had no TLS 1.3 entry, so a credential that asks
+for SP_PROT_TLS1_3_CLIENT failed with SEC_E_ALGORITHM_MISMATCH although the
+GnuTLS backend already maps it to VERS-TLS1.3. On WiniOS (__WINIOS__) TLS 1.3
+is now enabled but disabled by default, as on Windows 10: default credentials
+still negotiate up to TLS 1.2. The connection info reports TLS 1.3
+(SP_PROT_TLS1_3_CLIENT, 0x304) instead of a FIXME and 0.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ dlls/secur32/schannel.c        | 5 +++++
+ dlls/secur32/schannel_gnutls.c | 2 ++
+ 2 files changed, 7 insertions(+)
+
+diff --git a/dlls/secur32/schannel.c b/dlls/secur32/schannel.c
+index 1e149d7..fb70bae 100644
+--- a/dlls/secur32/schannel.c
++++ b/dlls/secur32/schannel.c
+@@ -201,6 +201,11 @@ static void read_config(void)
+         { L"TLS 1.0",  SP_PROT_TLS1_0_CLIENT,  SP_PROT_TLS1_0_SERVER,  TRUE, FALSE },
+         { L"TLS 1.1",  SP_PROT_TLS1_1_CLIENT,  SP_PROT_TLS1_1_SERVER,  TRUE, FALSE /* NOTE: not enabled by default on Windows */ },
+         { L"TLS 1.2",  SP_PROT_TLS1_2_CLIENT,  SP_PROT_TLS1_2_SERVER,  TRUE, FALSE /* NOTE: not enabled by default on Windows */ },
++#ifdef __WINIOS__
++        /* WiniOS: available when a program asks for it (grbitEnabledProtocols / SCH_CREDENTIALS),
++         * not used by default, as on Windows 10. GnuTLS handles the TLS 1.3 handshake itself. */
++        { L"TLS 1.3",  SP_PROT_TLS1_3_CLIENT,  SP_PROT_TLS1_3_SERVER,  TRUE, TRUE },
++#endif
+         { L"DTLS 1.0", SP_PROT_DTLS1_0_CLIENT, SP_PROT_DTLS1_0_SERVER, TRUE, TRUE },
+         { L"DTLS 1.2", SP_PROT_DTLS1_2_CLIENT, SP_PROT_DTLS1_2_SERVER, TRUE, TRUE },
+     };
+diff --git a/dlls/secur32/schannel_gnutls.c b/dlls/secur32/schannel_gnutls.c
+index 83b9f8f..7c15351 100644
+--- a/dlls/secur32/schannel_gnutls.c
++++ b/dlls/secur32/schannel_gnutls.c
+@@ -713,6 +713,7 @@ static DWORD get_protocol(gnutls_protocol_t proto)
+     case GNUTLS_TLS1_0: return SP_PROT_TLS1_0_CLIENT;
+     case GNUTLS_TLS1_1: return SP_PROT_TLS1_1_CLIENT;
+     case GNUTLS_TLS1_2: return SP_PROT_TLS1_2_CLIENT;
++    case GNUTLS_TLS1_3: return SP_PROT_TLS1_3_CLIENT;
+     case GNUTLS_DTLS1_0: return SP_PROT_DTLS1_0_CLIENT;
+     case GNUTLS_DTLS1_2: return SP_PROT_DTLS1_2_CLIENT;
+     default:
+@@ -837,6 +838,7 @@ static DWORD get_protocol_version( gnutls_session_t session )
+     case GNUTLS_TLS1_0:  return 0x301;
+     case GNUTLS_TLS1_1:  return 0x302;
+     case GNUTLS_TLS1_2:  return 0x303;
++    case GNUTLS_TLS1_3:  return 0x304;
+     case GNUTLS_DTLS1_0: return 0x201;
+     case GNUTLS_DTLS1_2: return 0x202;
+     default:
+-- 
+2.54.0 (Apple Git-157)
+
