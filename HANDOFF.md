@@ -19,6 +19,7 @@ The owner was away from the phone. Everything below ran on the Mac (M2 Pro) only
 | TLS-backend | GnuTLS for iOS; WinHTTP/WinINet/schannel HTTPS pass on the Mac incl. TLS 1.3 | `scripts/build-gnutls-ios.sh`, Wine `0041`, `docs/m5/tls.md` |
 | MP-0-harness | MP-0 done, MP-1 on the Mac: a program ends, its slot is torn down, the next starts in the same run; `tests/mp0/run.sh` 16/16; 3 real bugs fixed (shared cwd, main-thread claim, win32u pthread key) | `tests/mp0`, `patches/wine/mp/0001-0006` (experimental), `docs/m5/multiprocess.md` |
 | Interpreter-dispatch | One check per instruction + threaded dispatch: Doom interpreter cycles -22.6 % more (about half of the phone's current build overall); SSE code -7..11 % vs 0024 alone (`-DBOX64EC_THREADED_DISPATCH=OFF`) | Box64 `0024-0025`, `docs/perf/interpreter.md` |
+| Native-SDL2 | stopped at the deadline, no report: ARM64EC SDL2.dll built, not measured (see open tasks) | `build/sdl2-arm64ec` |
 | Exception-loop | **Steam's real login window draws on the Mac through box64ec.** "Crash 2" was Chromium recursing for a font (host Wine has no fonts; the phone has). Box64 `0033`: suspended threads never report the native SP | Box64 `0033`, `tests/pe-exceptions`, `docs/m5/exception-loop.md` |
 
 **State of the tree at 02:00:** `vendor/wine` `winios/apps` now has Wine `0027`, `0028`, `0031`,
@@ -60,7 +61,12 @@ the app compiles for iOS. Nothing installed. Combined Box64 on the Mac: tests/pe
   screens, `+runscript`, relaunch after self-update (`docs/m5/steamcmd.md`).
 - Box64: `lock` ops on values crossing 16 bytes still fault or lose updates; 16-bit misaligned
   `lock` in the interpreter (`docs/m5/misaligned-atomics.md`).
-- Native ARM64EC builds of game DLLs (SDL2 first): see Native-SDL2's notes.
+- Native ARM64EC builds of game DLLs (SDL2 first). Agent Native-SDL2 was **stopped at the 03:00
+  deadline without a report**: it fetched SDL2 2.32.10, SDL2_mixer 2.8.2 and SDL2_net 2.4.0
+  (`vendor/games/src-dl`, `SHA256SUMS.txt`) and built an ARM64EC `SDL2.dll`
+  (`build/sdl2-arm64ec/sdl2/`, CMake toolchain `toolchain-arm64ec.cmake`, export lists
+  `orig-`/`new-SDL2.exports` not yet compared). Not measured. Next: compare exports, check the
+  machine type, put it in a copy of `build/games/doom` and run `tests/games/host-doom-bench.sh`.
 - Disk on the Mac is low (about 10 GB free): old `build/*` clones from earlier sessions can go.
 
 
