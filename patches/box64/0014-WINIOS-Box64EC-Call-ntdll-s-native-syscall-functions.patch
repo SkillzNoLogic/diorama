@@ -1,0 +1,307 @@
+From 12e0aa98cae1ea6d89374695c62fde6adb49634f Mon Sep 17 00:00:00 2001
+From: winios <winios@localhost>
+Date: Tue, 22 Dec 2026 00:09:36 +1100
+Subject: [PATCH 14/14] WINIOS: Box64EC: Call ntdll's native syscall functions
+ from x64 syscall stubs
+
+An x64 call to one of ntdll's Nt* exports runs Wine's x64 syscall stub
+(mov %rcx,%r10; mov $nr,%eax; ...; syscall; ret) in the JIT, and its `syscall` raises
+STATUS_EMULATION_SYSCALL: a full exception round trip through KiUserExceptionDispatcher
+and back, about 240 ns on the Mac.
+
+Wine's own ARM64EC code reaches the same native function through
+__os_arm64x_check_icall, which recognises the stub and returns arm64ec_syscalls[nr]
+(the function's "$hp_target", which has an entry thunk). LinkNext now asks it too
+(through ntdll's CHPE metadata slot, once per stub) and, when the result is ntdll EC
+code with an entry thunk in ntdll, calls it the way it calls any exported EC function
+(arm64_ec_fast_forward), so the stub never runs. The stub's jump table entry becomes
+arm64_ec_syscall_forward_direct, which reads the number from the stub's `mov $nr,%eax`
+and the target from Box64EC_SyscallTargets; forget_native_targets drops these entries
+with the others when the stub's memory changes protection (a program patching it).
+
+Calls that act on the caller's own context keep the exception path, where Wine gives
+them the x64 context: NtContinue, NtContinueEx, NtRaiseException, NtGetContextThread,
+NtSetContextThread, NtCallbackReturn, NtSetInformationThread.
+
+Mac host, dynarec: ntqpc (NtQueryPerformanceCounter from x64 code) 8 times faster
+(9 % to 69 % of native). Checked with direct x64 calls of 12 syscalls, among them
+NtCreateFile (11 arguments) and an x64 APC delivered during an alertable
+NtDelayExecution.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/dynarec/arm64/arm64_next_ec.S |  24 ++++++
+ src/dynarec/dynarec.c             |   8 ++
+ src/include/box64ec_layout.h      |   3 +
+ wine/box64ec/box64ec.h            |   1 +
+ wine/box64ec/box64ec_fastpath.c   | 123 ++++++++++++++++++++++++++++++
+ wine/box64ec/box64ec_memory.c     |   2 +
+ 6 files changed, 161 insertions(+)
+
+diff --git a/src/dynarec/arm64/arm64_next_ec.S b/src/dynarec/arm64/arm64_next_ec.S
+index 8fc43ef..c8e2b38 100644
+--- a/src/dynarec/arm64/arm64_next_ec.S
++++ b/src/dynarec/arm64/arm64_next_ec.S
+@@ -41,6 +41,8 @@
+ .global arm64_ec_fast_forward
+ .global arm64_ec_fast_forward_direct
+ .global arm64_ec_fast_resume
++.global arm64_ec_syscall_forward_direct
++.extern Box64EC_SyscallTargets
+ 
+ /* Spill the guest registers of the JIT map to emu (x0) */
+ .macro save_guest_regs
+@@ -253,6 +255,21 @@ arm64_ec_fast_forward_stack_switch:
+     mov     sp,  x12
+     b       ExitFunctionEC
+ 
++/* Jump table entry of an ntdll syscall stub (Box64EC_SyscallStubTarget): the stub's
++ * `mov $nr,%eax` gives the native function, called as any exported EC function */
++    .8byte  0   // NULL pointer before the entry, for getDB
++arm64_ec_syscall_forward_direct:
++    ldr     w1, [x27, #4]
++    cmp     w1, #BOX64EC_SYSCALL_TARGETS
++    b.hs    arm64_next
++    adrp    x2, Box64EC_SyscallTargets
++    add     x2, x2, :lo12:Box64EC_SyscallTargets
++    ldr     x2, [x2, x1, lsl #3]
++    cbz     x2, arm64_next
++    mov     x27, x2                      /* RIP: the native function */
++    b       arm64_ec_fast_forward_direct
++arm64_ec_syscall_forward_direct_end:
++
+ /* RetToEntryThunk matched the record: x9 = guest return RIP, x12 = record, x13 = CPU area,
+  * x14 = emu. The guest registers are still in the ARM64EC map: x8 RAX, x0 RCX, x1 RDX,
+  * x27 RBX, sp RSP, x29 RBP, x25 RSI, x26 RDI, x2-x5 R8-R11, x19-x22 R12-R15. */
+@@ -464,6 +481,11 @@ arm64_ec_fast_resume_end:
+     .byte 0xe5, 0xd9, 0x90, 0xd9, 0x0e, 0xd8, 0x8c, 0xd8
+     .byte 0x0a, 0xe7, 0x17, 0x09, 0xd2, 0x08, 0xc9, 0x86
+     .byte 0xc8, 0x84, 0xc8, 0x02, 0x52, 0x0a, 0xe4, 0xe3
++.Lunwind_arm64_syscall_forward_direct:
++    .long ((arm64_ec_syscall_forward_direct_end-arm64_ec_syscall_forward_direct)/4) | (6<<27)
++    .byte 0xe5, 0xd9, 0x90, 0xd9, 0x0e, 0xd8, 0x8c, 0xd8
++    .byte 0x0a, 0xe7, 0x17, 0x09, 0xd2, 0x08, 0xc9, 0x86
++    .byte 0xc8, 0x84, 0xc8, 0x02, 0x52, 0x0a, 0xe4, 0xe3
+ .Lunwind_arm64_fast_forward:
+     .long ((arm64_ec_fast_forward_stack_switch-arm64_ec_fast_forward)/4) | (6<<27)
+     .byte 0xe5, 0xd9, 0x90, 0xd9, 0x0e, 0xd8, 0x8c, 0xd8
+@@ -493,6 +515,8 @@ arm64_ec_fast_resume_end:
+     .rva .Lunwind_arm64_fast_forward_direct
+     .rva arm64_ec_fast_forward
+     .rva .Lunwind_arm64_fast_forward
++    .rva arm64_ec_syscall_forward_direct
++    .rva .Lunwind_arm64_syscall_forward_direct
+     .rva arm64_ec_fast_resume_stable
+     .rva .Lunwind_arm64_fast_resume
+     .rva arm64_ec_fast_resume_helpers_stable
+diff --git a/src/dynarec/dynarec.c b/src/dynarec/dynarec.c
+index 0b412d4..280a8a0 100644
+--- a/src/dynarec/dynarec.c
++++ b/src/dynarec/dynarec.c
+@@ -37,6 +37,7 @@ extern int running32bits;
+ extern void arm64_ec_fast_forward(void);
+ extern void arm64_ec_fast_forward_direct(void);
+ extern void arm64_ec_native_exit_direct(void);
++extern void arm64_ec_syscall_forward_direct(void);
+ #endif
+ void* LinkNext(x64emu_t* emu, uintptr_t addr, void* x2, uintptr_t* x3)
+ {
+@@ -51,6 +52,13 @@ void* LinkNext(x64emu_t* emu, uintptr_t addr, void* x2, uintptr_t* x3)
+     }
+     #endif
+     #ifdef BOX64EC
++    // an ntdll syscall stub: call its native function instead of raising the syscall
++    uintptr_t syscall_target = Box64EC_SyscallStubTarget(addr);
++    if(syscall_target && Box64EC_TryFastForward(emu, syscall_target) == BOX64EC_FAST_FORWARD_ACCEPT) {
++        addJumpTableIfDefault64((void*)addr, arm64_ec_syscall_forward_direct);
++        *x3 = syscall_target;   // the native function is the RIP arm64_ec_fast_forward calls
++        return arm64_ec_fast_forward;
++    }
+     // ARM64EC code runs natively
+     if(Box64EC_IsEcCode(addr)) {
+         // remember the target, so the next calls leave the JIT without coming back here
+diff --git a/src/include/box64ec_layout.h b/src/include/box64ec_layout.h
+index 9cadfcc..bc5840a 100644
+--- a/src/include/box64ec_layout.h
++++ b/src/include/box64ec_layout.h
+@@ -41,6 +41,9 @@
+ #define BOX64EC_FAST_RECORD_DIRTY          2
+ #define BOX64EC_FAST_RECORD_FLAGS          (BOX64EC_FAST_RECORD_CALLRET | BOX64EC_FAST_RECORD_DIRTY)
+ 
++/* ntdll syscall numbers with a native target in Box64EC_SyscallTargets */
++#define BOX64EC_SYSCALL_TARGETS            4096
++
+ #ifdef __ASSEMBLER__
+ /* ldr_teb xD, off: xD = *(TEB + off). Windows keeps the TEB in x18; iOS zeroes x18 on
+  * every kernel entry, so WiniOS reads it from a pthread TSD slot through TPIDRRO_EL0
+diff --git a/wine/box64ec/box64ec.h b/wine/box64ec/box64ec.h
+index e2916a4..67a6dab 100644
+--- a/wine/box64ec/box64ec.h
++++ b/wine/box64ec/box64ec.h
+@@ -51,6 +51,7 @@ enum {
+     BOX64EC_FAST_FORWARD_NATIVE_EXIT
+ };
+ int Box64EC_TryFastForward(struct x64emu_s* emu, uintptr_t addr);
++uintptr_t Box64EC_SyscallStubTarget(uintptr_t addr);
+ void Box64EC_EnterX64(uint64_t rip);
+ void Box64EC_BeginSimulation(void) __attribute__((noreturn));
+ void Box64EC_FinishBeginSimulation(ARM64EC_NT_CONTEXT* context,
+diff --git a/wine/box64ec/box64ec_fastpath.c b/wine/box64ec/box64ec_fastpath.c
+index 82c37db..1bfa617 100644
+--- a/wine/box64ec/box64ec_fastpath.c
++++ b/wine/box64ec/box64ec_fastpath.c
+@@ -9,6 +9,7 @@
+ #include "box64ec_layout.h"
+ #include "box64ec_private.h"
+ #include "box64cpu.h"
++#include "debug.h"
+ #include "x64emu.h"
+ #include "emu/x64emu_private.h"
+ #include "wine/compiler.h"
+@@ -95,3 +96,125 @@ int Box64EC_TryFastForward(x64emu_t* emu, uintptr_t addr)
+         return BOX64EC_FAST_FORWARD_REJECT;
+     return BOX64EC_FAST_FORWARD_ACCEPT;
+ }
++
++/* ntdll's x64 syscall stubs (Wine's .Lsyscall_seq in signal_arm64ec.c): an x64 call to one
++ * would run it in the JIT and raise STATUS_EMULATION_SYSCALL at its `syscall`, a full
++ * exception round trip. Wine's ARM64EC code reaches the same native function through
++ * __os_arm64x_check_icall (arm64ec_syscalls[]), and that function has an entry thunk, so the
++ * JIT calls it as it calls any exported EC function. arm64_ec_syscall_forward_direct reads
++ * the number from the stub and the target from this table. */
++NTSYSAPI PIMAGE_NT_HEADERS WINAPI RtlImageNtHeader(HMODULE);
++NTSYSAPI void* WINAPI RtlImageDirectoryEntryToData(HMODULE, BOOLEAN, USHORT, ULONG*);
++
++uintptr_t Box64EC_SyscallTargets[BOX64EC_SYSCALL_TARGETS];
++static uint8_t syscall_denied[BOX64EC_SYSCALL_TARGETS];
++static uintptr_t ntdll_base, ntdll_end;
++static ULONG check_icall_rva;           /* ntdll's __os_arm64x_dispatch_icall slot */
++static void* wine_check_icall;
++static int syscall_state;               /* 0 not set up, 1 ready, -1 unavailable */
++
++static const uint8_t syscall_stub[24] = {
++    0x4c, 0x8b, 0xd1,                   /* mov %rcx,%r10 */
++    0xb8, 0, 0, 0, 0,                   /* mov $nr,%eax */
++    0xf6, 0x04, 0x25, 0x08, 0x03, 0xfe, 0x7f, 0x01,   /* testb $1,0x7ffe0308 */
++    0x75, 0x03,                         /* jne 1f */
++    0x0f, 0x05,                         /* syscall */
++    0xc3,                               /* ret */
++    0xcd, 0x2e,                         /* 1: int $0x2e */
++    0xc3                                /* ret */
++};
++
++/* the stub's syscall number, or -1 */
++static int syscall_stub_number(uintptr_t addr)
++{
++    const uint8_t* code = (const uint8_t*)addr;
++    uint32_t nr;
++
++    if (addr < ntdll_base || addr + sizeof(syscall_stub) > ntdll_end ||
++        memcmp(code, syscall_stub, 4) || memcmp(code + 8, syscall_stub + 8, sizeof(syscall_stub) - 8))
++        return -1;
++    memcpy(&nr, code + 4, sizeof(nr));
++    return nr < BOX64EC_SYSCALL_TARGETS ? (int)nr : -1;
++}
++
++/* Wine's arm64x_check_call: x11 = target in, x11 = native target out (0 when it is x64 code
++ * reached through the exit thunk in x10); clobbers x9, x16, x17 */
++static uintptr_t check_icall(uintptr_t target)
++{
++    register uintptr_t x11 __asm__("x11") = target;
++    register uintptr_t x10 __asm__("x10") = 0;
++    __asm__ __volatile__("blr %2" : "+r"(x11), "+r"(x10) : "r"(wine_check_icall)
++                         : "x9", "x16", "x17", "x30", "memory", "cc");
++    return x11;
++}
++
++static void setup_syscall_targets(void)
++{
++    /* calls that work on the caller's own context: the exception path gives them the x64 one */
++    static const char* const denied[] = {
++        "NtContinue", "NtContinueEx", "NtRaiseException", "NtGetContextThread",
++        "NtSetContextThread", "NtCallbackReturn", "NtSetInformationThread",
++    };
++    IMAGE_LOAD_CONFIG_DIRECTORY64* lc;
++    IMAGE_NT_HEADERS* nt;
++    UNICODE_STRING name;
++    HMODULE ntdll = NULL;
++    ULONG size = 0, rva;
++
++    RtlInitUnicodeString(&name, L"ntdll.dll");
++    if (LdrGetDllHandle(NULL, 0, &name, &ntdll) || !ntdll || !(nt = RtlImageNtHeader(ntdll)))
++        goto fail;
++    lc = (IMAGE_LOAD_CONFIG_DIRECTORY64*)RtlImageDirectoryEntryToData(
++        ntdll, TRUE, IMAGE_DIRECTORY_ENTRY_LOAD_CONFIG, &size);
++    if (!lc || size < offsetof(IMAGE_LOAD_CONFIG_DIRECTORY64, CHPEMetadataPointer) + sizeof(ULONGLONG) ||
++        !lc->CHPEMetadataPointer)
++        goto fail;
++    /* __os_arm64x_dispatch_icall: the RVA of ntdll's own pointer to arm64x_check_call,
++     * which the loader may not have filled in yet: read when a stub is first called */
++    if (!(rva = ((const ULONG*)(uintptr_t)lc->CHPEMetadataPointer)[8]))
++        goto fail;
++    check_icall_rva = rva;
++    ntdll_base = (uintptr_t)ntdll;
++    ntdll_end = ntdll_base + nt->OptionalHeader.SizeOfImage;
++    for (size_t i = 0; i < sizeof(denied) / sizeof(denied[0]); ++i) {
++        int nr = syscall_stub_number((uintptr_t)RtlFindExportedRoutineByName(ntdll, denied[i]));
++        if (nr >= 0)
++            syscall_denied[nr] = 1;
++    }
++    __atomic_store_n(&syscall_state, 1, __ATOMIC_RELEASE);
++    return;
++fail:
++    __atomic_store_n(&syscall_state, -1, __ATOMIC_RELEASE);
++}
++
++/* The native function an x64 call to addr can go to directly, 0 if none */
++uintptr_t Box64EC_SyscallStubTarget(uintptr_t addr)
++{
++    uintptr_t target, thunk;
++    int32_t offset;
++    int nr;
++
++    if (!__atomic_load_n(&syscall_state, __ATOMIC_ACQUIRE))
++        setup_syscall_targets();
++    if (__atomic_load_n(&syscall_state, __ATOMIC_ACQUIRE) != 1 ||
++        (nr = syscall_stub_number(addr)) < 0 || syscall_denied[nr])
++        return 0;
++    if ((target = __atomic_load_n(&Box64EC_SyscallTargets[nr], __ATOMIC_ACQUIRE)))
++        return target;
++    if (!wine_check_icall &&
++        !(wine_check_icall = *(void* volatile*)(ntdll_base + check_icall_rva)))
++        return 0;
++    target = check_icall(addr);
++    if (!target || target == addr || (target & 3) || !Box64EC_IsEcCode(target) ||
++        target < ntdll_base || target >= ntdll_end)
++        return 0;
++    /* its entry thunk, which ExitFunctionEC finds before it, must be ntdll code too */
++    memcpy(&offset, (const void*)(target - 4), sizeof(offset));
++    thunk = target + (offset & ~3);
++    if (thunk < ntdll_base || thunk >= ntdll_end || !Box64EC_IsEcCode(thunk))
++        return 0;
++    __atomic_store_n(&Box64EC_SyscallTargets[nr], target, __ATOMIC_RELEASE);
++    printf_log(LOG_DEBUG, "box64ec: x64 syscall stub %p (%d) goes to %p directly\n",
++               (void*)addr, nr, (void*)target);
++    return target;
++}
+diff --git a/wine/box64ec/box64ec_memory.c b/wine/box64ec/box64ec_memory.c
+index ead9f5a..3af8f79 100644
+--- a/wine/box64ec/box64ec_memory.c
++++ b/wine/box64ec/box64ec_memory.c
+@@ -88,11 +88,13 @@ static int get_allocation_range(void* address, uintptr_t* start, size_t* size)
+ #ifdef DYNAREC
+ extern void arm64_ec_fast_forward_direct(void);
+ extern void arm64_ec_native_exit_direct(void);
++extern void arm64_ec_syscall_forward_direct(void);
+ 
+ // The jump table remembers native targets: forget them with the memory that held them
+ static void forget_native_targets(uintptr_t address, size_t size)
+ {
+     setJumpTableDefaultRangeRef64(address, size, arm64_ec_fast_forward_direct, arm64_ec_native_exit_direct);
++    setJumpTableDefaultRangeRef64(address, size, arm64_ec_syscall_forward_direct, arm64_ec_syscall_forward_direct);
+ }
+ #endif
+ 
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,105 @@
+From 35ec40e115b659a9b2b8e4bf7a76a043cbad27f6 Mon Sep 17 00:00:00 2001
+From: winios <winios@localhost>
+Date: Mon, 21 Dec 2026 23:46:30 +1100
+Subject: [PATCH 12/14] WINIOS: Box64EC: Keep the return stack paired across
+ callbacks
+
+A native to x64 callback mispredicted three returns, and left the native caller's
+return stack one entry off:
+
+* enter_jit_frame calls arm64_prolog_callback with BL, but the callback's final x64
+  RET went to arm64_epilog (its CALLRET sentinel), and the epilog's RET then went back
+  to enter_jit_frame with the return stack empty: two mispredictions per callback.
+  The sentinel now points at the instruction after that BL (what the return stack
+  predicts), which is a BL to arm64_epilog; the prolog changes its saved LR so that
+  every other way out (arm64_epilog's own RET) goes to the instruction after it;
+* the exit thunk enters ExitToX64 with `blr x16`, and ExitFunctionEC went back to the
+  instruction after it with BR: the entry stayed on the return stack, and every later
+  return of the native caller (qsort's) was predicted one level off. It returns with
+  RET now.
+
+Mac host, dynarec: sort_qsort (a callback per comparison) +40 %.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/dynarec/arm64/arm64_prolog_ec.S | 10 ++++++----
+ wine/box64ec/module.S               | 16 ++++++++++++----
+ 2 files changed, 18 insertions(+), 8 deletions(-)
+
+diff --git a/src/dynarec/arm64/arm64_prolog_ec.S b/src/dynarec/arm64/arm64_prolog_ec.S
+index 71e6984..16eff72 100644
+--- a/src/dynarec/arm64/arm64_prolog_ec.S
++++ b/src/dynarec/arm64/arm64_prolog_ec.S
+@@ -13,7 +13,9 @@
+ .global arm64_prolog_callback
+ 
+ /* arm64_prolog_callback is arm64_prolog plus one CALLRET pair, so the final RET of a
+- * native to x64 callback goes straight to arm64_epilog. */
++ * native to x64 callback returns to the instruction after the caller's BL (as the return
++ * stack predicts), which must be a BL to arm64_epilog; every other way out of the
++ * activation (arm64_epilog's own RET) goes to the instruction after that one. */
+ .macro define_prolog name, callback
+ .seh_proc \name
+ \name:
+@@ -81,9 +83,9 @@
+     str     x3, [sp, #8]
+ .if \callback
+     ldr     x3, [x20]                    /* the native caller's LR, the callback's return address */
+-    adrp    x2, arm64_epilog
+-    add     x2, x2, :lo12:arm64_epilog
+-    stp     x2, x3, [x4, #-16]!
++    add     x2, x30, #4
++    str     x2, [sp, #152]               /* the epilog returns after the caller's BL arm64_epilog */
++    stp     x30, x3, [x4, #-16]!
+     str     x4, [x0, #BOX64EC_EMU_CALLRET_SP_OFFSET]
+ .endif
+     mov     x28, x4
+diff --git a/wine/box64ec/module.S b/wine/box64ec/module.S
+index dc20c84..7f8e8ab 100644
+--- a/wine/box64ec/module.S
++++ b/wine/box64ec/module.S
+@@ -32,6 +32,7 @@
+     .extern process_pending_cross_process_work
+     .extern getJumpAddress64
+     .extern arm64_prolog_callback
++    .extern arm64_epilog
+ #endif
+ 
+ 
+@@ -383,7 +384,11 @@ enter_jit_frame:
+     bl      getJumpAddress64             /* its jump table entry */
+     mov     x1, x0
+     mov     x0, x21
+-    bl      arm64_prolog_callback        /* the epilog returns here, x19 to x22 are back */
++    bl      arm64_prolog_callback
++    /* the callback's final RET comes here through its CALLRET pair, with the return stack
++     * predicting it, and still in the JIT frame: leave it the usual way */
++    bl      arm64_epilog
++    /* the epilog returns here, x19 to x22 are back */
+ 
+     /* Usual return: RIP is the caller's LR, through the CALLRET pair (no exit pending)
+      * or LinkNext's native exit to that same caller (quit, no callback native SP) */
+@@ -793,14 +798,17 @@ ExitFunctionSuspendResumePoint:
+     cmp     w6, w16
+     b.ne    .Lexit_ec_export
+ 
+-    /* Return into an exit-thunk continuation. */
++    /* Return into an exit-thunk continuation: a return to the instruction after its
++     * `blr x16`, which is the return stack's top entry when the x64 code was entered
++     * from that BLR, so RET predicts it and leaves the native caller's returns paired. */
+     mov     x6, sp
+-    tbz     x6, #3, .Lexit_ec_br
++    tbz     x6, #3, .Lexit_ec_ret
+     mov     x0, x17                      /* bad native continuation */
+     mov     x1, sp
+     mov     x2, x30
+     brk     #0xec05
+-    b       .Lexit_ec_br
++.Lexit_ec_ret:
++    ret     x17
+ 
+     /* Exported EC function - entry thunk offset is s32 at target-4 */
+ .Lexit_ec_export:
+-- 
+2.54.0 (Apple Git-157)
+

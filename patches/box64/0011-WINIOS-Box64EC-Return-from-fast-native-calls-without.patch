@@ -1,0 +1,436 @@
+From 2c3d459d097cc19ee92d55256385fa14bd627b4b Mon Sep 17 00:00:00 2001
+From: winios <winios@localhost>
+Date: Mon, 21 Dec 2026 23:45:56 +1100
+Subject: [PATCH 11/14] WINIOS: Box64EC: Return from fast native calls without
+ a round trip through emu
+
+A call from the JIT into an ARM64EC function (arm64_ec_fast_forward, RetToEntryThunk,
+arm64_ec_fast_resume) moved every guest register through emu twice and stored all
+16 XMM registers on the way back. Now:
+
+* the guest registers go straight from the JIT register map into the ARM64EC one and
+  back with register moves; emu only gets the flags and RIP before the call
+  (the MXCSR and cross-process-work cases still go through emu, as before);
+* on the way back only XMM0-3 are stored (the return value, XMM0-3 for a __vectorcall
+  HVA): XMM4-5 are volatile and the entry thunk hands XMM6-15 back unchanged, so emu
+  still has them. An x64 entry during the call (a callback: the fast callback path or
+  context_to_emu) overwrites emu's copy, and then sets a new DIRTY bit in the call's
+  record, which makes the return store all 16;
+* a call whose CALLRET pair is above its record returns to the pair's native address
+  with RET, as the JIT's own RET does, instead of a jump table lookup. The JIT entered
+  the call with BLR, so the return stack predicts it.
+
+Mac host, dynarec, against 0001-0010: gettickcount +40 %, libm +40 %, critsec +25 %,
+memset_small +25 %, 0 checksum mismatches on the full tests/perf suite.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/dynarec/arm64/arm64_next_ec.S | 215 +++++++++++++++++++++++-------
+ src/include/box64ec_layout.h      |   3 +
+ wine/box64ec/box64ec_callret.c    |  15 ++-
+ wine/box64ec/box64ec_context.c    |   1 +
+ wine/box64ec/box64ec_private.h    |   1 +
+ wine/box64ec/module.S             |  26 +++-
+ 6 files changed, 206 insertions(+), 55 deletions(-)
+
+diff --git a/src/dynarec/arm64/arm64_next_ec.S b/src/dynarec/arm64/arm64_next_ec.S
+index af19127..8fc43ef 100644
+--- a/src/dynarec/arm64/arm64_next_ec.S
++++ b/src/dynarec/arm64/arm64_next_ec.S
+@@ -124,7 +124,9 @@ arm64_ec_native_exit_direct_end:
+  * stack marks the call, RetToEntryThunk matches it and resumes at arm64_ec_fast_resume. */
+     .8byte  0   // NULL pointer before the entry, for getDB
+ arm64_ec_fast_forward_direct:
+-    save_guest_regs
++    /* the guest registers stay in the JIT map until the switch below (x1-x5, x13, x14
++     * and x30 are free); emu only needs the flags and RIP a callback entry reads */
++    stp     x7,  x27, [x0, (8 * 16)]     /* Flags, RIP */
+ arm64_ec_fast_forward_direct_end:
+ arm64_ec_fast_forward:
+     /* every call: x64 alignment, return address not EC code, nothing pending */
+@@ -161,26 +163,62 @@ arm64_ec_fast_forward:
+     cbnz    w1, arm64_ec_native_exit_direct
+ 2:
+     /* push the record, CALLRET bit set if the CALL pushed a pair for this return */
+-    ldr     x10, [x28, #8]
+-    ldr     x6, [x20]
+-    cmp     x10, x6
+-    cset    w10, eq
+-    mov     w16, #BOX64EC_FAST_RECORD_TAG_LOW
+-    movk    w16, #BOX64EC_FAST_RECORD_TAG_HIGH, lsl #16
+-    orr     w16, w16, w10
+-    lsl     x16, x16, #32
+-    mov     w11, w7
+-    orr     x16, x16, x11
++    ldr     x2, [x28, #8]
++    ldr     x3, [x20]
++    cmp     x2, x3
++    cset    w2, eq
++    mov     w4, #BOX64EC_FAST_RECORD_TAG_LOW
++    movk    w4, #BOX64EC_FAST_RECORD_TAG_HIGH, lsl #16
++    orr     w4, w4, w2
++    lsl     x4, x4, #32
++    mov     w5, w7
++    orr     x4, x4, x5
+     sub     x28, x28, #16
+-    stp     x16, x20, [x28]
++    stp     x4, x20, [x28]
+     str     x28, [x0, #BOX64EC_EMU_CALLRET_SP_OFFSET]
+ 
+     ldr     w1, [x0, #BOX64EC_EMU_MXCSR_OFFSET]
+     ldr     w2, [x0, #BOX64EC_EMU_LIVE_MXCSR_OFFSET]
+     cmp     w1, w2
+-    b.eq    1f
++    b.ne    .Lfast_forward_mxcsr
++
++    /* the guest registers, from the JIT map into the ARM64EC map */
++    mov     x5,  x9                      /* R11 */
++    mov     x9,  x27                     /* ExitFunctionEC target */
++    mov     x30, x27                     /* unwind destination after the stack switch */
++    mov     x27, x8                      /* RBX */
++    mov     x8,  x10                     /* RAX */
++    mov     x2,  x15                     /* R8  */
++    mov     x3,  x6                      /* R9  */
++    mov     x4,  x23                     /* R10 */
++    mov     x1,  x12                     /* RDX */
++    mov     x13, x20                     /* RSP, 8 mod 16 */
++    mov     x29, x21                     /* RBP */
++    mov     x20, x25                     /* R13 */
++    mov     x25, x16                     /* RSI */
++    mov     x21, x26                     /* R14 */
++    mov     x26, x17                     /* RDI */
++    mov     x14, x19
++    mov     x19, x22                     /* R12 */
++    mov     x22, x14                     /* R15 */
++    add     x17, x0, #BOX64EC_EMU_XMM_OFFSET
++    ldp     q0,  q1,  [x17, #0x00]
++    ldp     q2,  q3,  [x17, #0x20]
++    ldp     q4,  q5,  [x17, #0x40]
++    ldp     q6,  q7,  [x17, #0x60]
++    ldp     q8,  q9,  [x17, #0x80]
++    ldp     q10, q11, [x17, #0xa0]
++    ldp     q12, q13, [x17, #0xc0]
++    ldp     q14, q15, [x17, #0xe0]
++    mov     x0,  x11                     /* RCX, last: x0 was emu */
++    mov     x12, x13
++    b       arm64_ec_fast_forward_switch
++
++/* MXCSR to apply first: the helper clobbers the volatile registers, so the guest
++ * registers go through emu */
++.Lfast_forward_mxcsr:
++    save_guest_regs
+     bl      Box64EC_ApplyLiveMxcsr       /* x0 = emu, returned */
+-1:
+     mov     x12, x20                     /* guest RSP, 8 mod 16 */
+     mov     x15, x27                     /* native target */
+ 
+@@ -210,14 +248,113 @@ arm64_ec_fast_forward:
+     ldr     x0,  [x0, (8 *  1)]          /* RCX, last: x0 was emu */
+     mov     x9,  x15                     /* ExitFunctionEC target */
+     mov     x30, x15                     /* unwind destination after the stack switch */
++arm64_ec_fast_forward_switch:
+ arm64_ec_fast_forward_stack_switch:
+     mov     sp,  x12
+     b       ExitFunctionEC
+ 
+-/* RetToEntryThunk matched the record: x9 = guest return RIP, x12 = record */
++/* RetToEntryThunk matched the record: x9 = guest return RIP, x12 = record, x13 = CPU area,
++ * x14 = emu. The guest registers are still in the ARM64EC map: x8 RAX, x0 RCX, x1 RDX,
++ * x27 RBX, sp RSP, x29 RBP, x25 RSI, x26 RDI, x2-x5 R8-R11, x19-x22 R12-R15. */
+ arm64_ec_fast_resume:
+-    ldr_teb  x6, 0x1788
+-    ldr     x6, [x6, #0x30]              /* EmulatorData[EC_DATA_EMU] */
++    ldr     x15, [x12]                   /* tag and bits, guest flags */
++    /* XMM0 is the return value (XMM0-3 for a __vectorcall HVA), XMM4-5 are volatile and
++     * XMM6-15 come back unchanged from the entry thunk: emu still has them unless an x64
++     * entry during the call (a callback) overwrote emu's copy, which marked the record */
++    add     x16, x14, #BOX64EC_EMU_XMM_OFFSET
++    stp     q0,  q1,  [x16, #0x00]
++    stp     q2,  q3,  [x16, #0x20]
++    tbz     x15, #(32 + 1), 6f           /* BOX64EC_FAST_RECORD_DIRTY */
++    stp     q4,  q5,  [x16, #0x40]
++    stp     q6,  q7,  [x16, #0x60]
++    stp     q8,  q9,  [x16, #0x80]
++    stp     q10, q11, [x16, #0xa0]
++    stp     q12, q13, [x16, #0xc0]
++    stp     q14, q15, [x16, #0xe0]
++6:
++    /* FPCR/FPSR unchanged (the known MXCSR still holds) and no cross-process work queued:
++     * straight back to the JIT. Anything else takes the helpers below. */
++    mrs     x16, fpcr
++    mrs     x17, fpsr
++    ldr     w6,  [x14, #BOX64EC_EMU_LIVE_FPCR_OFFSET]
++    ldr     w7,  [x14, #BOX64EC_EMU_LIVE_FPSR_OFFSET]
++    cmp     w16, w6
++    ccmp    w17, w7, #0, eq
++    b.ne    .Lfast_resume_helpers
++    ldr_teb  x16, 0x60            /* PEB */
++    ldr     x16, [x16, #BOX64EC_PEB_CHPEV2_INFO_OFFSET]
++    cbz     x16, 7f
++    ldr     x16, [x16, #BOX64EC_CHPEV2_WORK_LIST_OFFSET]
++    cbz     x16, 7f
++    ldr     w16, [x16, #BOX64EC_WORK_LIST_FIRST_OFFSET]
++    cbnz    w16, .Lfast_resume_helpers
++7:  ldr     w16, [x14, #BOX64EC_EMU_LIVE_MXCSR_OFFSET]
++    str     w16, [x14, #BOX64EC_EMU_MXCSR_OFFSET]
++    mov     w16, #1
++    strb    w16, [x13]                   /* InSimulation = 1 */
++
++    /* pop the record and the CALLRET pair of the call, if it has one */
++    mov     w7,  w15                     /* guest flags */
++    add     x28, x12, #16
++    tbz     x15, #32, 1f                 /* BOX64EC_FAST_RECORD_CALLRET */
++    ldp     x30, x16, [x12, #16]         /* the pair: native and x64 return address */
++    add     x28, x12, #32
++    cmp     x16, x9
++    csel    x30, x30, xzr, eq            /* returns elsewhere: the jump table */
++    b       2f
++1:  mov     x30, xzr
++2:
++    /* the guest registers, from the ARM64EC map into the JIT map */
++    mov     x10, x8                      /* RAX */
++    mov     x8,  x27                     /* RBX */
++    mov     x27, x9                      /* RIP */
++    mov     x11, x0                      /* RCX */
++    mov     x12, x1                      /* RDX */
++    mov     x15, x2                      /* R8  */
++    mov     x6,  x3                      /* R9  */
++    mov     x23, x4                      /* R10 */
++    mov     x9,  x5                      /* R11 */
++    mov     x16, x25                     /* RSI */
++    mov     x17, x26                     /* RDI */
++    mov     x25, x20                     /* R13 */
++    mov     x26, x21                     /* R14 */
++    mov     x20, sp                      /* RSP */
++    mov     x21, x29                     /* RBP */
++    mov     x13, x19
++    mov     x19, x22                     /* R15 */
++    mov     x22, x13                     /* R12 */
++    mov     x0,  x14                     /* emu */
++    ldr     x29, [x0, #BOX64EC_EMU_JIT_FRAME_OFFSET]
++    mov     sp,  x29
++arm64_ec_fast_resume_stable:
++    str     x28, [x0, #BOX64EC_EMU_CALLRET_SP_OFFSET]
++    mov     x1,  x27
++    /* the CALL's own return point: a return, as the JIT's own RET does */
++    cbz     x30, 3f
++    ret
++3:
++    /* jump table entry of the return RIP, the default one above 48 bits */
++    adr     x2,  arm64_next
++    lsr     x3,  x27, #48
++    cbnz    x3,  4f
++    adrp    x2,  box64_ec_jmptable48
++    ldr     x2,  [x2, :lo12:box64_ec_jmptable48]
++#ifdef SAVE_MEM
++    ubfm    x3,  x27, #JMPTABL_START3, #(JMPTABL_START3 + JMPTABL_SHIFT3 - 1)
++    ldr     x2,  [x2, x3, lsl #3]
++#endif
++    ubfm    x3,  x27, #JMPTABL_START2, #(JMPTABL_START2 + JMPTABL_SHIFT2 - 1)
++    ldr     x2,  [x2, x3, lsl #3]
++    ubfm    x3,  x27, #JMPTABL_START1, #(JMPTABL_START1 + JMPTABL_SHIFT1 - 1)
++    ldr     x2,  [x2, x3, lsl #3]
++    ubfm    x3,  x27, #JMPTABL_START0, #(JMPTABL_START0 + JMPTABL_SHIFT0 - 1)
++    ldr     x2,  [x2, x3, lsl #3]
++4:  br      x2
++
++/* MXCSR to capture or cross-process work to run: the helpers clobber the volatile
++ * registers, so the guest registers go through emu as before */
++.Lfast_resume_helpers:
++    mov     x6,  x14
+     stp     x8,  x0,  [x6, (8 *  0)]     /* RAX, RCX */
+     stp     x1,  x27, [x6, (8 *  2)]     /* RDX, RBX */
+     mov     x10, sp
+@@ -228,17 +365,7 @@ arm64_ec_fast_resume:
+     stp     x19, x20, [x6, (8 * 12)]     /* R12, R13 */
+     stp     x21, x22, [x6, (8 * 14)]     /* R14, R15 */
+     str     x9,  [x6, (8 * 17)]          /* RIP */
+-    /* all 16: a callback during the call may have run the JIT on this emu */
+-    add     x7, x6, #BOX64EC_EMU_XMM_OFFSET
+-    stp     q0,  q1,  [x7, #0x00]
+-    stp     q2,  q3,  [x7, #0x20]
+-    stp     q4,  q5,  [x7, #0x40]
+-    stp     q6,  q7,  [x7, #0x60]
+-    stp     q8,  q9,  [x7, #0x80]
+-    stp     q10, q11, [x7, #0xa0]
+-    stp     q12, q13, [x7, #0xc0]
+-    stp     q14, q15, [x7, #0xe0]
+-    mov     x19, x12                     /* the record survives the helper call */
++    mov     x19, x12                     /* the record survives the helper calls */
+     ldr     x15, [x12]
+     add     x16, x12, #16                /* pop the record */
+     tbz     x15, #32, 1f
+@@ -246,7 +373,7 @@ arm64_ec_fast_resume:
+ 1:  str     x16, [x6, #BOX64EC_EMU_CALLRET_SP_OFFSET]
+     ldr     x29, [x6, #BOX64EC_EMU_JIT_FRAME_OFFSET]
+     mov     sp,  x29
+-arm64_ec_fast_resume_stable:
++arm64_ec_fast_resume_helpers_stable:
+     /* FPCR/FPSR unchanged: the known MXCSR still holds */
+     mrs     x1,  fpcr
+     mrs     x2,  fpsr
+@@ -300,24 +427,8 @@ arm64_ec_fast_resume_stable:
+     mov     x0,  x6
+     ldr     x6,  [x0, (8 *  9)]
+     ldr     x28, [x0, #BOX64EC_EMU_CALLRET_SP_OFFSET]
+-    mov     x1,  x27
+-    /* jump table entry of the return RIP, the default one above 48 bits */
+-    adr     x2,  arm64_next
+-    lsr     x3,  x27, #48
+-    cbnz    x3,  3f
+-    adrp    x2,  box64_ec_jmptable48
+-    ldr     x2,  [x2, :lo12:box64_ec_jmptable48]
+-#ifdef SAVE_MEM
+-    ubfm    x3,  x27, #JMPTABL_START3, #(JMPTABL_START3 + JMPTABL_SHIFT3 - 1)
+-    ldr     x2,  [x2, x3, lsl #3]
+-#endif
+-    ubfm    x3,  x27, #JMPTABL_START2, #(JMPTABL_START2 + JMPTABL_SHIFT2 - 1)
+-    ldr     x2,  [x2, x3, lsl #3]
+-    ubfm    x3,  x27, #JMPTABL_START1, #(JMPTABL_START1 + JMPTABL_SHIFT1 - 1)
+-    ldr     x2,  [x2, x3, lsl #3]
+-    ubfm    x3,  x27, #JMPTABL_START0, #(JMPTABL_START0 + JMPTABL_SHIFT0 - 1)
+-    ldr     x2,  [x2, x3, lsl #3]
+-3:  br      x2
++    mov     x30, xzr                     /* the jump table, as before */
++    b       arm64_ec_fast_resume_stable
+ arm64_ec_fast_resume_end:
+ 
+ /* These are noncontiguous children of arm64_prolog: end_c separates the local
+@@ -359,7 +470,13 @@ arm64_ec_fast_resume_end:
+     .byte 0x0a, 0xe7, 0x17, 0x09, 0xd2, 0x08, 0xc9, 0x86
+     .byte 0xc8, 0x84, 0xc8, 0x02, 0x52, 0x0a, 0xe4, 0xe3
+ .Lunwind_arm64_fast_resume:
+-    .long ((arm64_ec_fast_resume_end-arm64_ec_fast_resume_stable)/4) | (6<<27)
++    .long ((.Lfast_resume_helpers-arm64_ec_fast_resume_stable)/4) | (6<<27)
++    .byte 0xe5, 0xd9, 0x90, 0xd9, 0x0e, 0xd8, 0x8c, 0xd8
++    .byte 0x0a, 0xe7, 0x17, 0x09, 0xd2, 0x08, 0xc9, 0x86
++    .byte 0xc8, 0x84, 0xc8, 0x02, 0x52, 0x0a, 0xe4, 0xe3
++
++.Lunwind_arm64_fast_resume_helpers:
++    .long ((arm64_ec_fast_resume_end-arm64_ec_fast_resume_helpers_stable)/4) | (6<<27)
+     .byte 0xe5, 0xd9, 0x90, 0xd9, 0x0e, 0xd8, 0x8c, 0xd8
+     .byte 0x0a, 0xe7, 0x17, 0x09, 0xd2, 0x08, 0xc9, 0x86
+     .byte 0xc8, 0x84, 0xc8, 0x02, 0x52, 0x0a, 0xe4, 0xe3
+@@ -378,3 +495,5 @@ arm64_ec_fast_resume_end:
+     .rva .Lunwind_arm64_fast_forward
+     .rva arm64_ec_fast_resume_stable
+     .rva .Lunwind_arm64_fast_resume
++    .rva arm64_ec_fast_resume_helpers_stable
++    .rva .Lunwind_arm64_fast_resume_helpers
+diff --git a/src/include/box64ec_layout.h b/src/include/box64ec_layout.h
+index 6e0a70b..9cadfcc 100644
+--- a/src/include/box64ec_layout.h
++++ b/src/include/box64ec_layout.h
+@@ -37,6 +37,9 @@
+ #define BOX64EC_FAST_RECORD_TAG            \
+     ((BOX64EC_FAST_RECORD_TAG_HIGH << 16) | BOX64EC_FAST_RECORD_TAG_LOW)
+ #define BOX64EC_FAST_RECORD_CALLRET        1
++/* Set by an x64 entry during the call (a callback): emu's XMM registers were overwritten */
++#define BOX64EC_FAST_RECORD_DIRTY          2
++#define BOX64EC_FAST_RECORD_FLAGS          (BOX64EC_FAST_RECORD_CALLRET | BOX64EC_FAST_RECORD_DIRTY)
+ 
+ #ifdef __ASSEMBLER__
+ /* ldr_teb xD, off: xD = *(TEB + off). Windows keeps the TEB in x18; iOS zeroes x18 on
+diff --git a/wine/box64ec/box64ec_callret.c b/wine/box64ec/box64ec_callret.c
+index fa128d0..07612e8 100644
+--- a/wine/box64ec/box64ec_callret.c
++++ b/wine/box64ec/box64ec_callret.c
+@@ -124,7 +124,7 @@ static int reset_full_callret_stack(x64emu_t* emu, uintptr_t address,
+ 
+         arm_ctx->X[rn] = top - 16;
+         /* a moved fast native call record no longer sits on its CALLRET pair */
+-        if (rt != 31 && ((arm_ctx->X[rt] >> 32) & ~BOX64EC_FAST_RECORD_CALLRET) == BOX64EC_FAST_RECORD_TAG)
++        if (rt != 31 && ((arm_ctx->X[rt] >> 32) & ~BOX64EC_FAST_RECORD_FLAGS) == BOX64EC_FAST_RECORD_TAG)
+             arm_ctx->X[rt] &= ~((uint64_t)BOX64EC_FAST_RECORD_CALLRET << 32);
+     } else
+         return 0;
+@@ -176,3 +176,16 @@ int Box64EC_HandleCallretStackFault(x64emu_t* emu, uintptr_t address,
+     commit_size = page + box64_pagesize - first;
+     return allocate_callret_pages(&commit, &commit_size, MEM_COMMIT, PAGE_READWRITE) == STATUS_SUCCESS;
+ }
++
++/* An x64 entry overwrites emu's XMM registers: the fast native call in progress (its record
++ * is on top of the CALLRET stack) must then take all of them back from the native return */
++void Box64EC_MarkFastCallDirty(x64emu_t* emu)
++{
++    uint64_t* record = (uint64_t*)emu->callret_sp;
++
++    if (!record || emu->callret_sp < emu->callret_stack ||
++        emu->callret_sp + 16 > emu->callret_stack + emu->callret_size)
++        return;
++    if (((record[0] >> 32) & ~BOX64EC_FAST_RECORD_FLAGS) == BOX64EC_FAST_RECORD_TAG)
++        record[0] |= (uint64_t)BOX64EC_FAST_RECORD_DIRTY << 32;
++}
+diff --git a/wine/box64ec/box64ec_context.c b/wine/box64ec/box64ec_context.c
+index fc7b636..d866f9a 100644
+--- a/wine/box64ec/box64ec_context.c
++++ b/wine/box64ec/box64ec_context.c
+@@ -130,6 +130,7 @@ void context_to_emu(ARM64EC_NT_CONTEXT* context, x64emu_t* emu)
+     const void* ymm;
+ 
+     emu->live_mxcsr = emu->live_fpcr = BOX64EC_MXCSR_UNKNOWN;   // not known after a reload
++    Box64EC_MarkFastCallDirty(emu);
+     if ((context->ContextFlags & CONTEXT_INTEGER) == CONTEXT_INTEGER) {
+         R_RAX = context->X8;
+         R_RCX = context->X0;
+diff --git a/wine/box64ec/box64ec_private.h b/wine/box64ec/box64ec_private.h
+index 6f48b21..a661884 100644
+--- a/wine/box64ec/box64ec_private.h
++++ b/wine/box64ec/box64ec_private.h
+@@ -49,6 +49,7 @@ void process_pending_cross_process_work(void);
+ void finish_enter(box64ec_thr_t* state);
+ extern int Box64EC_FastCallback;
+ void Box64EC_FastCallbackLeave(void);
++void Box64EC_MarkFastCallDirty(x64emu_t* emu);
+ void Box64EC_ResetAbandonedEmuRun(box64ec_thr_t* state, x64emu_t* emu);
+ void Box64EC_InternalMapEnter(void);
+ void Box64EC_InitHostMemory(HMODULE ntdll);
+diff --git a/wine/box64ec/module.S b/wine/box64ec/module.S
+index 44f489e..dc20c84 100644
+--- a/wine/box64ec/module.S
++++ b/wine/box64ec/module.S
+@@ -289,6 +289,19 @@ enter_jit_frame:
+ 
+     mov     x21, x1                      /* emu and thr survive the calls below */
+     mov     x22, x2
++    /* emu's XMM registers are overwritten below: a fast native call in progress
++     * (its record on top of the CALLRET stack) must take all of them back */
++    ldr     x3, [x21, #BOX64EC_EMU_CALLRET_SP_OFFSET]
++    ldr     x4, [x3]
++    lsr     x5, x4, #32
++    and     w5, w5, #~BOX64EC_FAST_RECORD_FLAGS
++    mov     w6, #BOX64EC_FAST_RECORD_TAG_LOW
++    movk    w6, #BOX64EC_FAST_RECORD_TAG_HIGH, lsl #16
++    cmp     w5, w6
++    b.ne    8f
++    orr     x4, x4, #(BOX64EC_FAST_RECORD_DIRTY << 32)
++    str     x4, [x3]
++8:
+     cbnz    w7, 3f                       /* cold entry: note the entry frame */
+     ldr     x3, [x19, #CTX_SP]
+     ldr     x4, [sp, #0x68]              /* entry LR */
+@@ -615,14 +628,15 @@ RetToEntryThunk:
+     ldr     x10, [x10]
+ 
+ #ifdef DYNAREC
+-    /* return of a fast native call: resume the live activation (x12, x15-x17 free) */
+-    ldr_teb  x17, 0x1788
+-    ldr     x17, [x17, #0x30]            /* EmulatorData[EC_DATA_EMU] */
+-    cbz     x17, .Lret_normal
+-    ldr     x12, [x17, #BOX64EC_EMU_CALLRET_SP_OFFSET]
++    /* return of a fast native call: resume the live activation (x12-x17 free).
++     * arm64_ec_fast_resume takes the CPU area in x13 and emu in x14. */
++    ldr_teb  x13, 0x1788
++    ldr     x14, [x13, #0x30]            /* EmulatorData[EC_DATA_EMU] */
++    cbz     x14, .Lret_normal
++    ldr     x12, [x14, #BOX64EC_EMU_CALLRET_SP_OFFSET]
+     ldp     x15, x16, [x12]              /* tag and flags, pre-call RSP */
+     lsr     x15, x15, #32
+-    and     w15, w15, #~BOX64EC_FAST_RECORD_CALLRET
++    and     w15, w15, #~BOX64EC_FAST_RECORD_FLAGS
+     mov     w17, #BOX64EC_FAST_RECORD_TAG_LOW
+     movk    w17, #BOX64EC_FAST_RECORD_TAG_HIGH, lsl #16
+     cmp     w15, w17
+-- 
+2.54.0 (Apple Git-157)
+

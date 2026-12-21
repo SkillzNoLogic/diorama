@@ -1,0 +1,231 @@
+From 72073b9c0911d6410c37cf527ae68316f757daf7 Mon Sep 17 00:00:00 2001
+From: winios <winios@localhost>
+Date: Mon, 21 Dec 2026 23:46:46 +1100
+Subject: [PATCH 13/14] WINIOS: Box64EC: Fewer stores on the fast callback
+ entry
+
+The fast callback path (ExitToX64 straight into the JIT) stored the live SIMD registers
+twice, into ContextAmd64 and into emu, and copied RAX..R15 from ContextAmd64 into emu
+for arm64_prolog_callback to load them from there:
+
+* the ContextAmd64 copy of the SIMD registers is only needed by the slow path
+  (Box64EC_EnterX64 reads it), so .Lenter_slow makes it now, before any C helper as
+  before; the fast path keeps them in emu only (Box64EC_FastCallbackLeave rewrites
+  ContextAmd64 from emu, as before);
+* arm64_prolog_callback takes the guest RAX..R15 from ContextAmd64 (same order as
+  emu->regs) through x2; emu gets them from arm64_epilog when the JIT leaves;
+* the CPU area comes from x17 (enter_jit) instead of a second TEB walk.
+
+Mac host, dynarec: sort_qsort +20 %.
+
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ src/dynarec/arm64/arm64_prolog_ec.S | 50 ++++++++++---------
+ wine/box64ec/module.S               | 76 ++++++++++++++---------------
+ 2 files changed, 62 insertions(+), 64 deletions(-)
+
+diff --git a/src/dynarec/arm64/arm64_prolog_ec.S b/src/dynarec/arm64/arm64_prolog_ec.S
+index 16eff72..afaaac6 100644
+--- a/src/dynarec/arm64/arm64_prolog_ec.S
++++ b/src/dynarec/arm64/arm64_prolog_ec.S
+@@ -12,11 +12,12 @@
+ .global arm64_prolog
+ .global arm64_prolog_callback
+ 
+-/* arm64_prolog_callback is arm64_prolog plus one CALLRET pair, so the final RET of a
+- * native to x64 callback returns to the instruction after the caller's BL (as the return
+- * stack predicts), which must be a BL to arm64_epilog; every other way out of the
+- * activation (arm64_epilog's own RET) goes to the instruction after that one. */
+-.macro define_prolog name, callback
++/* x0 = emu, x1 = native block entry; arm64_prolog_callback also takes x2 = the guest
++ * RAX..R15 (emu's are not set). It is arm64_prolog plus one CALLRET pair, so the final
++ * RET of a native to x64 callback returns to the instruction after the caller's BL (as
++ * the return stack predicts), which must be a BL to arm64_epilog; every other way out
++ * of the activation (arm64_epilog's own RET) goes to the instruction after that one. */
++.macro define_prolog name, callback, gprs
+ .seh_proc \name
+ \name:
+     /* The JIT chunks register unwind codes for this same 160-byte frame, keep
+@@ -53,23 +54,24 @@
+     arm64_sync_rounding 2, 3, BOX64EC_EMU_MXCSR_OFFSET
+ .endif
+ 
+-    /* Load guest GPRs: R8 in x15, R9 in x6, R10 in x23, R11 in x9, x18 stays the TEB */
+-    ldr     x10, [x0, (8 *  0)]          /* RAX */
+-    ldr     x11, [x0, (8 *  1)]          /* RCX */
+-    ldr     x12, [x0, (8 *  2)]          /* RDX */
+-    ldr     x8,  [x0, (8 *  3)]          /* RBX */
+-    ldr     x20, [x0, (8 *  4)]          /* RSP */
+-    ldr     x21, [x0, (8 *  5)]          /* RBP */
+-    ldr     x16, [x0, (8 *  6)]          /* RSI */
+-    ldr     x17, [x0, (8 *  7)]          /* RDI */
+-    ldr     x15, [x0, (8 *  8)]          /* R8  */
+-    ldr     x6,  [x0, (8 *  9)]          /* R9  */
+-    ldr     x23, [x0, (8 * 10)]          /* R10 */
+-    ldr     x9,  [x0, (8 * 11)]          /* R11 */
+-    ldr     x22, [x0, (8 * 12)]          /* R12 */
+-    ldr     x25, [x0, (8 * 13)]          /* R13 */
+-    ldr     x26, [x0, (8 * 14)]          /* R14 */
+-    ldr     x19, [x0, (8 * 15)]          /* R15 */
++    /* Load guest GPRs: R8 in x15, R9 in x6, R10 in x23, R11 in x9, x18 stays the TEB.
++     * The callback flavor takes RAX..R15 from x2 (ContextAmd64's copy, same order) */
++    ldr     x10, [\gprs, (8 *  0)]     /* RAX */
++    ldr     x11, [\gprs, (8 *  1)]     /* RCX */
++    ldr     x12, [\gprs, (8 *  2)]     /* RDX */
++    ldr     x8,  [\gprs, (8 *  3)]     /* RBX */
++    ldr     x20, [\gprs, (8 *  4)]     /* RSP */
++    ldr     x21, [\gprs, (8 *  5)]     /* RBP */
++    ldr     x16, [\gprs, (8 *  6)]     /* RSI */
++    ldr     x17, [\gprs, (8 *  7)]     /* RDI */
++    ldr     x15, [\gprs, (8 *  8)]     /* R8  */
++    ldr     x6,  [\gprs, (8 *  9)]     /* R9  */
++    ldr     x23, [\gprs, (8 * 10)]     /* R10 */
++    ldr     x9,  [\gprs, (8 * 11)]     /* R11 */
++    ldr     x22, [\gprs, (8 * 12)]     /* R12 */
++    ldr     x25, [\gprs, (8 * 13)]     /* R13 */
++    ldr     x26, [\gprs, (8 * 14)]     /* R14 */
++    ldr     x19, [\gprs, (8 * 15)]     /* R15 */
+     ldr     x7,  [x0, (8 * 16)]          /* Flags */
+     ldr     x27, [x0, (8 * 17)]          /* RIP */
+ 
+@@ -99,7 +101,7 @@
+ .seh_endproc
+ .endm
+ 
+-define_prolog arm64_prolog, 0
++define_prolog arm64_prolog, 0, x0
+ .global "#arm64_prolog"
+ .set "#arm64_prolog", arm64_prolog
+-define_prolog arm64_prolog_callback, 1
++define_prolog arm64_prolog_callback, 1, x2
+diff --git a/wine/box64ec/module.S b/wine/box64ec/module.S
+index 7f8e8ab..482f61f 100644
+--- a/wine/box64ec/module.S
++++ b/wine/box64ec/module.S
+@@ -58,6 +58,31 @@
+     .equ CTX_CONTROLWORD, 0x100
+     .equ CTX_STATUSWORD,  0x102
+ 
++/* Capture live SIMD into ContextAmd64 (\ctx) before any C helper; keep unmapped halves
++ * cached. \route is the entry route. The fast callback path keeps them in emu instead. */
++.macro capture_simd ctx, route
++    stp     q0, q1, [\ctx, #0x1a0]
++    stp     q2, q3, [\ctx, #0x1c0]
++    stp     q4, q5, [\ctx, #0x1e0]
++    str     d8,  [\ctx, #0x220]
++    str     d9,  [\ctx, #0x230]
++    str     d10, [\ctx, #0x240]
++    str     d11, [\ctx, #0x250]
++    str     d12, [\ctx, #0x260]
++    str     d13, [\ctx, #0x270]
++    str     d14, [\ctx, #0x280]
++    str     d15, [\ctx, #0x290]
++    /* native return: XMM6-15 are whole, a fast native call never exported them */
++    cmp     \route, #3
++    b.ne    77f
++    stp     q6,  q7,  [\ctx, #0x200]
++    stp     q8,  q9,  [\ctx, #0x220]
++    stp     q10, q11, [\ctx, #0x240]
++    stp     q12, q13, [\ctx, #0x260]
++    stp     q14, q15, [\ctx, #0x280]
++77:
++.endm
++
+ /* ------------------------------------------------------------------ */
+ /* Shared enter path. x9 = RIP. SP = guest stack (LR already pushed).  */
+ /* ------------------------------------------------------------------ */
+@@ -219,27 +244,9 @@ enter_jit_frame:
+     .seh_nop                            /* fixed SP remains the unwind base */
+     .seh_endprologue
+ 
+-    /* Capture live SIMD before any C helper; keep unmapped halves cached. */
+-    stp     q0, q1, [x16, #0x1a0]
+-    stp     q2, q3, [x16, #0x1c0]
+-    stp     q4, q5, [x16, #0x1e0]
+-    str     d8,  [x16, #0x220]
+-    str     d9,  [x16, #0x230]
+-    str     d10, [x16, #0x240]
+-    str     d11, [x16, #0x250]
+-    str     d12, [x16, #0x260]
+-    str     d13, [x16, #0x270]
+-    str     d14, [x16, #0x280]
+-    str     d15, [x16, #0x290]
+-    /* native return: XMM6-15 are whole, a fast native call never exported them */
+-    cmp     w6, #3
+-    b.ne    7f
+-    stp     q6,  q7,  [x16, #0x200]
+-    stp     q8,  q9,  [x16, #0x220]
+-    stp     q10, q11, [x16, #0x240]
+-    stp     q12, q13, [x16, #0x260]
+-    stp     q14, q15, [x16, #0x280]
+-7:
++#ifndef DYNAREC
++    capture_simd x16, w6
++#endif
+ 
+     /* Save entry-only values after the guest nonvolatiles are protected. */
+     stp     x10, x11, [sp, #0x30]        /* pushed slot, physical entry SP */
+@@ -249,14 +256,15 @@ enter_jit_frame:
+     mov     x19, x16                     /* keep ContextAmd64* */
+ #ifdef DYNAREC
+     /* ExitToX64 callback straight into the JIT, x5 to x7 hold the entry values.
+-     * Cases that need Box64EC_EnterX64 go to .Lenter_slow before anything changes. */
++     * Cases that need Box64EC_EnterX64 go to .Lenter_slow before anything changes
++     * (no FP register either: .Lenter_slow captures them into ContextAmd64). */
+     adrp    x0, Box64EC_FastCallback
+     ldr     w0, [x0, :lo12:Box64EC_FastCallback]
+     cbz     w0, .Lenter_slow
+     cmp     w6, #1
+     b.ne    .Lenter_slow
+     cbnz    w5, .Lenter_slow
+-    ldr_teb  x0, 0x1788           /* ChpeV2CpuAreaInfo */
++    mov     x0, x17                      /* ChpeV2CpuAreaInfo, from enter_jit */
+     ldr     x1, [x0, #0x30]              /* EmulatorData[EC_DATA_EMU] */
+     ldr     x2, [x0, #0x38]              /* EmulatorData[EC_DATA_THR] */
+     cbz     x1, .Lenter_slow
+@@ -343,23 +351,8 @@ enter_jit_frame:
+     cbz     w0, 5f
+     bl      process_pending_cross_process_work
+ 5:
+-    /* ContextAmd64 keeps RAX..R15 in AMD64 order like emu->regs */
+-    ldp     x0, x1, [x19, #CTX_X8 + 0x00]
+-    ldp     x2, x3, [x19, #CTX_X8 + 0x10]
+-    ldp     x4, x5, [x19, #CTX_X8 + 0x20]
+-    ldp     x6, x7, [x19, #CTX_X8 + 0x30]
+-    stp     x0, x1, [x21, #0x00]
+-    stp     x2, x3, [x21, #0x10]
+-    stp     x4, x5, [x21, #0x20]
+-    stp     x6, x7, [x21, #0x30]
+-    ldp     x0, x1, [x19, #CTX_X8 + 0x40]
+-    ldp     x2, x3, [x19, #CTX_X8 + 0x50]
+-    ldp     x4, x5, [x19, #CTX_X8 + 0x60]
+-    ldp     x6, x7, [x19, #CTX_X8 + 0x70]
+-    stp     x0, x1, [x21, #0x40]
+-    stp     x2, x3, [x21, #0x50]
+-    stp     x4, x5, [x21, #0x60]
+-    stp     x6, x7, [x21, #0x70]
++    /* ContextAmd64 keeps RAX..R15 in AMD64 order like emu->regs: the prolog loads
++     * them from there, emu gets them when the JIT leaves */
+     ldr     x6, [sp, #0x60]              /* RIP */
+     str     x6, [x21, (8 * 17)]
+     str     wzr, [x21, #BOX64EC_EMU_DF_OFFSET]   /* flags are dead across a call */
+@@ -384,6 +377,7 @@ enter_jit_frame:
+     bl      getJumpAddress64             /* its jump table entry */
+     mov     x1, x0
+     mov     x0, x21
++    add     x2, x19, #CTX_X8             /* RAX..R15 */
+     bl      arm64_prolog_callback
+     /* the callback's final RET comes here through its CALLRET pair, with the return stack
+      * predicting it, and still in the JIT frame: leave it the usual way */
+@@ -465,6 +459,8 @@ enter_jit_frame:
+     bl      Box64EC_FastCallbackLeave
+     b       .Lenter_after_x64
+ .Lenter_slow:
++    ldr     w6, [sp, #0x40]              /* route */
++    capture_simd x19, w6
+ #endif
+     /* Entry frame = guest Sp + LR (for SEH trampoline); skip if nested. */
+     cbnz    w7, 6f
+-- 
+2.54.0 (Apple Git-157)
+
