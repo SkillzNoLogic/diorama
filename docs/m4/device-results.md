@@ -54,6 +54,29 @@ menu) hides the game's layer while they overlap (known, `graphics.md`).
 Host tests: input 657 of 657, app-flow 326. Real fingers, Bluetooth keyboard, mouse and
 controller: not tested yet (needs the owner; checklist in `input.md`).
 
+## Sound (Audio-Driver, `docs/m4/audio.md`), 2026-12-21
+
+`winecoreaudio.drv` ported to iOS (RemoteIO, AVAudioSession, own mixer). Each test plays 440 Hz
+for 2 s; the level is measured where the samples are handed to iOS.
+
+| Test | Mode | Output measured |
+|---|---|---|
+| WASAPI (`wasapi-aarch64`) | no JIT | 96000 frames in 2.00 s, peak -18.1 dBFS, ~440 Hz, 0 underruns, IO buffer 256 frames (5.3 ms), output latency 12.3 ms |
+| waveOut | no JIT | 44.1 kHz resampled to 48 kHz, peak -6.0 dBFS, ~440 Hz, 0 underruns |
+| DirectSound | no JIT | peak -12.0 dBFS, ~440 Hz, 0 underruns |
+| XAudio2 | no JIT | first: failed to load (Media Foundation DLLs not staged; 6 added to `audio.txt`); then peak -6.0 dBFS, ~440 Hz, 0 underruns |
+| WASAPI, XAudio2 x64 | JIT | ok, same levels (WASAPI: 3 late events, max gap 53.9 ms, no underrun) |
+| DirectSound x64 | no JIT (interpreter) | ok, peak -12.0 dBFS, 0 underruns |
+| WASAPI with a simulated interruption | no JIT | "session interrupted", streams keep running in silence, "output back after a gap of 0.71 s", program ok |
+
+Route: the phone's speaker. Not tested yet: real calls/Siri, headphones, Bluetooth output (needs the owner).
+
+## Everything merged (`winios/apps` = patches 0011 to 0025), 2026-12-21 19:30
+
+XAudio2 ARM64, WASAPI x64 with JIT, Direct3D 11 x64 without JIT (device before any window, 121 fps),
+vkinfo, .NET AnyCPU without JIT, scripted input (7 of 7 events), Notepad++ with and without JIT,
+crash test: all pass.
+
 ## Regression on the merged build
 
 Crash tests (null and SEH, x64 and ARM64, no JIT) as before; Notepad++ x64 without JIT (first

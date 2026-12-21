@@ -172,7 +172,7 @@ fi
 if [ $APPS = 1 ]; then
   APP_DLLS=$(cat "$ROOT/scripts/dll-sets/apps.txt" "$ROOT/scripts/dll-sets/accessories.txt" "$ROOT/scripts/dll-sets/runtimes.txt" "$ROOT/scripts/dll-sets/dotnet.txt" "$ROOT/scripts/dll-sets/input.txt" | grep -v '^#' | tr '\n' ' ')
   grep -qs MoltenVK "$WB/include/config.h" && APP_DLLS="$APP_DLLS $(grep -v '^#' "$ROOT/scripts/dll-sets/graphics.txt" | tr '\n' ' ')"   # Vulkan builds only (docs/m4/graphics.md)
-  if [ -f "$WB/dlls/winecoreaudio.drv/winecoreaudio.so" ]; then APP_DLLS="$APP_DLLS $(grep -v '^#' "$ROOT/scripts/dll-sets/audio.txt" | tr '\n' ' ')"; cp "$WB/dlls/winecoreaudio.drv/winecoreaudio.so" "$OUT/wine/lib/wine/aarch64-unix/"; echo "apps: winecoreaudio.so + audio.txt (sound builds only, docs/m4/audio.md)" | tee -a "$MAN"; cp "$ROOT"/tests/pe-audio/build/*.exe "$OUT/tests/" 2>/dev/null || true; fi
+  if [ -f "$WB/dlls/winecoreaudio.drv/winecoreaudio.so" ]; then APP_DLLS="$APP_DLLS $(grep -v '^#' "$ROOT/scripts/dll-sets/audio.txt" | tr '\n' ' ')"; cp "$WB/dlls/winecoreaudio.drv/winecoreaudio.so" "$OUT/wine/lib/wine/aarch64-unix/"; echo "apps: winecoreaudio.so + audio.txt (sound builds only, docs/m4/audio.md)" | tee -a "$MAN"; cp "$ROOT"/tests/pe-audio/build/*.exe "$OUT/tests/" 2>/dev/null || true; [ -f "$ROOT/build/audio-test/openal-soft/arm64ec/OpenAL32.dll" ] && cp "$ROOT/build/audio-test/openal-soft/arm64ec/OpenAL32.dll" "$OUT/wine/lib/wine/aarch64-windows/openal32.dll"; fi
   DLLS="$DLLS $APP_DLLS"
   for d in $APP_DLLS; do
     b="${d%.*}"

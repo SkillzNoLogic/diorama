@@ -1,7 +1,7 @@
 From 9cf03a11ca4f50663bd6b43a9cbf8aeef25f4240 Mon Sep 17 00:00:00 2001
 From: WiniOS <noreply@winios.invalid>
 Date: Mon, 21 Dec 2026 18:17:46 +1100
-Subject: [PATCH 14/21] WINIOS: configure: Load MoltenVK by name on iOS (work
+Subject: [PATCH 14/25] WINIOS: configure: Load MoltenVK by name on iOS (work
  in progress).
 
 With --enable-winios and Vulkan not disabled, SONAME_LIBVULKAN is the install

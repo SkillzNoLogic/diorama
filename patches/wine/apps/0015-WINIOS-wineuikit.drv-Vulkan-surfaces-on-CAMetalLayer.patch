@@ -1,7 +1,7 @@
 From 8e6a5d38f8f054190bdd3b3d3611f67359f7ecbf Mon Sep 17 00:00:00 2001
 From: WiniOS <noreply@winios.invalid>
 Date: Mon, 21 Dec 2026 18:29:00 +1100
-Subject: [PATCH 15/21] WINIOS: wineuikit.drv: Vulkan surfaces on CAMetalLayers
+Subject: [PATCH 15/25] WINIOS: wineuikit.drv: Vulkan surfaces on CAMetalLayers
  of the app (VK_EXT_metal_surface).
 
 The display host table grows by four optional functions (metal_surface_create, _update,

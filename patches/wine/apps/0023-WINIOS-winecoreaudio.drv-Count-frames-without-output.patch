@@ -1,0 +1,205 @@
+From b3f80e26ecc386395e937c2e9d6c8bee15b62c40 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 18:49:30 +1100
+Subject: [PATCH 23/25] WINIOS: winecoreaudio.drv: Count frames without output
+ apart; WINIOS_AUDIO_TEST interruption and no-output modes.
+
+---
+ dlls/winecoreaudio.drv/ios_audio.c | 64 ++++++++++++++++++++++--------
+ 1 file changed, 48 insertions(+), 16 deletions(-)
+
+diff --git a/dlls/winecoreaudio.drv/ios_audio.c b/dlls/winecoreaudio.drv/ios_audio.c
+index 443b861..921840d 100644
+--- a/dlls/winecoreaudio.drv/ios_audio.c
++++ b/dlls/winecoreaudio.drv/ios_audio.c
+@@ -111,7 +111,8 @@ struct ios_stream
+     BOOL fed, starving;
+     UINT32 underruns, total_underruns;
+     UINT32 lock_misses;
+-    struct mix_meter meter;     /* since the last report */
++    struct mix_meter meter;     /* since the last report: what reached the output */
++    UINT64 unheard_frames;      /* since the last report: consumed by the stand-in clock */
+     UINT64 total_frames;
+ };
+ 
+@@ -125,7 +126,7 @@ static os_unfair_lock render_lock = OS_UNFAIR_LOCK_INIT;
+ static float render_conv[CHUNK_FRAMES * 2];
+ static float render_src[SRC_FRAMES * 2];
+ static struct mix_meter out_meter;      /* the mix, only while some stream plays */
+-static uint64_t out_clipped, out_callbacks, out_quiet_frames;
++static uint64_t out_clipped, out_callbacks, out_quiet_frames, out_unheard_frames;
+ static _Atomic uint64_t last_render_ns;
+ static _Atomic unsigned int last_io_frames;
+ 
+@@ -140,6 +141,9 @@ static uint64_t gap_ns_total;           /* time streams were clocked without out
+ static unsigned int gaps, start_failures;
+ static unsigned int stream_lines;
+ static _Atomic int summary_done;
++/* WINIOS_AUDIO_TEST=nooutput: the output never starts; =interrupt: a simulated interruption
++ * 0.5 s after the output started, ended 0.7 s later. Both exercise the stand-in clock. */
++static int test_mode;
+ 
+ /* MIDI: no devices */
+ static pthread_mutex_t midi_mutex = PTHREAD_MUTEX_INITIALIZER;
+@@ -187,6 +191,12 @@ static void read_settings(void)
+         audio_settings.io_frames = atoi(v);
+     if ((v = getenv("WINIOS_AUDIO_RATE")) && atoi(v) >= 8000 && atoi(v) <= 192000)
+         audio_settings.hw_rate = atoi(v);
++    if ((v = getenv("WINIOS_AUDIO_TEST")))
++    {
++        if (!strcmp(v, "nooutput")) test_mode = 1;
++        else if (!strcmp(v, "interrupt")) test_mode = 2;
++        if (test_mode) audio_log("test mode %s", v);
++    }
+ }
+ 
+ static struct ios_stream *handle_get_stream(stream_handle h)
+@@ -271,7 +281,7 @@ static BOOL lock_stream_rt(struct ios_stream *s)
+ }
+ 
+ /* Returns TRUE when the stream is playing. */
+-static BOOL stream_mix(struct ios_stream *s, float *out, UINT32 n)
++static BOOL stream_mix(struct ios_stream *s, float *out, UINT32 n, BOOL heard)
+ {
+     UINT32 got = 0;
+ 
+@@ -312,7 +322,8 @@ static BOOL stream_mix(struct ios_stream *s, float *out, UINT32 n)
+             s->starving = FALSE;
+         }
+         s->fed = TRUE;
+-        mix_meter_add(&s->meter, render_conv, got);
++        if (heard) mix_meter_add(&s->meter, render_conv, got);
++        else s->unheard_frames += got;
+         mix_accumulate(out, render_conv, got);
+     }
+     if (got < n && s->fed) s->starving = TRUE;
+@@ -321,7 +332,7 @@ static BOOL stream_mix(struct ios_stream *s, float *out, UINT32 n)
+     return TRUE;
+ }
+ 
+-static void render_locked(float *out, unsigned int frames)
++static void render_locked(float *out, unsigned int frames, BOOL heard)
+ {
+     while (frames)
+     {
+@@ -332,11 +343,12 @@ static void render_locked(float *out, unsigned int frames)
+         memset(out, 0, n * 2 * sizeof(float));
+         os_unfair_lock_lock(&streams_lock);
+         for (s = stream_list; s; s = s->next)
+-            if (stream_mix(s, out, n)) active = TRUE;
++            if (stream_mix(s, out, n, heard)) active = TRUE;
+         os_unfair_lock_unlock(&streams_lock);
+ 
+         out_clipped += mix_clamp(out, n);
+-        if (active) mix_meter_add(&out_meter, out, n);
++        if (!heard) out_unheard_frames += n;
++        else if (active) mix_meter_add(&out_meter, out, n);
+         else out_quiet_frames += n;
+         if (audio_settings.mute) memset(out, 0, n * 2 * sizeof(float));
+ 
+@@ -348,7 +360,7 @@ static void render_locked(float *out, unsigned int frames)
+ void audio_render(float *out, unsigned int frames)
+ {
+     os_unfair_lock_lock(&render_lock);
+-    render_locked(out, frames);
++    render_locked(out, frames, TRUE);
+     out_callbacks++;
+     os_unfair_lock_unlock(&render_lock);
+     atomic_store_explicit(&last_io_frames, frames, memory_order_relaxed);
+@@ -408,6 +420,7 @@ static void *manager_main(void *arg)
+ {
+     uint64_t last_active = 0, next_start = 0, fallback_last = 0, gap_start = 0, started_at = 0;
+     BOOL fallback = FALSE, logged_fail = FALSE;
++    int test_step = 0;
+     static float scratch[4800 * 2];
+ 
+     pthread_setname_np("winios-audio-manager");
+@@ -458,11 +471,25 @@ static void *manager_main(void *arg)
+             next_start = 0;
+         }
+ 
++        if (test_mode == 2 && output_running && test_step == 0 && now - started_at > 500000000ull)
++        {
++            test_step = 1;
++            audio_event(AUDIO_EVENT_INTERRUPTED, "simulated (WINIOS_AUDIO_TEST=interrupt)");
++            continue;
++        }
++        if (test_mode == 2 && test_step == 1 && now - started_at > 1200000000ull)
++        {
++            test_step = 2;
++            audio_event(AUDIO_EVENT_RESUMED, "simulated");
++            continue;
++        }
++
+         if (want && !output_running && !intr && now >= next_start)
+         {
+             int err = -1;
+-            if (output_opened || !(err = output_open())) output_opened = TRUE;
+-            if (output_opened) err = output_start();
++            if (test_mode == 1) err = -100;
++            else if (output_opened || !(err = output_open())) output_opened = TRUE;
++            if (output_opened && test_mode != 1) err = output_start();
+             if (!err)
+             {
+                 output_running = TRUE;
+@@ -513,7 +540,7 @@ static void *manager_main(void *arg)
+             if (frames)
+             {
+                 os_unfair_lock_lock(&render_lock);
+-                render_locked(scratch, frames);
++                render_locked(scratch, frames, FALSE);
+                 os_unfair_lock_unlock(&render_lock);
+             }
+         }
+@@ -550,9 +577,13 @@ static void report_stream(struct ios_stream *s, const char *why)
+     char meter[256];
+     struct mix_meter m;
+     UINT32 underruns, misses;
++    UINT64 unheard;
++    char extra[64] = "";
+ 
+     os_unfair_lock_lock(&s->lock);
+     m = s->meter;
++    unheard = s->unheard_frames;
++    s->unheard_frames = 0;
+     underruns = s->underruns;
+     misses = s->lock_misses;
+     s->total_frames += m.frames;
+@@ -562,17 +593,18 @@ static void report_stream(struct ios_stream *s, const char *why)
+     s->lock_misses = 0;
+     os_unfair_lock_unlock(&s->lock);
+ 
+-    if (!m.frames) return;
++    if (!m.frames && !unheard) return;
++    if (unheard) snprintf(extra, sizeof(extra), ", %llu frames without output", (unsigned long long)unheard);
+     if (stream_lines++ >= MAX_STREAM_LINES)
+     {
+         if (stream_lines == MAX_STREAM_LINES + 1) audio_log("(no more stream lines; totals at exit)");
+         return;
+     }
+     mix_meter_format(&m, MIX_RATE, meter, sizeof(meter));
+-    audio_log("stream %u: %u Hz %u ch %s%s, %s, %u underruns, io buffer %u frames, %u skipped callbacks (%s)",
++    audio_log("stream %u: %u Hz %u ch %s%s, %s, %u underruns, io buffer %u frames, %u skipped callbacks%s (%s)",
+               s->id, s->mfmt.rate, s->mfmt.channels, mix_sample_name(s->mfmt.sample),
+               s->resample ? " -> 48000 Hz" : "", meter, underruns,
+-              atomic_load(&last_io_frames), misses, why);
++              atomic_load(&last_io_frames), misses, extra, why);
+ }
+ 
+ static void report_summary(const char *why)
+@@ -594,10 +626,10 @@ static void report_summary(const char *why)
+     mix_meter_format(&out_meter, MIX_RATE, meter, sizeof(meter));
+     os_unfair_lock_unlock(&render_lock);
+     audio_log("output at %s: %u streams made, %u open; mix %s; %llu clipped samples; %llu callbacks, "
+-              "io buffer %u frames; %u gaps without output (%.2f s), %u failed starts%s",
++              "io buffer %u frames; %u gaps without output (%.2f s, %llu frames), %u failed starts%s",
+               why, next_stream_id - 1, n, meter, (unsigned long long)out_clipped,
+               (unsigned long long)out_callbacks, atomic_load(&last_io_frames), gaps,
+-              gap_ns_total / 1e9, start_failures, audio_settings.mute ? "; muted (WINIOS_AUDIO_MUTE)" : "");
++              gap_ns_total / 1e9, (unsigned long long)out_unheard_frames, start_failures, audio_settings.mute ? "; muted (WINIOS_AUDIO_MUTE)" : "");
+ }
+ 
+ static void at_exit(void)
+-- 
+2.54.0 (Apple Git-157)
+

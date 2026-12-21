@@ -7,11 +7,11 @@
 | .NET (Wine Mono) | **passes on the phone**, merged (`docs/m4/device-results.md`) |
 | Graphics (Vulkan, MoltenVK, Direct3D 9/11 through wined3d) | **passes on the phone**, merged |
 | Input (hub, touch controls, Input Builder, keyboards, mouse, XInput) | **passes on the phone** with scripted input, merged; real devices and fingers not tested yet |
-| Audio | agent still working (`docs/m4/audio.md`) |
+| Sound (iOS port of winecoreaudio.drv) | **passes on the phone** (WASAPI, waveOut, DirectSound, XAudio2; interruption), merged |
 | 32-bit (WoW64) | runs a 32-bit hello on the Mac test bed; phone test next (`docs/m4/wow64.md` section 5) |
 
-`winios/apps` in `vendor/wine` now contains the three merged workstreams (patches `0011` to
-`0021`); `scripts/stage-all.sh --x64 --apps --dotnet` stages everything. The app must be built
+`winios/apps` in `vendor/wine` now contains the four merged workstreams (patches `0011` to
+`0025`); `scripts/stage-all.sh --x64 --apps --dotnet` stages everything. The app must be built
 with MoltenVK present (`scripts/bootstrap-moltenvk.sh`) to show Direct3D/Vulkan output.
 
 ## START HERE (history): M4 was started and paused (2026-12-21 18:20)

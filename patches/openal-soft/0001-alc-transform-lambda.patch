@@ -1,0 +1,14 @@
+# OpenAL Soft 1.25.2 with llvm-mingw 23 (libc++): views::transform(&unique_ptr::operator*) does not
+# compile (overloaded member); a lambda does the same. Applied by scripts/bootstrap-openal-soft.sh.
+--- a/alc/alc.cpp
++++ b/alc/alc.cpp
+@@ -1781,7 +1781,8 @@
+          * configuration in aluInitEffectPanning.
+          */
+         std::ranges::for_each(context->mEffectSlotClusters
+-            | std::views::transform(&ContextBase::EffectSlotCluster::operator*)
++            | std::views::transform([](ContextBase::EffectSlotCluster const &cluster) -> auto&
++                { return *cluster; })
+             | std::views::join, [](EffectSlotBase &slot)
+         {
+             slot.mWetBuffer.clear();

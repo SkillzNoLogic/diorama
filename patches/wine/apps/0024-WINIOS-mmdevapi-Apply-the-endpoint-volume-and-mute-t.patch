@@ -1,0 +1,170 @@
+From 5d57cd9ab7e26b083f9d017032f16ae2a47cd79b Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 18:53:53 +1100
+Subject: [PATCH 24/25] WINIOS: mmdevapi: Apply the endpoint volume and mute to
+ every render stream.
+
+IAudioEndpointVolume was a stub (level stored per object, no effect). On
+WiniOS there is one render endpoint: keep its level and mute process-wide
+and pass them to the driver with the session volumes in set_stream_volumes().
+---
+ dlls/mmdevapi/audiovolume.c      | 30 ++++++++++++++++++++++++++++++
+ dlls/mmdevapi/client.c           |  4 ++++
+ dlls/mmdevapi/mmdevapi_private.h |  7 +++++++
+ dlls/mmdevapi/session.c          | 19 +++++++++++++++++++
+ 4 files changed, 60 insertions(+)
+
+diff --git a/dlls/mmdevapi/audiovolume.c b/dlls/mmdevapi/audiovolume.c
+index 61efcc8..6136f30 100644
+--- a/dlls/mmdevapi/audiovolume.c
++++ b/dlls/mmdevapi/audiovolume.c
+@@ -19,6 +19,7 @@
+ #define COBJMACROS
+ 
+ #include <stdarg.h>
++#include <math.h>
+ 
+ #include "windef.h"
+ #include "winbase.h"
+@@ -129,6 +130,9 @@ static HRESULT WINAPI AEV_SetMasterVolumeLevel(IAudioEndpointVolumeEx *iface, fl
+         return E_INVALIDARG;
+ 
+     This->master_vol = leveldb;
++#ifdef __WINIOS__
++    set_endpoint_volume(leveldb <= -100.f ? 0.0f : powf(10.0f, leveldb / 20.0f), endpoint_mute);
++#endif
+ 
+     return S_OK;
+ }
+@@ -136,8 +140,15 @@ static HRESULT WINAPI AEV_SetMasterVolumeLevel(IAudioEndpointVolumeEx *iface, fl
+ static HRESULT WINAPI AEV_SetMasterVolumeLevelScalar(IAudioEndpointVolumeEx *iface, float level, const GUID *ctx)
+ {
+     TRACE("(%p)->(%f,%s)\n", iface, level, debugstr_guid(ctx));
++#ifdef __WINIOS__
++    if (level < 0.f || level > 1.f)
++        return E_INVALIDARG;
++    set_endpoint_volume(level, endpoint_mute);
++    return S_OK;
++#else
+     FIXME("stub\n");
+     return E_NOTIMPL;
++#endif
+ }
+ 
+ static HRESULT WINAPI AEV_GetMasterVolumeLevel(IAudioEndpointVolumeEx *iface, float *leveldb)
+@@ -149,7 +160,12 @@ static HRESULT WINAPI AEV_GetMasterVolumeLevel(IAudioEndpointVolumeEx *iface, fl
+     if (!leveldb)
+         return E_POINTER;
+ 
++#ifdef __WINIOS__
++    *leveldb = endpoint_volume <= 0.00001f ? -100.f : 20.0f * log10f(endpoint_volume);
++    (void)This;
++#else
+     *leveldb = This->master_vol;
++#endif
+ 
+     return S_OK;
+ }
+@@ -159,8 +175,12 @@ static HRESULT WINAPI AEV_GetMasterVolumeLevelScalar(IAudioEndpointVolumeEx *ifa
+     TRACE("(%p)->(%p)\n", iface, level);
+     if (!level)
+         return E_POINTER;
++#ifdef __WINIOS__
++    *level = endpoint_volume;
++#else
+     FIXME("stub\n");
+     *level = 1.0;
++#endif
+     return S_OK;
+ }
+ 
+@@ -203,7 +223,12 @@ static HRESULT WINAPI AEV_SetMute(IAudioEndpointVolumeEx *iface, BOOL mute, cons
+ 
+     TRACE("(%p)->(%u,%s)\n", iface, mute, debugstr_guid(ctx));
+ 
++#ifdef __WINIOS__
++    ret = !endpoint_mute == !mute ? S_FALSE : S_OK;
++    set_endpoint_volume(endpoint_volume, mute);
++#else
+     ret = This->mute == mute ? S_FALSE : S_OK;
++#endif
+ 
+     This->mute = mute;
+ 
+@@ -219,7 +244,12 @@ static HRESULT WINAPI AEV_GetMute(IAudioEndpointVolumeEx *iface, BOOL *mute)
+     if (!mute)
+         return E_POINTER;
+ 
++#ifdef __WINIOS__
++    *mute = endpoint_mute;
++    (void)This;
++#else
+     *mute = This->mute;
++#endif
+ 
+     return S_OK;
+ }
+diff --git a/dlls/mmdevapi/client.c b/dlls/mmdevapi/client.c
+index e22dae1..5da0553 100644
+--- a/dlls/mmdevapi/client.c
++++ b/dlls/mmdevapi/client.c
+@@ -48,6 +48,10 @@ void set_stream_volumes(struct audio_client *This)
+ 
+     params.stream          = This->stream;
+     params.master_volume   = (This->session->mute ? 0.0f : This->session->master_vol);
++#ifdef __WINIOS__
++    if (This->dataflow == eRender)
++        params.master_volume *= endpoint_mute ? 0.0f : endpoint_volume;
++#endif
+     params.volumes         = This->vols;
+     params.session_volumes = This->session->channel_vols;
+ 
+diff --git a/dlls/mmdevapi/mmdevapi_private.h b/dlls/mmdevapi/mmdevapi_private.h
+index b475d81..03cc6fa 100644
+--- a/dlls/mmdevapi/mmdevapi_private.h
++++ b/dlls/mmdevapi/mmdevapi_private.h
+@@ -138,4 +138,11 @@ extern HRESULT get_audio_sessions(IMMDevice *device, GUID **ret, int *ret_count)
+ extern struct audio_session_wrapper *session_wrapper_create(struct audio_client *client);
+ 
+ extern void sessions_lock(void);
++#ifdef __WINIOS__
++/* WiniOS: one render endpoint; its IAudioEndpointVolume level and mute scale every stream
++ * (applied by the driver together with the session volumes, see set_stream_volumes()) */
++extern float endpoint_volume;
++extern BOOL endpoint_mute;
++extern void set_endpoint_volume(float level, BOOL mute);
++#endif
+ extern void sessions_unlock(void);
+diff --git a/dlls/mmdevapi/session.c b/dlls/mmdevapi/session.c
+index fe2bf1d..460e5e3 100644
+--- a/dlls/mmdevapi/session.c
++++ b/dlls/mmdevapi/session.c
+@@ -727,6 +727,25 @@ struct audio_session_wrapper *session_wrapper_create(struct audio_client *client
+ 
+ /* If channels == 0, then this will return or create a session with
+  * matching dataflow and GUID. Otherwise, channels must also match. */
++#ifdef __WINIOS__
++float endpoint_volume = 1.0f;
++BOOL endpoint_mute;
++
++void set_endpoint_volume(float level, BOOL mute)
++{
++    struct audio_session *session;
++    struct audio_client *client;
++
++    sessions_lock();
++    endpoint_volume = level;
++    endpoint_mute = mute;
++    LIST_FOR_EACH_ENTRY(session, &sessions, struct audio_session, entry)
++        LIST_FOR_EACH_ENTRY(client, &session->clients, struct audio_client, entry)
++            set_stream_volumes(client);
++    sessions_unlock();
++}
++#endif
++
+ HRESULT get_audio_session(const GUID *guid, IMMDevice *device, UINT channels,
+                           struct audio_session **out)
+ {
+-- 
+2.54.0 (Apple Git-157)
+

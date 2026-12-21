@@ -1,0 +1,2559 @@
+From b5fac6f50da462f161bc729fa0bbec48029a7e29 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 18:46:21 +1100
+Subject: [PATCH 22/25] WINIOS: winecoreaudio.drv: Port to iOS (RemoteIO,
+ AVAudioSession, software mixer).
+
+One render endpoint, one RemoteIO unit for the process, every WASAPI stream
+converted, resampled, measured and mixed in the driver; a manager thread
+starts and stops the output, handles interruptions, route changes, media
+services resets and background/foreground, and clocks the streams while
+there is no output. No capture endpoint, no MIDI devices, no WoW64 thunks.
+The macOS driver (coreaudio.c, coremidi.c) is unchanged and compiles to
+nothing on iOS. See docs/m4/audio.md in the WiniOS repository.
+---
+ configure                           |   10 +-
+ configure.ac                        |   10 +-
+ dlls/winecoreaudio.drv/Makefile.in  |    5 +-
+ dlls/winecoreaudio.drv/coreaudio.c  |    5 +
+ dlls/winecoreaudio.drv/coremidi.c   |    5 +
+ dlls/winecoreaudio.drv/ios_audio.c  | 1408 +++++++++++++++++++++++++++
+ dlls/winecoreaudio.drv/ios_audio.h  |   88 ++
+ dlls/winecoreaudio.drv/ios_mixer.c  |  406 ++++++++
+ dlls/winecoreaudio.drv/ios_mixer.h  |  127 +++
+ dlls/winecoreaudio.drv/ios_output.m |  356 +++++++
+ 10 files changed, 2415 insertions(+), 5 deletions(-)
+ create mode 100644 dlls/winecoreaudio.drv/ios_audio.c
+ create mode 100644 dlls/winecoreaudio.drv/ios_audio.h
+ create mode 100644 dlls/winecoreaudio.drv/ios_mixer.c
+ create mode 100644 dlls/winecoreaudio.drv/ios_mixer.h
+ create mode 100644 dlls/winecoreaudio.drv/ios_output.m
+
+diff --git a/configure b/configure
+index 419393c..2f64957 100755
+--- a/configure
++++ b/configure
+@@ -12441,7 +12441,7 @@ case $host_os in
+         enable_winemac_drv=${enable_winemac_drv:-no}
+         enable_wineuikit_drv=${enable_wineuikit_drv:-yes}
+         enable_server=${enable_server:-no}
+-        with_coreaudio=${with_coreaudio:-no}
++                with_coreaudio=${with_coreaudio:-yes}
+         wine_use_preloader=no
+         WINELOADER_PROGRAMS=""
+         CORETEXT_LIBS="-framework CoreText -framework CoreGraphics -framework CoreFoundation"
+@@ -12623,8 +12623,14 @@ fi
+ 
+     if test "x$with_coreaudio" != "xno";
+     then
+-        COREAUDIO_LIBS="-framework CoreFoundation -framework CoreAudio -framework AudioUnit -framework AudioToolbox -framework CoreMIDI"
++        if test "x$enable_winios" = xyes
++        then
++            COREAUDIO_LIBS="-framework Foundation -framework AVFAudio -framework AudioToolbox -framework CoreFoundation"
++
++        else
++            COREAUDIO_LIBS="-framework CoreFoundation -framework CoreAudio -framework AudioUnit -framework AudioToolbox -framework CoreMIDI"
+ 
++        fi
+         enable_winecoreaudio_drv=${enable_winecoreaudio_drv:-yes}
+     fi
+     if test "$ac_cv_header_OpenCL_opencl_h" = "yes"
+diff --git a/configure.ac b/configure.ac
+index 398192a..242fa89 100644
+--- a/configure.ac
++++ b/configure.ac
+@@ -1005,7 +1005,8 @@ case $host_os in
+         enable_winemac_drv=${enable_winemac_drv:-no}
+         enable_wineuikit_drv=${enable_wineuikit_drv:-yes}
+         enable_server=${enable_server:-no}
+-        with_coreaudio=${with_coreaudio:-no}
++        dnl winecoreaudio.drv has an iOS port (RemoteIO + AVAudioSession, docs/m4/audio.md)
++        with_coreaudio=${with_coreaudio:-yes}
+         wine_use_preloader=no
+         WINELOADER_PROGRAMS=""
+         CORETEXT_LIBS="-framework CoreText -framework CoreGraphics -framework CoreFoundation"
+@@ -1051,7 +1052,12 @@ case $host_os in
+ 
+     if test "x$with_coreaudio" != "xno";
+     then
+-        AC_SUBST(COREAUDIO_LIBS,"-framework CoreFoundation -framework CoreAudio -framework AudioUnit -framework AudioToolbox -framework CoreMIDI")
++        if test "x$enable_winios" = xyes
++        then
++            AC_SUBST(COREAUDIO_LIBS,"-framework Foundation -framework AVFAudio -framework AudioToolbox -framework CoreFoundation")
++        else
++            AC_SUBST(COREAUDIO_LIBS,"-framework CoreFoundation -framework CoreAudio -framework AudioUnit -framework AudioToolbox -framework CoreMIDI")
++        fi
+         enable_winecoreaudio_drv=${enable_winecoreaudio_drv:-yes}
+     fi
+     if test "$ac_cv_header_OpenCL_opencl_h" = "yes"
+diff --git a/dlls/winecoreaudio.drv/Makefile.in b/dlls/winecoreaudio.drv/Makefile.in
+index e8ee5ed..8eb51de 100644
+--- a/dlls/winecoreaudio.drv/Makefile.in
++++ b/dlls/winecoreaudio.drv/Makefile.in
+@@ -3,4 +3,7 @@ UNIX_LIBS = $(COREAUDIO_LIBS)
+ 
+ SOURCES = \
+ 	coreaudio.c \
+-	coremidi.c
++	coremidi.c \
++	ios_audio.c \
++	ios_mixer.c \
++	ios_output.m
+diff --git a/dlls/winecoreaudio.drv/coreaudio.c b/dlls/winecoreaudio.drv/coreaudio.c
+index 163faff..9c4d13f 100644
+--- a/dlls/winecoreaudio.drv/coreaudio.c
++++ b/dlls/winecoreaudio.drv/coreaudio.c
+@@ -24,6 +24,9 @@
+ 
+ #include "config.h"
+ 
++#include "ios_audio.h"   /* WINIOS_AUDIO: ios_audio.c replaces this file */
++#ifndef WINIOS_AUDIO
++
+ #define LoadResource __carbon_LoadResource
+ #define CompareString __carbon_CompareString
+ #define GetCurrentThread __carbon_GetCurrentThread
+@@ -2682,3 +2685,5 @@ const unixlib_entry_t __wine_unix_call_wow64_funcs[] =
+ C_ASSERT(ARRAYSIZE(__wine_unix_call_wow64_funcs) == funcs_count);
+ 
+ #endif /* _WIN64 */
++
++#endif /* WINIOS_AUDIO */
+diff --git a/dlls/winecoreaudio.drv/coremidi.c b/dlls/winecoreaudio.drv/coremidi.c
+index 98d1ace..2153693 100644
+--- a/dlls/winecoreaudio.drv/coremidi.c
++++ b/dlls/winecoreaudio.drv/coremidi.c
+@@ -27,6 +27,9 @@
+ 
+ #include "config.h"
+ 
++#include "ios_audio.h"   /* WINIOS_AUDIO: ios_audio.c replaces this file */
++#ifndef WINIOS_AUDIO
++
+ #define ULONG __carbon_ULONG
+ #define E_INVALIDARG __carbon_E_INVALIDARG
+ #define E_OUTOFMEMORY __carbon_E_OUTOFMEMORY
+@@ -1629,3 +1632,5 @@ NTSTATUS unix_wow64_midi_notify_wait(void *args)
+ }
+ 
+ #endif /* _WIN64 */
++
++#endif /* WINIOS_AUDIO */
+diff --git a/dlls/winecoreaudio.drv/ios_audio.c b/dlls/winecoreaudio.drv/ios_audio.c
+new file mode 100644
+index 0000000..443b861
+--- /dev/null
++++ b/dlls/winecoreaudio.drv/ios_audio.c
+@@ -0,0 +1,1408 @@
++/*
++ * WiniOS audio: the Unix library of winecoreaudio.drv on iOS.
++ *
++ * One render endpoint. Every WASAPI stream keeps a ring buffer in its own format (as the
++ * upstream macOS driver does); one output unit for the whole process pulls the mix through
++ * audio_render(): each playing stream is converted to float stereo with its volumes,
++ * resampled to 48 kHz when its rate differs, measured and summed. A manager thread starts
++ * the output when the first stream plays, stops it a few seconds after the last one stopped,
++ * restarts it after interruptions, and keeps the streams' clocks running at real-time pace
++ * while there is no output (interrupted, in the background, unit failed), so a Windows
++ * program sees a gap in the sound, never a stalled device.
++ *
++ * Not here: capture (no microphone endpoint), MIDI (no devices), 32-bit (WoW64) thunks.
++ *
++ * Copyright 2011 Andrew Eikum for CodeWeavers (stream buffer logic, from coreaudio.c)
++ * Copyright 2021 Huw Davies
++ * Copyright 2026 WiniOS
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++#if 0
++#pragma makedep unix
++#endif
++
++#include "config.h"
++
++#include "ios_audio.h"
++
++#ifdef WINIOS_AUDIO
++
++#include <stdarg.h>
++#include <errno.h>
++#include <pthread.h>
++#include <stdio.h>
++#include <stdlib.h>
++#include <string.h>
++#include <time.h>
++#include <unistd.h>
++#include <os/lock.h>
++#include <stdatomic.h>
++
++#include "ntstatus.h"
++#define WIN32_NO_STATUS
++#include "windef.h"
++#include "winbase.h"
++#include "winnls.h"
++#include "winreg.h"
++#include "winternl.h"
++#include "mmsystem.h"
++#include "mmddk.h"
++#include "mmdeviceapi.h"
++#include "initguid.h"
++#include "audioclient.h"
++#include "wine/debug.h"
++#include "wine/unixlib.h"
++
++#include "unixlib.h"
++#include "ios_mixer.h"
++
++WINE_DEFAULT_DEBUG_CHANNEL(coreaudio);
++
++#define DEVICE_ID     "winios-output"
++#define CHUNK_FRAMES  512           /* the mixer works in pieces of at most this many frames */
++#define SRC_FRAMES    (CHUNK_FRAMES * 16 + 8)   /* input of one piece: rates up to 16x the mix */
++#define IDLE_STOP_NS  (3000000000ull)   /* output stops this long after the last stream stopped */
++#define STALL_NS      (250000000ull)    /* no render callback for this long: the output is not running */
++#define RESTART_NS    (1000000000ull)   /* minimum time between start attempts */
++#define MAX_STREAM_LINES 200
++
++struct audio_settings audio_settings;
++
++struct ios_stream
++{
++    os_unfair_lock lock;
++    struct ios_stream *next;
++    unsigned int id;
++
++    EDataFlow flow;
++    DWORD flags;
++    AUDCLNT_SHAREMODE share;
++    HANDLE event;
++    HANDLE timer_thread;
++    BOOL playing, please_quit;
++
++    REFERENCE_TIME period;
++    UINT32 period_frames;
++    UINT32 bufsize_frames, lcl_offs_frames, held_frames, wri_offs_frames, tmp_buffer_frames;
++    UINT64 written_frames;
++    INT32 getbuf_last;
++    WAVEFORMATEX *fmt;
++    BYTE *local_buffer, *tmp_buffer;
++
++    /* mixer state, under 'lock' */
++    struct mix_format mfmt;
++    struct mix_matrix matrix;
++    struct mix_resampler rs;
++    float rate;                 /* the stream's rate, IAudioClockAdjustment may change it */
++    BOOL resample;
++    BOOL fed, starving;
++    UINT32 underruns, total_underruns;
++    UINT32 lock_misses;
++    struct mix_meter meter;     /* since the last report */
++    UINT64 total_frames;
++};
++
++static os_unfair_lock streams_lock = OS_UNFAIR_LOCK_INIT;
++static struct ios_stream *stream_list;
++static unsigned int stream_count, next_stream_id = 1;
++static _Atomic int playing_count;
++
++/* render state: the render callback or the manager's stand-in clock, one at a time */
++static os_unfair_lock render_lock = OS_UNFAIR_LOCK_INIT;
++static float render_conv[CHUNK_FRAMES * 2];
++static float render_src[SRC_FRAMES * 2];
++static struct mix_meter out_meter;      /* the mix, only while some stream plays */
++static uint64_t out_clipped, out_callbacks, out_quiet_frames;
++static _Atomic uint64_t last_render_ns;
++static _Atomic unsigned int last_io_frames;
++
++/* manager */
++static pthread_mutex_t mgr_mutex = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t mgr_cond = PTHREAD_COND_INITIALIZER;
++static pthread_t mgr_thread;
++static BOOL mgr_started;
++static BOOL output_running, output_opened, interrupted, in_background, reset_pending, restart_now;
++static uint64_t interrupted_at;   /* an interruption whose end never came is ignored after 5 s */
++static uint64_t gap_ns_total;           /* time streams were clocked without output */
++static unsigned int gaps, start_failures;
++static unsigned int stream_lines;
++static _Atomic int summary_done;
++
++/* MIDI: no devices */
++static pthread_mutex_t midi_mutex = PTHREAD_MUTEX_INITIALIZER;
++static pthread_cond_t midi_cond = PTHREAD_COND_INITIALIZER;
++static BOOL midi_quit;
++
++static ULONG_PTR zero_bits = 0;
++
++static uint64_t now_ns(void)
++{
++    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
++}
++
++void audio_log(const char *fmt, ...)
++{
++    char buf[1024];
++    int len;
++    va_list ap;
++
++    memcpy(buf, "audio: ", 7);
++    va_start(ap, fmt);
++    len = vsnprintf(buf + 7, sizeof(buf) - 8, fmt, ap);
++    va_end(ap);
++    if (len < 0) return;
++    len += 7;
++    if (len > (int)sizeof(buf) - 2) len = sizeof(buf) - 2;
++    buf[len++] = '\n';
++    write(2, buf, len);
++}
++
++static void read_settings(void)
++{
++    const char *v;
++
++    audio_settings.io_frames = 256;
++    audio_settings.hw_rate = MIX_RATE;
++    if ((v = getenv("WINIOS_AUDIO_CATEGORY")))
++    {
++        if (!strcmp(v, "ambient")) audio_settings.category = 1;
++        else if (!strcmp(v, "solo")) audio_settings.category = 2;
++    }
++    if ((v = getenv("WINIOS_AUDIO_MIX"))) audio_settings.mix_with_others = atoi(v) != 0;
++    if ((v = getenv("WINIOS_AUDIO_MUTE"))) audio_settings.mute = atoi(v) != 0;
++    if ((v = getenv("WINIOS_AUDIO_IOFRAMES")) && atoi(v) >= 32 && atoi(v) <= 4096)
++        audio_settings.io_frames = atoi(v);
++    if ((v = getenv("WINIOS_AUDIO_RATE")) && atoi(v) >= 8000 && atoi(v) <= 192000)
++        audio_settings.hw_rate = atoi(v);
++}
++
++static struct ios_stream *handle_get_stream(stream_handle h)
++{
++    return (struct ios_stream *)(UINT_PTR)h;
++}
++
++static int muldiv(int a, int b, int c)
++{
++    LONGLONG ret;
++
++    if (!c) return -1;
++    ret = ((LONGLONG)a * b + c / 2) / c;
++    if (ret > 2147483647 || ret < -2147483647) return -1;
++    return ret;
++}
++
++static WAVEFORMATEX *clone_format(const WAVEFORMATEX *fmt)
++{
++    WAVEFORMATEX *ret;
++    size_t size;
++
++    if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE)
++        size = sizeof(WAVEFORMATEXTENSIBLE);
++    else
++        size = sizeof(WAVEFORMATEX);
++
++    if (!(ret = malloc(size))) return NULL;
++    memcpy(ret, fmt, size);
++    ret->cbSize = size - sizeof(WAVEFORMATEX);
++    return ret;
++}
++
++static BOOL format_to_mix(const WAVEFORMATEX *fmt, struct mix_format *mf)
++{
++    const WAVEFORMATEXTENSIBLE *ext = (const WAVEFORMATEXTENSIBLE *)fmt;
++    BOOL is_ext = fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && fmt->cbSize >= 22;
++    unsigned int valid = is_ext ? ext->Samples.wValidBitsPerSample : 0;
++
++    if (fmt->wFormatTag == WAVE_FORMAT_EXTENSIBLE && !is_ext) return FALSE;
++    mf->sample = mix_sample_from_wave(fmt->wFormatTag,
++                                      is_ext && IsEqualGUID(&ext->SubFormat, &KSDATAFORMAT_SUBTYPE_PCM),
++                                      is_ext && IsEqualGUID(&ext->SubFormat, &KSDATAFORMAT_SUBTYPE_IEEE_FLOAT),
++                                      fmt->wBitsPerSample, valid);
++    mf->channels = fmt->nChannels;
++    mf->block_align = fmt->nBlockAlign;
++    mf->rate = fmt->nSamplesPerSec;
++    mf->channel_mask = is_ext ? ext->dwChannelMask : 0;
++    if (mf->sample == MIX_SAMPLE_INVALID) return FALSE;
++    if (!mf->channels || mf->rate < 1000 || mf->rate > 768000) return FALSE;
++    if (mf->block_align != mf->channels * (fmt->wBitsPerSample / 8)) return FALSE;
++    return TRUE;
++}
++
++static void silence_buffer(struct ios_stream *stream, BYTE *buffer, UINT32 frames)
++{
++    mix_silence(&stream->mfmt, buffer, frames);
++}
++
++/* ---- the mixer ----------------------------------------------------------------------- */
++
++/* Convert 'frames' frames from the stream's ring at lcl_offs into dst; advance the ring. */
++static void take_from_ring(struct ios_stream *s, float *dst, UINT32 frames)
++{
++    UINT32 chunk = min(frames, s->bufsize_frames - s->lcl_offs_frames);
++    UINT32 ba = s->fmt->nBlockAlign;
++
++    mix_to_stereo(&s->mfmt, &s->matrix, s->local_buffer + s->lcl_offs_frames * ba, chunk, dst);
++    if (frames > chunk)
++        mix_to_stereo(&s->mfmt, &s->matrix, s->local_buffer, frames - chunk, dst + 2 * chunk);
++    s->lcl_offs_frames = (s->lcl_offs_frames + frames) % s->bufsize_frames;
++    s->held_frames -= frames;
++}
++
++static BOOL lock_stream_rt(struct ios_stream *s)
++{
++    int i;
++    /* never block the real-time thread on a Wine thread: spin a little, then skip */
++    for (i = 0; i < 200; i++)
++        if (os_unfair_lock_trylock(&s->lock)) return TRUE;
++    return FALSE;
++}
++
++/* Returns TRUE when the stream is playing. */
++static BOOL stream_mix(struct ios_stream *s, float *out, UINT32 n)
++{
++    UINT32 got = 0;
++
++    if (!lock_stream_rt(s))
++    {
++        s->lock_misses++;   /* racy counter, only for the log */
++        return FALSE;
++    }
++    if (!s->playing || s->flow != eRender)
++    {
++        os_unfair_lock_unlock(&s->lock);
++        return FALSE;
++    }
++
++    if (!s->resample)
++    {
++        got = min(n, s->held_frames);
++        if (got) take_from_ring(s, render_conv, got);
++    }
++    else
++    {
++        uint64_t max_out = mix_resampler_output_for(&s->rs, s->held_frames);
++        uint64_t max_src = mix_resampler_output_for(&s->rs, SRC_FRAMES - 4);
++        UINT32 in;
++
++        got = min(n, max_out);
++        if (got > max_src) got = max_src;
++        in = mix_resampler_input_for(&s->rs, got);
++        if (in) take_from_ring(s, render_src, in);
++        mix_resampler_run(&s->rs, render_src, in, render_conv, got);
++    }
++
++    if (got)
++    {
++        if (s->starving)
++        {
++            s->underruns++;
++            s->starving = FALSE;
++        }
++        s->fed = TRUE;
++        mix_meter_add(&s->meter, render_conv, got);
++        mix_accumulate(out, render_conv, got);
++    }
++    if (got < n && s->fed) s->starving = TRUE;
++
++    os_unfair_lock_unlock(&s->lock);
++    return TRUE;
++}
++
++static void render_locked(float *out, unsigned int frames)
++{
++    while (frames)
++    {
++        UINT32 n = min(frames, CHUNK_FRAMES);
++        struct ios_stream *s;
++        BOOL active = FALSE;
++
++        memset(out, 0, n * 2 * sizeof(float));
++        os_unfair_lock_lock(&streams_lock);
++        for (s = stream_list; s; s = s->next)
++            if (stream_mix(s, out, n)) active = TRUE;
++        os_unfair_lock_unlock(&streams_lock);
++
++        out_clipped += mix_clamp(out, n);
++        if (active) mix_meter_add(&out_meter, out, n);
++        else out_quiet_frames += n;
++        if (audio_settings.mute) memset(out, 0, n * 2 * sizeof(float));
++
++        out += 2 * n;
++        frames -= n;
++    }
++}
++
++void audio_render(float *out, unsigned int frames)
++{
++    os_unfair_lock_lock(&render_lock);
++    render_locked(out, frames);
++    out_callbacks++;
++    os_unfair_lock_unlock(&render_lock);
++    atomic_store_explicit(&last_io_frames, frames, memory_order_relaxed);
++    atomic_store_explicit(&last_render_ns, now_ns(), memory_order_release);
++}
++
++/* ---- manager thread ------------------------------------------------------------------ */
++
++static void mgr_signal(void)
++{
++    pthread_mutex_lock(&mgr_mutex);
++    pthread_cond_signal(&mgr_cond);
++    pthread_mutex_unlock(&mgr_mutex);
++}
++
++void audio_event(enum audio_event ev, const char *detail)
++{
++    pthread_mutex_lock(&mgr_mutex);
++    switch (ev)
++    {
++    case AUDIO_EVENT_INTERRUPTED:
++        if (!interrupted)
++            audio_log("session interrupted%s%s", detail ? ": " : "", detail ? detail : "");
++        interrupted = TRUE;
++        interrupted_at = now_ns();
++        break;
++    case AUDIO_EVENT_RESUMED:
++        if (interrupted)
++            audio_log("interruption ended%s%s", detail ? ": " : "", detail ? detail : "");
++        interrupted = FALSE;
++        restart_now = TRUE;
++        break;
++    case AUDIO_EVENT_ROUTE_CHANGED:
++        audio_log("route changed: %s", detail ? detail : "");
++        break;
++    case AUDIO_EVENT_RESET:
++        reset_pending = TRUE;
++        restart_now = TRUE;
++        audio_log("media services were reset");
++        break;
++    case AUDIO_EVENT_BACKGROUND:
++        in_background = TRUE;
++        audio_log("app in the background");
++        break;
++    case AUDIO_EVENT_FOREGROUND:
++        in_background = FALSE;
++        interrupted = FALSE;
++        restart_now = TRUE;
++        audio_log("app in the foreground");
++        break;
++    }
++    pthread_cond_signal(&mgr_cond);
++    pthread_mutex_unlock(&mgr_mutex);
++}
++
++static void *manager_main(void *arg)
++{
++    uint64_t last_active = 0, next_start = 0, fallback_last = 0, gap_start = 0, started_at = 0;
++    BOOL fallback = FALSE, logged_fail = FALSE;
++    static float scratch[4800 * 2];
++
++    pthread_setname_np("winios-audio-manager");
++    for (;;)
++    {
++        struct timespec ts;
++        uint64_t now, cb, cb_age;
++        BOOL playing, want, reset, kick, intr;
++        char desc[512];
++
++        clock_gettime(CLOCK_REALTIME, &ts);
++        ts.tv_nsec += 10000000;
++        if (ts.tv_nsec >= 1000000000) { ts.tv_sec++; ts.tv_nsec -= 1000000000; }
++        pthread_mutex_lock(&mgr_mutex);
++        pthread_cond_timedwait(&mgr_cond, &mgr_mutex, &ts);
++        reset = reset_pending; reset_pending = FALSE;
++        kick = restart_now; restart_now = FALSE;
++        now = now_ns();
++        intr = interrupted && now - interrupted_at < 5000000000ull;
++        pthread_mutex_unlock(&mgr_mutex);
++
++        playing = atomic_load(&playing_count) > 0;
++        if (playing) last_active = now;
++        want = playing || (output_running && now - last_active < IDLE_STOP_NS);
++        cb = atomic_load_explicit(&last_render_ns, memory_order_acquire);
++        if (cb < started_at) cb = started_at;
++        cb_age = cb && now > cb ? now - cb : cb ? 0 : ~0ull;
++
++        if (reset && output_opened)
++        {
++            output_close();
++            output_opened = output_running = FALSE;
++        }
++        if (intr && output_running)
++        {
++            /* the system stopped the unit; keep our state in step */
++            output_stop();
++            output_running = FALSE;
++        }
++        if (kick) next_start = 0;
++
++        /* a running unit whose callbacks stopped coming (suspended, route trouble): restart */
++        if (output_running && playing && cb_age > 4 * STALL_NS && now >= next_start)
++        {
++            audio_log("output stalled (no callback for %.2f s), restarting it", cb_age / 1e9);
++            output_stop();
++            output_running = FALSE;
++            next_start = 0;
++        }
++
++        if (want && !output_running && !intr && now >= next_start)
++        {
++            int err = -1;
++            if (output_opened || !(err = output_open())) output_opened = TRUE;
++            if (output_opened) err = output_start();
++            if (!err)
++            {
++                output_running = TRUE;
++                started_at = now_ns();
++                logged_fail = FALSE;
++                output_describe(desc, sizeof(desc));
++                audio_log("output started: %s", desc);
++            }
++            else
++            {
++                start_failures++;
++                if (!logged_fail) audio_log("output did not start (error %d), retrying every second", err);
++                logged_fail = TRUE;
++            }
++            next_start = now + RESTART_NS;
++        }
++        else if (!want && output_running)
++        {
++            output_stop();
++            output_running = FALSE;
++            audio_log("output stopped (idle)");
++        }
++
++        /* stand-in clock: keep the streams moving while nothing pulls them */
++        cb = atomic_load_explicit(&last_render_ns, memory_order_acquire);
++        if (cb < started_at) cb = started_at;   /* a unit just started gets time for its first callback */
++        cb_age = cb && now > cb ? now - cb : cb ? 0 : ~0ull;
++        if (playing && (!output_running || cb_age > STALL_NS))
++        {
++            uint64_t frames;
++            if (!fallback)
++            {
++                fallback = TRUE;
++                fallback_last = gap_start = now;
++                gaps++;
++                audio_log("no output (%s): streams keep running in silence",
++                          intr ? "interrupted" : in_background ? "in the background" :
++                          !output_running ? "output not started" : "no callbacks");
++            }
++            frames = (now - fallback_last) * MIX_RATE / 1000000000ull;
++            if (frames > 4800)
++            {
++                /* the process was suspended: skip ahead, don't replay the whole time */
++                frames = 4800;
++                fallback_last = now;
++            }
++            else fallback_last += frames * 1000000000ull / MIX_RATE;
++            if (frames)
++            {
++                os_unfair_lock_lock(&render_lock);
++                render_locked(scratch, frames);
++                os_unfair_lock_unlock(&render_lock);
++            }
++        }
++        else if (fallback && (!playing || cb_age <= STALL_NS))
++        {
++            fallback = FALSE;
++            gap_ns_total += now - gap_start;
++            if (playing) audio_log("output back after a gap of %.2f s", (now - gap_start) / 1e9);
++        }
++    }
++    return NULL;
++}
++
++static void start_manager(void)
++{
++    pthread_attr_t attr;
++
++    pthread_mutex_lock(&mgr_mutex);
++    if (!mgr_started)
++    {
++        pthread_attr_init(&attr);
++        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
++        if (!pthread_create(&mgr_thread, &attr, manager_main, NULL)) mgr_started = TRUE;
++        else audio_log("cannot create the manager thread: %s", strerror(errno));
++        pthread_attr_destroy(&attr);
++    }
++    pthread_mutex_unlock(&mgr_mutex);
++}
++
++/* ---- reports ------------------------------------------------------------------------- */
++
++static void report_stream(struct ios_stream *s, const char *why)
++{
++    char meter[256];
++    struct mix_meter m;
++    UINT32 underruns, misses;
++
++    os_unfair_lock_lock(&s->lock);
++    m = s->meter;
++    underruns = s->underruns;
++    misses = s->lock_misses;
++    s->total_frames += m.frames;
++    s->total_underruns += underruns;
++    mix_meter_reset(&s->meter);
++    s->underruns = 0;
++    s->lock_misses = 0;
++    os_unfair_lock_unlock(&s->lock);
++
++    if (!m.frames) return;
++    if (stream_lines++ >= MAX_STREAM_LINES)
++    {
++        if (stream_lines == MAX_STREAM_LINES + 1) audio_log("(no more stream lines; totals at exit)");
++        return;
++    }
++    mix_meter_format(&m, MIX_RATE, meter, sizeof(meter));
++    audio_log("stream %u: %u Hz %u ch %s%s, %s, %u underruns, io buffer %u frames, %u skipped callbacks (%s)",
++              s->id, s->mfmt.rate, s->mfmt.channels, mix_sample_name(s->mfmt.sample),
++              s->resample ? " -> 48000 Hz" : "", meter, underruns,
++              atomic_load(&last_io_frames), misses, why);
++}
++
++static void report_summary(const char *why)
++{
++    char meter[256];
++    struct ios_stream *s;
++    unsigned int n = 0;
++
++    if (atomic_exchange(&summary_done, 1)) return;
++    os_unfair_lock_lock(&streams_lock);
++    for (s = stream_list; s; s = s->next)
++    {
++        n++;
++        report_stream(s, why);
++    }
++    os_unfair_lock_unlock(&streams_lock);
++
++    os_unfair_lock_lock(&render_lock);
++    mix_meter_format(&out_meter, MIX_RATE, meter, sizeof(meter));
++    os_unfair_lock_unlock(&render_lock);
++    audio_log("output at %s: %u streams made, %u open; mix %s; %llu clipped samples; %llu callbacks, "
++              "io buffer %u frames; %u gaps without output (%.2f s), %u failed starts%s",
++              why, next_stream_id - 1, n, meter, (unsigned long long)out_clipped,
++              (unsigned long long)out_callbacks, atomic_load(&last_io_frames), gaps,
++              gap_ns_total / 1e9, start_failures, audio_settings.mute ? "; muted (WINIOS_AUDIO_MUTE)" : "");
++}
++
++static void at_exit(void)
++{
++    if (next_stream_id > 1) report_summary("exit");
++}
++
++/* ---- unix calls ---------------------------------------------------------------------- */
++
++static NTSTATUS unix_not_implemented(void *args)
++{
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_process_attach(void *args)
++{
++    static BOOL done;
++    if (!done)
++    {
++        done = TRUE;
++        read_settings();
++        atexit(at_exit);
++    }
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_process_detach(void *args)
++{
++    if (next_stream_id > 1) report_summary("process detach");
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_test_connect(void *args)
++{
++    struct test_connect_params *params = args;
++    params->priority = Priority_Preferred;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_get_endpoint_ids(void *args)
++{
++    static const WCHAR name[] = {'S','p','e','a','k','e','r','s',0};
++    static const char device[] = DEVICE_ID;
++    struct get_endpoint_ids_params *params = args;
++    unsigned int needed, offset;
++
++    params->num = 0;
++    params->default_idx = 0;
++    if (params->flow == eCapture)
++    {
++        params->result = S_OK;   /* no capture endpoint (docs/m4/audio.md) */
++        return STATUS_SUCCESS;
++    }
++    if (params->flow != eRender)
++    {
++        params->result = E_INVALIDARG;
++        return STATUS_SUCCESS;
++    }
++
++    offset = sizeof(struct endpoint);
++    needed = offset + sizeof(name) + ((sizeof(device) + 1) & ~1);
++    params->num = 1;
++    if (needed > params->size)
++    {
++        params->size = needed;
++        params->result = HRESULT_FROM_WIN32(ERROR_INSUFFICIENT_BUFFER);
++        return STATUS_SUCCESS;
++    }
++    params->endpoints[0].name = offset;
++    memcpy((char *)params->endpoints + offset, name, sizeof(name));
++    offset += sizeof(name);
++    params->endpoints[0].device = offset;
++    memcpy((char *)params->endpoints + offset, device, sizeof(device));
++    params->result = S_OK;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_create_stream(void *args)
++{
++    struct create_stream_params *params = args;
++    struct ios_stream *stream;
++    SIZE_T size;
++
++    if (params->flow != eRender)
++    {
++        params->result = AUDCLNT_E_DEVICE_INVALIDATED;
++        return STATUS_SUCCESS;
++    }
++    if (!(stream = calloc(1, sizeof(*stream))))
++    {
++        params->result = E_OUTOFMEMORY;
++        return STATUS_SUCCESS;
++    }
++    stream->lock = OS_UNFAIR_LOCK_INIT;
++    params->result = S_OK;
++
++    if (!(stream->fmt = clone_format(params->fmt)))
++    {
++        params->result = E_OUTOFMEMORY;
++        goto end;
++    }
++    if (!format_to_mix(stream->fmt, &stream->mfmt))
++    {
++        params->result = AUDCLNT_E_UNSUPPORTED_FORMAT;
++        goto end;
++    }
++
++    stream->period_frames = muldiv(params->period, stream->fmt->nSamplesPerSec, 10000000);
++    if (stream->period_frames == 0 || stream->period_frames == (UINT32)-1)
++    {
++        params->result = E_INVALIDARG;
++        goto end;
++    }
++    stream->period = params->period;
++    stream->flow = params->flow;
++    stream->flags = params->flags;
++    stream->share = params->share;
++
++    stream->bufsize_frames = muldiv(params->duration, stream->fmt->nSamplesPerSec, 10000000);
++    if (params->share == AUDCLNT_SHAREMODE_EXCLUSIVE)
++        stream->bufsize_frames -= stream->bufsize_frames % stream->period_frames;
++    if (!stream->bufsize_frames)
++    {
++        params->result = E_INVALIDARG;
++        goto end;
++    }
++
++    size = (SIZE_T)stream->bufsize_frames * stream->fmt->nBlockAlign;
++    if (NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer, zero_bits,
++                                &size, MEM_COMMIT, PAGE_READWRITE))
++    {
++        params->result = E_OUTOFMEMORY;
++        goto end;
++    }
++    silence_buffer(stream, stream->local_buffer, stream->bufsize_frames);
++
++    mix_matrix_init(&stream->matrix, stream->mfmt.channels, stream->mfmt.channel_mask, NULL);
++    stream->rate = stream->mfmt.rate;
++    stream->resample = stream->mfmt.rate != MIX_RATE;
++    mix_resampler_init(&stream->rs, stream->rate, MIX_RATE);
++    mix_meter_reset(&stream->meter);
++
++    start_manager();
++
++    os_unfair_lock_lock(&streams_lock);
++    stream->id = next_stream_id++;
++    stream->next = stream_list;
++    stream_list = stream;
++    stream_count++;
++    os_unfair_lock_unlock(&streams_lock);
++    atomic_store(&summary_done, 0);
++
++    if (stream->id <= MAX_STREAM_LINES)
++        audio_log("stream %u: opened, %u Hz %u ch %s, %s, period %u frames, buffer %u frames%s",
++                  stream->id, stream->mfmt.rate, stream->mfmt.channels,
++                  mix_sample_name(stream->mfmt.sample),
++                  params->share == AUDCLNT_SHAREMODE_EXCLUSIVE ? "exclusive" : "shared",
++                  stream->period_frames, stream->bufsize_frames,
++                  (params->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) ? ", event-driven" : "");
++
++end:
++    if (FAILED(params->result))
++    {
++        if (stream->local_buffer)
++        {
++            size = 0;
++            NtFreeVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer, &size, MEM_RELEASE);
++        }
++        free(stream->fmt);
++        free(stream);
++    }
++    else
++    {
++        *params->channel_count = params->fmt->nChannels;
++        *params->stream = (stream_handle)(UINT_PTR)stream;
++    }
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_release_stream(void *args)
++{
++    struct release_stream_params *params = args;
++    struct ios_stream *stream = handle_get_stream(params->stream), **p;
++    SIZE_T size;
++
++    if (stream->timer_thread)
++    {
++        stream->please_quit = TRUE;
++        NtWaitForSingleObject(stream->timer_thread, FALSE, NULL);
++        NtClose(stream->timer_thread);
++    }
++
++    os_unfair_lock_lock(&stream->lock);
++    if (stream->playing) atomic_fetch_sub(&playing_count, 1);
++    stream->playing = FALSE;
++    os_unfair_lock_unlock(&stream->lock);
++
++    /* out of the list under both locks: the mixer can't be inside this stream afterwards */
++    os_unfair_lock_lock(&render_lock);
++    os_unfair_lock_lock(&streams_lock);
++    for (p = &stream_list; *p; p = &(*p)->next)
++        if (*p == stream)
++        {
++            *p = stream->next;
++            stream_count--;
++            break;
++        }
++    os_unfair_lock_unlock(&streams_lock);
++    os_unfair_lock_unlock(&render_lock);
++
++    report_stream(stream, "released");
++
++    if (stream->local_buffer)
++    {
++        size = 0;
++        NtFreeVirtualMemory(GetCurrentProcess(), (void **)&stream->local_buffer, &size, MEM_RELEASE);
++    }
++    if (stream->tmp_buffer)
++    {
++        size = 0;
++        NtFreeVirtualMemory(GetCurrentProcess(), (void **)&stream->tmp_buffer, &size, MEM_RELEASE);
++    }
++    free(stream->fmt);
++    free(stream);
++    mgr_signal();
++    params->result = S_OK;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_get_mix_format(void *args)
++{
++    struct get_mix_format_params *params = args;
++    WAVEFORMATEXTENSIBLE *fmt = params->fmt;
++
++    if (params->flow != eRender)
++    {
++        params->result = AUDCLNT_E_DEVICE_INVALIDATED;
++        return STATUS_SUCCESS;
++    }
++    fmt->Format.wFormatTag = WAVE_FORMAT_EXTENSIBLE;
++    fmt->Format.nChannels = MIX_CHANNELS;
++    fmt->Format.nSamplesPerSec = MIX_RATE;
++    fmt->Format.wBitsPerSample = 32;
++    fmt->Format.nBlockAlign = MIX_CHANNELS * 4;
++    fmt->Format.nAvgBytesPerSec = MIX_RATE * fmt->Format.nBlockAlign;
++    fmt->Format.cbSize = sizeof(WAVEFORMATEXTENSIBLE) - sizeof(WAVEFORMATEX);
++    fmt->Samples.wValidBitsPerSample = 32;
++    fmt->dwChannelMask = SPEAKER_FRONT_LEFT | SPEAKER_FRONT_RIGHT;
++    fmt->SubFormat = KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
++    params->result = S_OK;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_is_format_supported(void *args)
++{
++    struct is_format_supported_params *params = args;
++    struct mix_format mf;
++
++    if (params->flow != eRender)
++        params->result = AUDCLNT_E_DEVICE_INVALIDATED;
++    else if (!params->fmt_in || !format_to_mix(params->fmt_in, &mf))
++        params->result = AUDCLNT_E_UNSUPPORTED_FORMAT;
++    else
++        params->result = S_OK;   /* the mixer takes any PCM or float format, in either mode */
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_get_device_period(void *args)
++{
++    struct get_device_period_params *params = args;
++
++    if (params->def_period) *params->def_period = 100000;   /* 10 ms */
++    if (params->min_period)
++        *params->min_period = (REFERENCE_TIME)audio_settings.io_frames * 10000000 / MIX_RATE;
++    params->result = S_OK;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_get_buffer_size(void *args)
++{
++    struct get_buffer_size_params *params = args;
++    struct ios_stream *stream = handle_get_stream(params->stream);
++
++    os_unfair_lock_lock(&stream->lock);
++    *params->frames = stream->bufsize_frames;
++    os_unfair_lock_unlock(&stream->lock);
++    params->result = S_OK;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_get_latency(void *args)
++{
++    struct get_latency_params *params = args;
++    struct ios_stream *stream = handle_get_stream(params->stream);
++    unsigned int io = atomic_load(&last_io_frames);
++    double secs;
++
++    if (!io) io = output_io_frames();
++    secs = (double)io / MIX_RATE + output_latency_seconds();
++    /* as upstream: pretend the program's data goes out in period chunks */
++    *params->latency = (REFERENCE_TIME)(secs * 10000000.0) + stream->period;
++    params->result = S_OK;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_get_current_padding(void *args)
++{
++    struct get_current_padding_params *params = args;
++    struct ios_stream *stream = handle_get_stream(params->stream);
++
++    os_unfair_lock_lock(&stream->lock);
++    *params->padding = stream->held_frames;
++    os_unfair_lock_unlock(&stream->lock);
++    params->result = S_OK;
++    return STATUS_SUCCESS;
++}
++
++static void timer_loop(void *args)
++{
++    struct ios_stream *stream = args;
++    LARGE_INTEGER delay, next, last;
++    int adjust;
++
++    delay.QuadPart = -stream->period;
++    NtQueryPerformanceCounter(&last, NULL);
++    next.QuadPart = last.QuadPart + stream->period;
++
++    while (!stream->please_quit)
++    {
++        NtSetEvent(stream->event, NULL);
++        NtDelayExecution(FALSE, &delay);
++        NtQueryPerformanceCounter(&last, NULL);
++
++        adjust = next.QuadPart - last.QuadPart;
++        if (adjust > stream->period / 2) adjust = stream->period / 2;
++        else if (adjust < -stream->period / 2) adjust = -stream->period / 2;
++
++        delay.QuadPart = -(stream->period + adjust);
++        next.QuadPart += stream->period;
++    }
++}
++
++static NTSTATUS unix_start(void *args)
++{
++    static const WCHAR name[] = {'a','u','d','i','o','_','c','l','i','e','n','t','_','t','i','m','e','r',0};
++    struct start_params *params = args;
++    struct ios_stream *stream = handle_get_stream(params->stream);
++
++    os_unfair_lock_lock(&stream->lock);
++    if ((stream->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK) && !stream->event)
++        params->result = AUDCLNT_E_EVENTHANDLE_NOT_SET;
++    else if (stream->playing)
++        params->result = AUDCLNT_E_NOT_STOPPED;
++    else
++    {
++        stream->playing = TRUE;
++        stream->fed = stream->starving = FALSE;
++        atomic_fetch_add(&playing_count, 1);
++        params->result = S_OK;
++    }
++    os_unfair_lock_unlock(&stream->lock);
++
++    if (params->result == S_OK)
++    {
++        mgr_signal();
++        if (stream->event && !stream->timer_thread)
++            create_unix_thread(&stream->timer_thread, name, timer_loop, stream);
++    }
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_stop(void *args)
++{
++    struct stop_params *params = args;
++    struct ios_stream *stream = handle_get_stream(params->stream);
++
++    os_unfair_lock_lock(&stream->lock);
++    if (!stream->playing)
++        params->result = S_FALSE;
++    else
++    {
++        stream->playing = FALSE;
++        atomic_fetch_sub(&playing_count, 1);
++        params->result = S_OK;
++    }
++    os_unfair_lock_unlock(&stream->lock);
++
++    if (params->result == S_OK)
++    {
++        report_stream(stream, "stopped");
++        mgr_signal();
++    }
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_reset(void *args)
++{
++    struct reset_params *params = args;
++    struct ios_stream *stream = handle_get_stream(params->stream);
++
++    os_unfair_lock_lock(&stream->lock);
++    if (stream->playing)
++        params->result = AUDCLNT_E_NOT_STOPPED;
++    else if (stream->getbuf_last)
++        params->result = AUDCLNT_E_BUFFER_OPERATION_PENDING;
++    else
++    {
++        stream->written_frames = 0;
++        stream->held_frames = 0;
++        stream->lcl_offs_frames = 0;
++        stream->wri_offs_frames = 0;
++        mix_resampler_init(&stream->rs, stream->rate, MIX_RATE);
++        params->result = S_OK;
++    }
++    os_unfair_lock_unlock(&stream->lock);
++    return STATUS_SUCCESS;
++}
++
++static void wrap_buffer(BYTE *dst, UINT32 dst_offs, UINT32 dst_bytes, BYTE *src, UINT32 src_bytes)
++{
++    UINT32 chunk_bytes = dst_bytes - dst_offs;
++
++    if (chunk_bytes < src_bytes)
++    {
++        memcpy(dst + dst_offs, src, chunk_bytes);
++        memcpy(dst, src + chunk_bytes, src_bytes - chunk_bytes);
++    }
++    else
++        memcpy(dst + dst_offs, src, src_bytes);
++}
++
++static NTSTATUS unix_get_render_buffer(void *args)
++{
++    struct get_render_buffer_params *params = args;
++    struct ios_stream *stream = handle_get_stream(params->stream);
++    SIZE_T size;
++    UINT32 pad;
++
++    os_unfair_lock_lock(&stream->lock);
++    pad = stream->held_frames;
++
++    if (stream->getbuf_last)
++    {
++        params->result = AUDCLNT_E_OUT_OF_ORDER;
++        goto end;
++    }
++    if (!params->frames)
++    {
++        params->result = S_OK;
++        goto end;
++    }
++    if (pad + params->frames > stream->bufsize_frames)
++    {
++        params->result = AUDCLNT_E_BUFFER_TOO_LARGE;
++        goto end;
++    }
++
++    if (stream->wri_offs_frames + params->frames > stream->bufsize_frames)
++    {
++        if (stream->tmp_buffer_frames < params->frames)
++        {
++            if (stream->tmp_buffer)
++            {
++                size = 0;
++                NtFreeVirtualMemory(GetCurrentProcess(), (void **)&stream->tmp_buffer, &size, MEM_RELEASE);
++                stream->tmp_buffer = NULL;
++            }
++            size = params->frames * stream->fmt->nBlockAlign;
++            if (NtAllocateVirtualMemory(GetCurrentProcess(), (void **)&stream->tmp_buffer, zero_bits,
++                                        &size, MEM_COMMIT, PAGE_READWRITE))
++            {
++                stream->tmp_buffer_frames = 0;
++                params->result = E_OUTOFMEMORY;
++                goto end;
++            }
++            stream->tmp_buffer_frames = params->frames;
++        }
++        *params->data = stream->tmp_buffer;
++        stream->getbuf_last = -params->frames;
++    }
++    else
++    {
++        *params->data = stream->local_buffer + stream->wri_offs_frames * stream->fmt->nBlockAlign;
++        stream->getbuf_last = params->frames;
++    }
++
++    silence_buffer(stream, *params->data, params->frames);
++    params->result = S_OK;
++
++end:
++    os_unfair_lock_unlock(&stream->lock);
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_release_render_buffer(void *args)
++{
++    struct release_render_buffer_params *params = args;
++    struct ios_stream *stream = handle_get_stream(params->stream);
++    BYTE *buffer;
++
++    os_unfair_lock_lock(&stream->lock);
++
++    if (!params->written_frames)
++    {
++        stream->getbuf_last = 0;
++        params->result = S_OK;
++    }
++    else if (!stream->getbuf_last)
++        params->result = AUDCLNT_E_OUT_OF_ORDER;
++    else if (params->written_frames > (stream->getbuf_last >= 0 ? stream->getbuf_last : -stream->getbuf_last))
++        params->result = AUDCLNT_E_INVALID_SIZE;
++    else
++    {
++        if (stream->getbuf_last >= 0)
++            buffer = stream->local_buffer + stream->wri_offs_frames * stream->fmt->nBlockAlign;
++        else
++            buffer = stream->tmp_buffer;
++
++        if (params->flags & AUDCLNT_BUFFERFLAGS_SILENT)
++            silence_buffer(stream, buffer, params->written_frames);
++
++        if (stream->getbuf_last < 0)
++            wrap_buffer(stream->local_buffer,
++                        stream->wri_offs_frames * stream->fmt->nBlockAlign,
++                        stream->bufsize_frames * stream->fmt->nBlockAlign,
++                        buffer, params->written_frames * stream->fmt->nBlockAlign);
++
++        stream->wri_offs_frames += params->written_frames;
++        stream->wri_offs_frames %= stream->bufsize_frames;
++        stream->held_frames += params->written_frames;
++        stream->written_frames += params->written_frames;
++        stream->getbuf_last = 0;
++        params->result = S_OK;
++    }
++
++    os_unfair_lock_unlock(&stream->lock);
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_get_capture_buffer(void *args)
++{
++    struct get_capture_buffer_params *params = args;
++    params->result = AUDCLNT_E_DEVICE_INVALIDATED;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_release_capture_buffer(void *args)
++{
++    struct release_capture_buffer_params *params = args;
++    params->result = AUDCLNT_E_DEVICE_INVALIDATED;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_get_next_packet_size(void *args)
++{
++    struct get_next_packet_size_params *params = args;
++    struct ios_stream *stream = handle_get_stream(params->stream);
++
++    os_unfair_lock_lock(&stream->lock);
++    *params->frames = stream->held_frames >= stream->period_frames ? stream->period_frames : 0;
++    os_unfair_lock_unlock(&stream->lock);
++    params->result = S_OK;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_get_position(void *args)
++{
++    struct get_position_params *params = args;
++    struct ios_stream *stream = handle_get_stream(params->stream);
++    LARGE_INTEGER stamp;
++
++    if (params->device)
++    {
++        FIXME("Device position reporting not implemented\n");
++        params->result = E_NOTIMPL;
++        return STATUS_SUCCESS;
++    }
++
++    os_unfair_lock_lock(&stream->lock);
++    *params->pos = stream->written_frames - stream->held_frames;
++    if (stream->share == AUDCLNT_SHAREMODE_SHARED)
++        *params->pos *= stream->fmt->nBlockAlign;
++    if (params->qpctime)
++    {
++        NtQueryPerformanceCounter(&stamp, NULL);
++        *params->qpctime = stamp.QuadPart;
++    }
++    os_unfair_lock_unlock(&stream->lock);
++
++    params->result = S_OK;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_get_frequency(void *args)
++{
++    struct get_frequency_params *params = args;
++    struct ios_stream *stream = handle_get_stream(params->stream);
++
++    if (stream->share == AUDCLNT_SHAREMODE_SHARED)
++        *params->freq = (UINT64)stream->fmt->nSamplesPerSec * stream->fmt->nBlockAlign;
++    else
++        *params->freq = stream->fmt->nSamplesPerSec;
++    params->result = S_OK;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_is_started(void *args)
++{
++    struct is_started_params *params = args;
++    struct ios_stream *stream = handle_get_stream(params->stream);
++
++    params->result = stream->playing ? S_OK : S_FALSE;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_get_prop_value(void *args)
++{
++    struct get_prop_value_params *params = args;
++    params->result = E_NOTIMPL;   /* mmdevapi supplies the defaults */
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_set_volumes(void *args)
++{
++    struct set_volumes_params *params = args;
++    struct ios_stream *stream = handle_get_stream(params->stream);
++    float vols[MIX_MAX_SRC_CHANNELS];
++    unsigned int i, n = min(stream->mfmt.channels, MIX_MAX_SRC_CHANNELS);
++
++    for (i = 0; i < n; i++)
++        vols[i] = params->master_volume * params->volumes[i] * params->session_volumes[i];
++
++    os_unfair_lock_lock(&stream->lock);
++    mix_matrix_init(&stream->matrix, stream->mfmt.channels, stream->mfmt.channel_mask, vols);
++    os_unfair_lock_unlock(&stream->lock);
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_set_event_handle(void *args)
++{
++    struct set_event_handle_params *params = args;
++    struct ios_stream *stream = handle_get_stream(params->stream);
++    HRESULT hr = S_OK;
++
++    os_unfair_lock_lock(&stream->lock);
++    if (!(stream->flags & AUDCLNT_STREAMFLAGS_EVENTCALLBACK))
++        hr = AUDCLNT_E_EVENTHANDLE_NOT_EXPECTED;
++    else if (stream->event)
++        hr = HRESULT_FROM_WIN32(ERROR_INVALID_NAME);
++    else
++        stream->event = params->event;
++    os_unfair_lock_unlock(&stream->lock);
++
++    params->result = hr;
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_set_sample_rate(void *args)
++{
++    struct set_sample_rate_params *params = args;
++    struct ios_stream *stream = handle_get_stream(params->stream);
++
++    if (!(stream->flags & AUDCLNT_STREAMFLAGS_RATEADJUST))
++    {
++        params->result = AUDCLNT_E_UNSUPPORTED_FORMAT;
++        return STATUS_SUCCESS;
++    }
++    if (params->rate < 1000.0f || params->rate > 768000.0f)
++    {
++        params->result = E_INVALIDARG;
++        return STATUS_SUCCESS;
++    }
++    os_unfair_lock_lock(&stream->lock);
++    stream->rate = params->rate;
++    stream->resample = TRUE;
++    mix_resampler_set_rate(&stream->rs, stream->rate, MIX_RATE);
++    os_unfair_lock_unlock(&stream->lock);
++    params->result = S_OK;
++    return STATUS_SUCCESS;
++}
++
++/* ---- MIDI and aux: no devices --------------------------------------------------------- */
++
++NTSTATUS unix_midi_init(void *args)
++{
++    struct midi_init_params *params = args;
++
++    pthread_mutex_lock(&midi_mutex);
++    midi_quit = FALSE;
++    pthread_mutex_unlock(&midi_mutex);
++    *params->err = DRV_SUCCESS;
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS unix_midi_release(void *args)
++{
++    pthread_mutex_lock(&midi_mutex);
++    midi_quit = TRUE;
++    pthread_cond_broadcast(&midi_cond);
++    pthread_mutex_unlock(&midi_mutex);
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS unix_midi_out_message(void *args)
++{
++    struct midi_out_message_params *params = args;
++
++    params->notify->send_notify = FALSE;
++    switch (params->msg)
++    {
++    case DRVM_INIT:
++    case DRVM_EXIT:
++    case DRVM_ENABLE:
++    case DRVM_DISABLE:
++    case MODM_GETNUMDEVS:
++        *params->err = 0;
++        break;
++    default:
++        *params->err = MMSYSERR_BADDEVICEID;
++        break;
++    }
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS unix_midi_in_message(void *args)
++{
++    struct midi_in_message_params *params = args;
++
++    params->notify->send_notify = FALSE;
++    switch (params->msg)
++    {
++    case DRVM_INIT:
++    case DRVM_EXIT:
++    case DRVM_ENABLE:
++    case DRVM_DISABLE:
++    case MIDM_GETNUMDEVS:
++        *params->err = 0;
++        break;
++    default:
++        *params->err = MMSYSERR_BADDEVICEID;
++        break;
++    }
++    return STATUS_SUCCESS;
++}
++
++NTSTATUS unix_midi_notify_wait(void *args)
++{
++    struct midi_notify_wait_params *params = args;
++
++    pthread_mutex_lock(&midi_mutex);
++    while (!midi_quit) pthread_cond_wait(&midi_cond, &midi_mutex);
++    *params->quit = TRUE;
++    pthread_mutex_unlock(&midi_mutex);
++    return STATUS_SUCCESS;
++}
++
++static NTSTATUS unix_aux_message(void *args)
++{
++    struct aux_message_params *params = args;
++
++    *params->err = params->msg == AUXDM_GETNUMDEVS ? 0 : MMSYSERR_BADDEVICEID;
++    return STATUS_SUCCESS;
++}
++
++const unixlib_entry_t __wine_unix_call_funcs[] =
++{
++    unix_process_attach,
++    unix_process_detach,
++    unix_not_implemented,       /* main_loop_start */
++    unix_not_implemented,       /* main_loop_stop */
++    unix_get_endpoint_ids,
++    unix_create_stream,
++    unix_release_stream,
++    unix_start,
++    unix_stop,
++    unix_reset,
++    unix_get_render_buffer,
++    unix_release_render_buffer,
++    unix_get_capture_buffer,
++    unix_release_capture_buffer,
++    unix_is_format_supported,
++    unix_not_implemented,       /* get_loopback_capture_device: mmdevapi gets E_NOTIMPL */
++    unix_get_mix_format,
++    unix_get_device_period,
++    unix_get_buffer_size,
++    unix_get_latency,
++    unix_get_current_padding,
++    unix_get_next_packet_size,
++    unix_get_frequency,
++    unix_get_position,
++    unix_set_volumes,
++    unix_set_event_handle,
++    unix_set_sample_rate,
++    unix_test_connect,
++    unix_is_started,
++    unix_get_prop_value,
++    unix_not_implemented,       /* midi_get_driver: this library */
++    unix_midi_init,
++    unix_midi_release,
++    unix_midi_out_message,
++    unix_midi_in_message,
++    unix_midi_notify_wait,
++    unix_aux_message,
++};
++
++C_ASSERT(ARRAYSIZE(__wine_unix_call_funcs) == funcs_count);
++
++#endif /* WINIOS_AUDIO */
+diff --git a/dlls/winecoreaudio.drv/ios_audio.h b/dlls/winecoreaudio.drv/ios_audio.h
+new file mode 100644
+index 0000000..e1fe189
+--- /dev/null
++++ b/dlls/winecoreaudio.drv/ios_audio.h
+@@ -0,0 +1,88 @@
++/*
++ * WiniOS audio: interface between the driver core (ios_audio.c, Wine side) and the output
++ * (ios_output.m: RemoteIO + AVAudioSession on iOS, the default output unit on macOS).
++ *
++ * Copyright 2026 WiniOS
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef WINIOS_AUDIO_H
++#define WINIOS_AUDIO_H
++
++#include <TargetConditionals.h>
++#include <stddef.h>
++#include <stdint.h>
++
++/* The port replaces coreaudio.c / coremidi.c on iOS. On macOS it is only built by
++ * tests/audio/run.sh (WINIOS_AUDIO_HOST_TEST), so a macOS Wine configured with CoreAudio
++ * keeps the upstream driver even though the WiniOS host build defines __WINIOS__. */
++#if defined(__WINIOS__) && (TARGET_OS_IPHONE || defined(WINIOS_AUDIO_HOST_TEST))
++#define WINIOS_AUDIO 1
++#endif
++
++#ifdef WINIOS_AUDIO
++
++/* ---- provided by ios_output.m ---- */
++
++/* Configure the session (category, rate, IO buffer; not activated) and create the output
++ * unit with its render callback. Idempotent. 0 on success. */
++int output_open(void);
++/* Activate the session and start the unit. 0 on success. */
++int output_start(void);
++/* Stop the unit and deactivate the session (other apps' audio resumes). */
++void output_stop(void);
++/* Dispose of the unit (media services were reset); output_open() makes a new one. */
++void output_close(void);
++/* Expected frames per render callback at the mix rate, and the hardware output latency. */
++unsigned int output_io_frames(void);
++double output_latency_seconds(void);
++/* One line: route, hardware rate, IO buffer (for the log). */
++void output_describe(char *buf, size_t size);
++
++/* ---- provided by ios_audio.c ---- */
++
++/* The output unit's render callback: fill 'frames' frames of interleaved float stereo at the
++ * mix rate. Real-time thread: no Wine calls, no allocation, no blocking. */
++void audio_render(float *out, unsigned int frames);
++
++enum audio_event
++{
++    AUDIO_EVENT_INTERRUPTED,      /* a call, Siri, another app took the session */
++    AUDIO_EVENT_RESUMED,          /* interruption ended */
++    AUDIO_EVENT_ROUTE_CHANGED,    /* headphones, Bluetooth, ...: the unit keeps running */
++    AUDIO_EVENT_RESET,            /* media services were reset: the unit is gone */
++    AUDIO_EVENT_BACKGROUND,       /* the app went to the background */
++    AUDIO_EVENT_FOREGROUND,       /* and came back */
++};
++/* From any thread (notification handlers). */
++void audio_event(enum audio_event ev, const char *detail);
++
++/* Log line "audio: ..." to stderr (the app's Wine log). Any thread except the render thread. */
++void audio_log(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
++
++/* Settings from the environment (WINIOS_AUDIO_*). */
++struct audio_settings
++{
++    int category;          /* 0 playback, 1 ambient, 2 solo ambient */
++    int mix_with_others;   /* WINIOS_AUDIO_MIX=1 */
++    int mute;              /* WINIOS_AUDIO_MUTE=1: measure, then deliver silence */
++    unsigned int io_frames;   /* WINIOS_AUDIO_IOFRAMES, preferred IO buffer at 48 kHz */
++    unsigned int hw_rate;     /* WINIOS_AUDIO_RATE, preferred hardware rate */
++};
++extern struct audio_settings audio_settings;
++
++#endif /* WINIOS_AUDIO */
++#endif
+diff --git a/dlls/winecoreaudio.drv/ios_mixer.c b/dlls/winecoreaudio.drv/ios_mixer.c
+new file mode 100644
+index 0000000..41c6305
+--- /dev/null
++++ b/dlls/winecoreaudio.drv/ios_mixer.c
+@@ -0,0 +1,406 @@
++/*
++ * WiniOS audio: sample conversion, volume, resampling and measurement.
++ * See ios_mixer.h.
++ *
++ * Copyright 2026 WiniOS
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++#if 0
++#pragma makedep unix
++#endif
++
++#include <math.h>
++#include <stdio.h>
++#include <string.h>
++
++#include "ios_mixer.h"
++
++#define M_3DB 0.70710678f
++
++/* speaker positions (ksmedia.h) */
++#define SPK_FL   0x1
++#define SPK_FR   0x2
++#define SPK_FC   0x4
++#define SPK_LFE  0x8
++#define SPK_BL   0x10
++#define SPK_BR   0x20
++#define SPK_FLC  0x40
++#define SPK_FRC  0x80
++#define SPK_BC   0x100
++#define SPK_SL   0x200
++#define SPK_SR   0x400
++#define SPK_TC   0x800
++#define SPK_TFL  0x1000
++#define SPK_TFC  0x2000
++#define SPK_TFR  0x4000
++#define SPK_TBL  0x8000
++#define SPK_TBC  0x10000
++#define SPK_TBR  0x20000
++
++enum mix_sample mix_sample_from_wave(unsigned int tag, int is_pcm_subformat, int is_float_subformat,
++                                     unsigned int bits, unsigned int valid_bits)
++{
++    int is_float, is_pcm;
++
++    if (tag == 0xfffe)
++    {
++        is_float = is_float_subformat;
++        is_pcm = is_pcm_subformat;
++    }
++    else
++    {
++        is_float = tag == 3;
++        is_pcm = tag == 1;
++    }
++    if (is_float)
++    {
++        if (bits == 32) return MIX_SAMPLE_F32;
++        if (bits == 64) return MIX_SAMPLE_F64;
++        return MIX_SAMPLE_INVALID;
++    }
++    if (!is_pcm) return MIX_SAMPLE_INVALID;
++    switch (bits)
++    {
++    case 8: return MIX_SAMPLE_U8;
++    case 16: return MIX_SAMPLE_S16;
++    case 24: return MIX_SAMPLE_S24;
++    case 32: return (valid_bits && valid_bits < 32) ? MIX_SAMPLE_S24_32 : MIX_SAMPLE_S32;
++    }
++    return MIX_SAMPLE_INVALID;
++}
++
++const char *mix_sample_name(enum mix_sample s)
++{
++    switch (s)
++    {
++    case MIX_SAMPLE_U8: return "u8";
++    case MIX_SAMPLE_S16: return "s16";
++    case MIX_SAMPLE_S24: return "s24";
++    case MIX_SAMPLE_S24_32: return "s24in32";
++    case MIX_SAMPLE_S32: return "s32";
++    case MIX_SAMPLE_F32: return "f32";
++    case MIX_SAMPLE_F64: return "f64";
++    default: return "invalid";
++    }
++}
++
++static uint32_t default_mask(unsigned int channels)
++{
++    switch (channels)
++    {
++    case 1: return SPK_FC;
++    case 2: return SPK_FL | SPK_FR;
++    case 3: return SPK_FL | SPK_FR | SPK_LFE;
++    case 4: return SPK_FL | SPK_FR | SPK_BL | SPK_BR;
++    case 5: return SPK_FL | SPK_FR | SPK_BL | SPK_BR | SPK_FC;
++    case 6: return SPK_FL | SPK_FR | SPK_FC | SPK_LFE | SPK_BL | SPK_BR;
++    case 7: return SPK_FL | SPK_FR | SPK_FC | SPK_LFE | SPK_BL | SPK_BR | SPK_BC;
++    case 8: return SPK_FL | SPK_FR | SPK_FC | SPK_LFE | SPK_BL | SPK_BR | SPK_SL | SPK_SR;
++    }
++    return 0;
++}
++
++static void position_gains(uint32_t pos, float *l, float *r)
++{
++    switch (pos)
++    {
++    case SPK_FL: case SPK_FLC: *l = 1.0f; *r = 0.0f; return;
++    case SPK_FR: case SPK_FRC: *l = 0.0f; *r = 1.0f; return;
++    case SPK_FC: case SPK_BC: case SPK_TC: case SPK_TFC: case SPK_TBC: *l = *r = M_3DB; return;
++    case SPK_LFE: *l = *r = 0.0f; return;
++    case SPK_BL: case SPK_SL: case SPK_TFL: case SPK_TBL: *l = M_3DB; *r = 0.0f; return;
++    case SPK_BR: case SPK_SR: case SPK_TFR: case SPK_TBR: *l = 0.0f; *r = M_3DB; return;
++    }
++    *l = *r = 0.0f;
++}
++
++void mix_matrix_init(struct mix_matrix *m, unsigned int channels, uint32_t mask, const float *volumes)
++{
++    unsigned int ch, bit = 0, extra = 0;
++
++    memset(m, 0, sizeof(*m));
++    if (channels > MIX_MAX_SRC_CHANNELS) channels = MIX_MAX_SRC_CHANNELS;
++    m->channels = channels;
++
++    if (channels == 1)
++    {
++        m->l[0] = m->r[0] = 1.0f;
++    }
++    else
++    {
++        if (!mask) mask = default_mask(channels);
++        for (ch = 0; ch < channels; ch++)
++        {
++            while (bit < 32 && !(mask & (1u << bit))) bit++;
++            if (bit < 32)
++            {
++                position_gains(1u << bit, &m->l[ch], &m->r[ch]);
++                bit++;
++            }
++            else
++            {
++                /* more channels than the mask names: alternate sides */
++                if (extra++ & 1) m->r[ch] = M_3DB; else m->l[ch] = M_3DB;
++            }
++        }
++    }
++    if (volumes)
++        for (ch = 0; ch < channels; ch++)
++        {
++            m->l[ch] *= volumes[ch];
++            m->r[ch] *= volumes[ch];
++        }
++}
++
++static inline float read_sample(enum mix_sample s, const unsigned char *p)
++{
++    switch (s)
++    {
++    case MIX_SAMPLE_U8: return ((int)p[0] - 128) * (1.0f / 128.0f);
++    case MIX_SAMPLE_S16: { int16_t v; memcpy(&v, p, 2); return v * (1.0f / 32768.0f); }
++    case MIX_SAMPLE_S24:
++    {
++        int32_t v = (int32_t)(((uint32_t)p[0] << 8) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 24));
++        return v * (1.0f / 2147483648.0f);
++    }
++    case MIX_SAMPLE_S24_32:
++    case MIX_SAMPLE_S32: { int32_t v; memcpy(&v, p, 4); return v * (1.0f / 2147483648.0f); }
++    case MIX_SAMPLE_F32: { float v; memcpy(&v, p, 4); return v; }
++    case MIX_SAMPLE_F64: { double v; memcpy(&v, p, 8); return (float)v; }
++    default: return 0.0f;
++    }
++}
++
++static unsigned int sample_bytes(enum mix_sample s)
++{
++    switch (s)
++    {
++    case MIX_SAMPLE_U8: return 1;
++    case MIX_SAMPLE_S16: return 2;
++    case MIX_SAMPLE_S24: return 3;
++    case MIX_SAMPLE_F64: return 8;
++    default: return 4;
++    }
++}
++
++void mix_to_stereo(const struct mix_format *f, const struct mix_matrix *m, const void *src,
++                   unsigned int frames, float *dst)
++{
++    const unsigned char *frame = src;
++    unsigned int i, ch, bytes = sample_bytes(f->sample), nch = m->channels;
++
++    /* the common cases without the generic loop */
++    if (f->sample == MIX_SAMPLE_F32 && f->channels == 2 && f->block_align == 8)
++    {
++        const float *s = src;
++        float ll = m->l[0], rl = m->r[0], lr = m->l[1], rr = m->r[1];
++        for (i = 0; i < frames; i++, s += 2)
++        {
++            dst[2 * i] = s[0] * ll + s[1] * lr;
++            dst[2 * i + 1] = s[0] * rl + s[1] * rr;
++        }
++        return;
++    }
++    if (f->sample == MIX_SAMPLE_S16 && f->channels == 2 && f->block_align == 4)
++    {
++        const int16_t *s = src;
++        float ll = m->l[0] / 32768.0f, rl = m->r[0] / 32768.0f, lr = m->l[1] / 32768.0f, rr = m->r[1] / 32768.0f;
++        for (i = 0; i < frames; i++, s += 2)
++        {
++            dst[2 * i] = s[0] * ll + s[1] * lr;
++            dst[2 * i + 1] = s[0] * rl + s[1] * rr;
++        }
++        return;
++    }
++
++    if (nch > f->channels) nch = f->channels;
++    for (i = 0; i < frames; i++, frame += f->block_align)
++    {
++        float l = 0.0f, r = 0.0f;
++        for (ch = 0; ch < nch; ch++)
++        {
++            float v = read_sample(f->sample, frame + ch * bytes);
++            l += v * m->l[ch];
++            r += v * m->r[ch];
++        }
++        dst[2 * i] = l;
++        dst[2 * i + 1] = r;
++    }
++}
++
++void mix_silence(const struct mix_format *f, void *dst, unsigned int frames)
++{
++    memset(dst, f->sample == MIX_SAMPLE_U8 ? 128 : 0, (size_t)frames * f->block_align);
++}
++
++/* ---- resampler ------------------------------------------------------------------------- */
++
++#define ONE ((uint64_t)1 << 32)
++
++void mix_resampler_set_rate(struct mix_resampler *r, double in_rate, double out_rate)
++{
++    double step = in_rate / out_rate;
++    if (step < 1.0 / 64) step = 1.0 / 64;
++    if (step > 64.0) step = 64.0;
++    r->step = (uint64_t)(step * (double)ONE + 0.5);
++}
++
++void mix_resampler_init(struct mix_resampler *r, double in_rate, double out_rate)
++{
++    memset(r, 0, sizeof(*r));
++    mix_resampler_set_rate(r, in_rate, out_rate);
++}
++
++uint64_t mix_resampler_input_for(const struct mix_resampler *r, uint64_t out_frames)
++{
++    return (r->pos + out_frames * r->step) >> 32;
++}
++
++uint64_t mix_resampler_output_for(const struct mix_resampler *r, uint64_t in_frames)
++{
++    /* largest N with pos + N * step < (in_frames + 1) * 2^32 */
++    uint64_t limit = (in_frames + 1) * ONE - r->pos;
++    return (limit - 1) / r->step;
++}
++
++unsigned int mix_resampler_run(struct mix_resampler *r, const float *in, unsigned int in_frames,
++                               float *out, unsigned int out_frames)
++{
++    unsigned int i, used = 0, c;
++
++    for (i = 0; i < out_frames; i++)
++    {
++        float t = (float)(r->pos >> 8) * (1.0f / 16777216.0f);
++        for (c = 0; c < 2; c++)
++        {
++            /* 4-point, 3rd-order Hermite between hist[1] and hist[2] */
++            float xm1 = r->hist[0][c], x0 = r->hist[1][c], x1 = r->hist[2][c], x2 = r->hist[3][c];
++            float c1 = 0.5f * (x1 - xm1);
++            float c2 = xm1 - 2.5f * x0 + 2.0f * x1 - 0.5f * x2;
++            float c3 = 0.5f * (x2 - xm1) + 1.5f * (x0 - x1);
++            out[2 * i + c] = ((c3 * t + c2) * t + c1) * t + x0;
++        }
++        r->pos += r->step;
++        while (r->pos >= ONE)
++        {
++            r->pos -= ONE;
++            memmove(r->hist[0], r->hist[1], 3 * sizeof(r->hist[0]));
++            if (used < in_frames)
++            {
++                r->hist[3][0] = in[2 * used];
++                r->hist[3][1] = in[2 * used + 1];
++                used++;
++            }
++            /* else: caller gave less than mix_resampler_input_for(): hold the last value */
++        }
++    }
++    return used;
++}
++
++/* ---- measurement ------------------------------------------------------------------------ */
++
++#define CROSS_THRESHOLD 0.001f   /* -60 dBFS: hysteresis of the zero-crossing detector */
++
++void mix_meter_reset(struct mix_meter *m)
++{
++    memset(m, 0, sizeof(*m));
++}
++
++void mix_meter_add(struct mix_meter *m, const float *stereo, unsigned int frames)
++{
++    unsigned int i;
++    double sumsq = 0.0;
++    float peak = m->peak;
++
++    for (i = 0; i < frames; i++)
++    {
++        float l = stereo[2 * i], r = stereo[2 * i + 1];
++        float al = fabsf(l), ar = fabsf(r);
++        sumsq += (double)l * l + (double)r * r;
++        if (al > peak) peak = al;
++        if (ar > peak) peak = ar;
++        if (l > CROSS_THRESHOLD)
++        {
++            if (m->sign < 0)
++            {
++                if (!m->crossings) m->first_cross = m->frames + i;
++                m->last_cross = m->frames + i;
++                m->crossings++;
++            }
++            m->sign = 1;
++        }
++        else if (l < -CROSS_THRESHOLD) m->sign = -1;
++    }
++    m->sumsq += sumsq;
++    m->peak = peak;
++    m->frames += frames;
++}
++
++static double to_db(double v)
++{
++    if (v <= 1e-10) return -200.0;
++    return 20.0 * log10(v);
++}
++
++double mix_meter_peak_db(const struct mix_meter *m)
++{
++    return to_db(m->peak);
++}
++
++double mix_meter_rms_db(const struct mix_meter *m)
++{
++    if (!m->frames) return -200.0;
++    return to_db(sqrt(m->sumsq / (2.0 * (double)m->frames)));
++}
++
++double mix_meter_freq(const struct mix_meter *m, double rate)
++{
++    if (m->crossings < 2 || m->last_cross <= m->first_cross) return 0.0;
++    return (double)(m->crossings - 1) * rate / (double)(m->last_cross - m->first_cross);
++}
++
++void mix_meter_format(const struct mix_meter *m, double rate, char *buf, size_t size)
++{
++    double freq = mix_meter_freq(m, rate);
++    char fbuf[32];
++
++    if (freq > 0.0) snprintf(fbuf, sizeof(fbuf), "~%.0f Hz", freq);
++    else snprintf(fbuf, sizeof(fbuf), "no tone");
++    if (m->peak <= 0.0f)
++        snprintf(buf, size, "%llu frames in %.2f s, silent", (unsigned long long)m->frames,
++                 m->frames / rate);
++    else
++        snprintf(buf, size, "%llu frames in %.2f s, peak %.1f dBFS, rms %.1f dBFS, %s",
++                 (unsigned long long)m->frames, m->frames / rate, mix_meter_peak_db(m),
++                 mix_meter_rms_db(m), fbuf);
++}
++
++void mix_accumulate(float *dst, const float *src, unsigned int frames)
++{
++    unsigned int i;
++    for (i = 0; i < 2 * frames; i++) dst[i] += src[i];
++}
++
++unsigned int mix_clamp(float *buf, unsigned int frames)
++{
++    unsigned int i, n = 0;
++    for (i = 0; i < 2 * frames; i++)
++    {
++        if (buf[i] > 1.0f) { buf[i] = 1.0f; n++; }
++        else if (buf[i] < -1.0f) { buf[i] = -1.0f; n++; }
++    }
++    return n;
++}
+diff --git a/dlls/winecoreaudio.drv/ios_mixer.h b/dlls/winecoreaudio.drv/ios_mixer.h
+new file mode 100644
+index 0000000..d6bc19a
+--- /dev/null
++++ b/dlls/winecoreaudio.drv/ios_mixer.h
+@@ -0,0 +1,127 @@
++/*
++ * WiniOS audio: sample conversion, volume, resampling and measurement for the
++ * software mixer of the iOS port of winecoreaudio.drv.
++ *
++ * No Wine and no OS dependency: tests/audio/run.sh compiles this file on the Mac.
++ *
++ * Copyright 2026 WiniOS
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#ifndef WINIOS_AUDIO_MIXER_H
++#define WINIOS_AUDIO_MIXER_H
++
++#include <stddef.h>
++#include <stdint.h>
++
++/* The mix: what Windows sees as the endpoint's mix format and what the output unit gets. */
++#define MIX_RATE      48000
++#define MIX_CHANNELS  2
++#define MIX_MAX_SRC_CHANNELS 32   /* source channels beyond this are dropped */
++
++enum mix_sample
++{
++    MIX_SAMPLE_U8,
++    MIX_SAMPLE_S16,
++    MIX_SAMPLE_S24,      /* packed, 3 bytes */
++    MIX_SAMPLE_S24_32,   /* 24 valid bits in a 32-bit container: same as S32 */
++    MIX_SAMPLE_S32,
++    MIX_SAMPLE_F32,
++    MIX_SAMPLE_F64,
++    MIX_SAMPLE_INVALID
++};
++
++struct mix_format
++{
++    enum mix_sample sample;
++    unsigned int channels;
++    unsigned int block_align;   /* bytes per frame */
++    unsigned int rate;
++    uint32_t channel_mask;      /* WAVEFORMATEXTENSIBLE dwChannelMask, 0 = default for the count */
++};
++
++/* Parse what a WAVEFORMATEX(TENSIBLE) says: tag 1 = PCM, 3 = IEEE float, 0xfffe = extensible
++ * with is_float_subformat / is_pcm_subformat from its SubFormat. Returns MIX_SAMPLE_INVALID
++ * for anything the mixer cannot read. */
++enum mix_sample mix_sample_from_wave(unsigned int tag, int is_pcm_subformat, int is_float_subformat,
++                                     unsigned int bits, unsigned int valid_bits);
++const char *mix_sample_name(enum mix_sample s);
++
++/* Gains from each source channel into left and right. */
++struct mix_matrix
++{
++    unsigned int channels;
++    float l[MIX_MAX_SRC_CHANNELS];
++    float r[MIX_MAX_SRC_CHANNELS];
++};
++
++/* Downmix rule (from the channel mask, or the default layout for the channel count) times the
++ * per-channel volume (NULL = 1.0). Mono goes to both sides at full level; front centre and
++ * surround channels go in at -3 dB, LFE is dropped, unknown positions alternate left/right. */
++void mix_matrix_init(struct mix_matrix *m, unsigned int channels, uint32_t mask, const float *volumes);
++
++/* Convert 'frames' frames of 'src' (in format f) into interleaved float stereo, through m. */
++void mix_to_stereo(const struct mix_format *f, const struct mix_matrix *m, const void *src,
++                   unsigned int frames, float *dst);
++
++/* Write 'frames' frames of silence in format f. */
++void mix_silence(const struct mix_format *f, void *dst, unsigned int frames);
++
++/* Streaming resampler, 4-point cubic Hermite, float stereo, phase in 32.32 fixed point. */
++struct mix_resampler
++{
++    uint64_t pos;       /* fraction between hist[1] and hist[2], 0 .. 2^32-1 */
++    uint64_t step;      /* in_rate / out_rate in 32.32 */
++    float hist[4][2];
++};
++
++void mix_resampler_init(struct mix_resampler *r, double in_rate, double out_rate);
++void mix_resampler_set_rate(struct mix_resampler *r, double in_rate, double out_rate);
++/* Input frames that producing 'out_frames' outputs consumes. */
++uint64_t mix_resampler_input_for(const struct mix_resampler *r, uint64_t out_frames);
++/* Largest number of outputs that consumes at most 'in_frames' inputs. */
++uint64_t mix_resampler_output_for(const struct mix_resampler *r, uint64_t in_frames);
++/* Produce 'out_frames' outputs; consumes exactly mix_resampler_input_for(out_frames) frames of
++ * 'in' (the caller provides them). Returns the number of inputs consumed. */
++unsigned int mix_resampler_run(struct mix_resampler *r, const float *in, unsigned int in_frames,
++                               float *out, unsigned int out_frames);
++
++/* Level and frequency measurement of a float stereo signal. */
++struct mix_meter
++{
++    uint64_t frames;        /* frames measured */
++    double sumsq;           /* sum of squares, both channels */
++    float peak;             /* largest absolute sample */
++    int sign;               /* zero-crossing detector state on the left channel: -1, 0, +1 */
++    uint64_t crossings;     /* positive-going crossings of the left channel */
++    uint64_t first_cross, last_cross;   /* frame index of the first and the last crossing */
++    uint64_t clipped;       /* samples beyond full scale (mix output only) */
++};
++
++void mix_meter_reset(struct mix_meter *m);
++void mix_meter_add(struct mix_meter *m, const float *stereo, unsigned int frames);
++double mix_meter_peak_db(const struct mix_meter *m);
++double mix_meter_rms_db(const struct mix_meter *m);
++double mix_meter_freq(const struct mix_meter *m, double rate);   /* 0 when unknown */
++/* "96000 frames in 2.00 s, peak -6.0 dBFS, rms -9.0 dBFS, ~440 Hz" */
++void mix_meter_format(const struct mix_meter *m, double rate, char *buf, size_t size);
++
++/* Add src into dst (both interleaved stereo). */
++void mix_accumulate(float *dst, const float *src, unsigned int frames);
++/* Clamp to [-1, 1]; returns the number of samples that were beyond. */
++unsigned int mix_clamp(float *buf, unsigned int frames);
++
++#endif
+diff --git a/dlls/winecoreaudio.drv/ios_output.m b/dlls/winecoreaudio.drv/ios_output.m
+new file mode 100644
+index 0000000..d9e622d
+--- /dev/null
++++ b/dlls/winecoreaudio.drv/ios_output.m
+@@ -0,0 +1,356 @@
++/*
++ * WiniOS audio: the output unit and the audio session.
++ *
++ * iOS: AVAudioSession (category, preferred rate and IO buffer, activation, interruption,
++ * route change, media services reset, app background/foreground) and the RemoteIO unit.
++ * macOS (tests/audio/run.sh only): the default output unit, no session. Everything else is the
++ * same, so the host test runs the code path of the phone except for the session.
++ *
++ * The unit's client format is the mix format (48 kHz float stereo): when the hardware runs at
++ * another rate (Bluetooth hands-free, some headphones) the unit converts, and the Windows
++ * program's mix format never changes.
++ *
++ * Copyright 2026 WiniOS
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#include "ios_audio.h"
++
++#ifdef WINIOS_AUDIO
++
++#include <stdio.h>
++#include <string.h>
++#import <Foundation/Foundation.h>
++#import <AudioToolbox/AudioToolbox.h>
++#if TARGET_OS_IPHONE
++#import <AVFAudio/AVFAudio.h>
++#endif
++
++#include "ios_mixer.h"
++
++static AudioComponentInstance unit;
++static BOOL unit_initialized;
++
++static OSStatus render_cb(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts,
++                          UInt32 bus, UInt32 frames, AudioBufferList *data)
++{
++    UInt32 i;
++
++    if (data->mNumberBuffers != 1 || data->mBuffers[0].mDataByteSize < frames * MIX_CHANNELS * sizeof(float))
++    {
++        /* not the format we set: never happens, but don't write past the buffers */
++        for (i = 0; i < data->mNumberBuffers; i++)
++            memset(data->mBuffers[i].mData, 0, data->mBuffers[i].mDataByteSize);
++        *flags |= kAudioUnitRenderAction_OutputIsSilence;
++        return noErr;
++    }
++    audio_render(data->mBuffers[0].mData, frames);
++    if (audio_settings.mute) *flags |= kAudioUnitRenderAction_OutputIsSilence;
++    return noErr;
++}
++
++#if TARGET_OS_IPHONE
++
++static const char *category_name(void)
++{
++    switch (audio_settings.category)
++    {
++    case 1: return "ambient";
++    case 2: return "solo ambient";
++    }
++    return "playback";
++}
++
++static void log_error(const char *what, NSError *err)
++{
++    audio_log("%s failed: %s", what, err ? [[err description] UTF8String] : "(no error)");
++}
++
++static void configure_session(void)
++{
++    AVAudioSession *s = [AVAudioSession sharedInstance];
++    AVAudioSessionCategory cat = AVAudioSessionCategoryPlayback;
++    AVAudioSessionCategoryOptions opts = 0;
++    NSError *err = nil;
++
++    if (audio_settings.category == 1) cat = AVAudioSessionCategoryAmbient;
++    else if (audio_settings.category == 2) cat = AVAudioSessionCategorySoloAmbient;
++    if (audio_settings.mix_with_others && audio_settings.category == 0)
++        opts |= AVAudioSessionCategoryOptionMixWithOthers;
++
++    if (![s setCategory:cat mode:AVAudioSessionModeDefault options:opts error:&err])
++        log_error("setCategory", err);
++    err = nil;
++    if (![s setPreferredSampleRate:audio_settings.hw_rate error:&err])
++        log_error("setPreferredSampleRate", err);
++    err = nil;
++    if (![s setPreferredIOBufferDuration:(double)audio_settings.io_frames / MIX_RATE error:&err])
++        log_error("setPreferredIOBufferDuration", err);
++}
++
++static const char *route_reason(NSUInteger r)
++{
++    switch (r)
++    {
++    case AVAudioSessionRouteChangeReasonNewDeviceAvailable: return "new device";
++    case AVAudioSessionRouteChangeReasonOldDeviceUnavailable: return "device gone";
++    case AVAudioSessionRouteChangeReasonCategoryChange: return "category change";
++    case AVAudioSessionRouteChangeReasonOverride: return "override";
++    case AVAudioSessionRouteChangeReasonWakeFromSleep: return "wake from sleep";
++    case AVAudioSessionRouteChangeReasonNoSuitableRouteForCategory: return "no route for category";
++    case AVAudioSessionRouteChangeReasonRouteConfigurationChange: return "configuration change";
++    }
++    return "unknown";
++}
++
++static void register_observers(void)
++{
++    static BOOL done;
++    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
++
++    if (done) return;
++    done = YES;
++
++    /* iOS 27: deactivation by the system (call, Siri, another app) and the resumption hint */
++    [nc addObserverForName:AVAudioSessionDidBecomeInactiveNotification object:nil queue:nil
++                usingBlock:^(NSNotification *n) {
++        AVAudioSessionDeactivationContext *ctx = n.userInfo[AVAudioSessionDeactivationContextKey];
++        if (ctx && ctx.source == AVAudioSessionDeactivationSourceApp) return;   /* our own setActive:NO */
++        audio_event(AUDIO_EVENT_INTERRUPTED, "session deactivated by the system");
++    }];
++    [nc addObserverForName:AVAudioSessionResumptionRecommendationNotification object:nil queue:nil
++                usingBlock:^(NSNotification *n) {
++        AVAudioSessionResumptionContext *ctx = n.userInfo[AVAudioSessionResumptionContextKey];
++        audio_event(AUDIO_EVENT_RESUMED, ctx && ctx.recommendation == AVAudioSessionResumptionRecommendationShouldResume
++                    ? "should resume" : "resuming anyway");
++    }];
++    /* the older interruption notification (deprecated in iOS 27, still posted): duplicates are
++     * ignored by audio_event() */
++#pragma clang diagnostic push
++#pragma clang diagnostic ignored "-Wdeprecated-declarations"
++    [nc addObserverForName:AVAudioSessionInterruptionNotification object:nil queue:nil
++                usingBlock:^(NSNotification *n) {
++        NSDictionary *info = n.userInfo;
++        NSUInteger type = [info[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
++        if (type == AVAudioSessionInterruptionTypeBegan)
++        {
++            /* "began" delivered on return from suspension describes the past: restart */
++            NSNumber *reason = info[@"AVAudioSessionInterruptionReasonKey"];
++            NSNumber *was_suspended = info[@"AVAudioSessionInterruptionWasSuspendedKey"];
++            if ((reason && [reason unsignedIntegerValue] == 1) || [was_suspended boolValue])
++                audio_event(AUDIO_EVENT_FOREGROUND, "interruption of a suspended app");
++            else
++                audio_event(AUDIO_EVENT_INTERRUPTED, reason ? [[reason stringValue] UTF8String] : NULL);
++        }
++        else
++        {
++            NSUInteger opts = [info[AVAudioSessionInterruptionOptionKey] unsignedIntegerValue];
++            audio_event(AUDIO_EVENT_RESUMED, (opts & AVAudioSessionInterruptionOptionShouldResume)
++                        ? "should resume" : "resuming anyway");
++        }
++    }];
++#pragma clang diagnostic pop
++    [nc addObserverForName:AVAudioSessionRouteChangeNotification object:nil queue:nil
++                usingBlock:^(NSNotification *n) {
++        char desc[512], line[640];
++        NSUInteger reason = [n.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
++        output_describe(desc, sizeof(desc));
++        snprintf(line, sizeof(line), "%s; now %s", route_reason(reason), desc);
++        audio_event(AUDIO_EVENT_ROUTE_CHANGED, line);
++    }];
++    [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification object:nil queue:nil
++                usingBlock:^(NSNotification *n) {
++        audio_event(AUDIO_EVENT_RESET, NULL);
++    }];
++    /* UIKit's notification names, by value: the driver doesn't link UIKit */
++    [nc addObserverForName:@"UIApplicationDidEnterBackgroundNotification" object:nil queue:nil
++                usingBlock:^(NSNotification *n) {
++        audio_event(AUDIO_EVENT_BACKGROUND, NULL);
++    }];
++    [nc addObserverForName:@"UIApplicationWillEnterForegroundNotification" object:nil queue:nil
++                usingBlock:^(NSNotification *n) {
++        audio_event(AUDIO_EVENT_FOREGROUND, NULL);
++    }];
++}
++
++#endif /* TARGET_OS_IPHONE */
++
++int output_open(void)
++{
++    AudioComponentDescription desc = { 0 };
++    AudioStreamBasicDescription fmt = { 0 };
++    AURenderCallbackStruct cb = { 0 };
++    AudioComponent comp;
++    UInt32 max_frames = 4096;
++    OSStatus sc;
++
++    if (unit) return 0;
++    @autoreleasepool
++    {
++#if TARGET_OS_IPHONE
++        configure_session();
++        register_observers();
++#endif
++        desc.componentType = kAudioUnitType_Output;
++#if TARGET_OS_IPHONE
++        desc.componentSubType = kAudioUnitSubType_RemoteIO;
++#else
++        desc.componentSubType = kAudioUnitSubType_DefaultOutput;
++#endif
++        desc.componentManufacturer = kAudioUnitManufacturer_Apple;
++        if (!(comp = AudioComponentFindNext(NULL, &desc)))
++        {
++            audio_log("no output audio unit");
++            return -1;
++        }
++        if ((sc = AudioComponentInstanceNew(comp, &unit)))
++        {
++            audio_log("AudioComponentInstanceNew failed: %d", (int)sc);
++            unit = NULL;
++            return sc;
++        }
++
++        fmt.mSampleRate = MIX_RATE;
++        fmt.mFormatID = kAudioFormatLinearPCM;
++        fmt.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
++        fmt.mBytesPerPacket = MIX_CHANNELS * sizeof(float);
++        fmt.mFramesPerPacket = 1;
++        fmt.mBytesPerFrame = MIX_CHANNELS * sizeof(float);
++        fmt.mChannelsPerFrame = MIX_CHANNELS;
++        fmt.mBitsPerChannel = 32;
++        if ((sc = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0,
++                                       &fmt, sizeof(fmt))))
++            audio_log("setting the stream format failed: %d", (int)sc);
++        else if ((sc = AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice,
++                                            kAudioUnitScope_Global, 0, &max_frames, sizeof(max_frames))))
++            audio_log("setting the maximum frames per slice failed: %d", (int)sc);
++        if (!sc)
++        {
++            cb.inputProc = render_cb;
++            if ((sc = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input,
++                                           0, &cb, sizeof(cb))))
++                audio_log("setting the render callback failed: %d", (int)sc);
++        }
++        if (!sc && (sc = AudioUnitInitialize(unit)))
++            audio_log("AudioUnitInitialize failed: %d", (int)sc);
++        if (sc)
++        {
++            AudioComponentInstanceDispose(unit);
++            unit = NULL;
++            return sc;
++        }
++        unit_initialized = YES;
++    }
++    return 0;
++}
++
++int output_start(void)
++{
++    OSStatus sc;
++
++    if (!unit) return -1;
++    @autoreleasepool
++    {
++#if TARGET_OS_IPHONE
++        NSError *err = nil;
++        if (![[AVAudioSession sharedInstance] setActive:YES error:&err])
++        {
++            log_error("activating the audio session", err);
++            return (err && [err code]) ? (int)[err code] : -2;
++        }
++#endif
++        if ((sc = AudioOutputUnitStart(unit)))
++        {
++            audio_log("AudioOutputUnitStart failed: %d", (int)sc);
++            return sc;
++        }
++    }
++    return 0;
++}
++
++void output_stop(void)
++{
++    if (!unit) return;
++    @autoreleasepool
++    {
++        AudioOutputUnitStop(unit);
++#if TARGET_OS_IPHONE
++        /* let the music app the user was listening to continue */
++        [[AVAudioSession sharedInstance] setActive:NO
++                                       withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
++                                             error:nil];
++#endif
++    }
++}
++
++void output_close(void)
++{
++    if (!unit) return;
++    AudioOutputUnitStop(unit);
++    if (unit_initialized) AudioUnitUninitialize(unit);
++    AudioComponentInstanceDispose(unit);
++    unit = NULL;
++    unit_initialized = NO;
++}
++
++unsigned int output_io_frames(void)
++{
++#if TARGET_OS_IPHONE
++    @autoreleasepool
++    {
++        double d = [[AVAudioSession sharedInstance] IOBufferDuration];
++        if (d > 0) return (unsigned int)(d * MIX_RATE + 0.5);
++    }
++#endif
++    return audio_settings.io_frames;
++}
++
++double output_latency_seconds(void)
++{
++#if TARGET_OS_IPHONE
++    @autoreleasepool
++    {
++        return [[AVAudioSession sharedInstance] outputLatency];
++    }
++#else
++    return 0.0;
++#endif
++}
++
++void output_describe(char *buf, size_t size)
++{
++#if TARGET_OS_IPHONE
++    @autoreleasepool
++    {
++        AVAudioSession *s = [AVAudioSession sharedInstance];
++        NSMutableString *ports = [NSMutableString string];
++        for (AVAudioSessionPortDescription *p in s.currentRoute.outputs)
++            [ports appendFormat:@"%@%@ (%@)", ports.length ? @", " : @"", p.portName, p.portType];
++        snprintf(buf, size, "route %s, hardware %.0f Hz, io buffer %.0f frames (%.1f ms), output latency %.1f ms, "
++                 "category %s%s",
++                 ports.length ? [ports UTF8String] : "none", s.sampleRate, s.IOBufferDuration * s.sampleRate,
++                 s.IOBufferDuration * 1000.0, s.outputLatency * 1000.0, category_name(),
++                 audio_settings.mix_with_others ? " (mixes with others)" : "");
++    }
++#else
++    AudioStreamBasicDescription hw = { 0 };
++    UInt32 len = sizeof(hw);
++    if (unit) AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &hw, &len);
++    snprintf(buf, size, "macOS default output unit, hardware %.0f Hz (host test)", hw.mSampleRate);
++#endif
++}
++
++#endif /* WINIOS_AUDIO */
+-- 
+2.54.0 (Apple Git-157)
+

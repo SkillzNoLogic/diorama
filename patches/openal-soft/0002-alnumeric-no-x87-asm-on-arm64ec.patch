@@ -1,0 +1,22 @@
+# arm64ec predefines __x86_64__: keep it out of the two x87 inline-asm paths (constraints t / =t
+# do not exist on ARM). Applied by scripts/bootstrap-openal-soft.sh.
+--- a/common/alnumeric.h
++++ b/common/alnumeric.h
+@@ -172,7 +172,7 @@
+     __asm fistp i
+     return i;
+ 
+-#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__i386__) || defined(__x86_64__)) \
++#elif (defined(__GNUC__) || defined(__clang__)) && (defined(__i386__) || defined(__x86_64__)) && !defined(__arm64ec__) \
+     && !defined(__SSE_MATH__)
+ 
+     int i;
+@@ -247,7 +247,7 @@
+ [[nodiscard]] inline
+ auto fast_roundf(float f) noexcept -> float
+ {
+-#if (defined(__GNUC__) || defined(__clang__)) && (defined(__i386__) || defined(__x86_64__)) \
++#if (defined(__GNUC__) || defined(__clang__)) && (defined(__i386__) || defined(__x86_64__)) && !defined(__arm64ec__) \
+     && !defined(__SSE_MATH__)
+ 
+     float out;

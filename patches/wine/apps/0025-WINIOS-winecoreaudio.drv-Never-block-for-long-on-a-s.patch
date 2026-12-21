@@ -1,0 +1,62 @@
+From 3be16cf26eec926b24b83114a75d08cb29545543 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 18:59:40 +1100
+Subject: [PATCH 25/25] WINIOS: winecoreaudio.drv: Never block for long on a
+ stream lock when reporting.
+
+---
+ dlls/winecoreaudio.drv/ios_audio.c | 24 ++++++++++++++----------
+ 1 file changed, 14 insertions(+), 10 deletions(-)
+
+diff --git a/dlls/winecoreaudio.drv/ios_audio.c b/dlls/winecoreaudio.drv/ios_audio.c
+index 921840d..addac7d 100644
+--- a/dlls/winecoreaudio.drv/ios_audio.c
++++ b/dlls/winecoreaudio.drv/ios_audio.c
+@@ -578,9 +578,12 @@ static void report_stream(struct ios_stream *s, const char *why)
+     struct mix_meter m;
+     UINT32 underruns, misses;
+     UINT64 unheard;
++    unsigned int i;
+     char extra[64] = "";
+ 
+-    os_unfair_lock_lock(&s->lock);
++    /* bounded (100 ms): at process exit a killed Wine thread may still own the lock */
++    for (i = 0; i < 1000 && !os_unfair_lock_trylock(&s->lock); i++) usleep(100);
++    if (i == 1000) return;
+     m = s->meter;
+     unheard = s->unheard_frames;
+     s->unheard_frames = 0;
+@@ -611,20 +614,21 @@ static void report_summary(const char *why)
+ {
+     char meter[256];
+     struct ios_stream *s;
+-    unsigned int n = 0;
++    unsigned int n = 0, i;
+ 
+     if (atomic_exchange(&summary_done, 1)) return;
+-    os_unfair_lock_lock(&streams_lock);
+-    for (s = stream_list; s; s = s->next)
++    for (i = 0; i < 1000 && !os_unfair_lock_trylock(&streams_lock); i++) usleep(100);
++    if (i < 1000)
+     {
+-        n++;
+-        report_stream(s, why);
++        for (s = stream_list; s; s = s->next)
++        {
++            n++;
++            report_stream(s, why);
++        }
++        os_unfair_lock_unlock(&streams_lock);
+     }
+-    os_unfair_lock_unlock(&streams_lock);
+ 
+-    os_unfair_lock_lock(&render_lock);
+-    mix_meter_format(&out_meter, MIX_RATE, meter, sizeof(meter));
+-    os_unfair_lock_unlock(&render_lock);
++    mix_meter_format(&out_meter, MIX_RATE, meter, sizeof(meter));   /* racy read, only for the log */
+     audio_log("output at %s: %u streams made, %u open; mix %s; %llu clipped samples; %llu callbacks, "
+               "io buffer %u frames; %u gaps without output (%.2f s, %llu frames), %u failed starts%s",
+               why, next_stream_id - 1, n, meter, (unsigned long long)out_clipped,
+-- 
+2.54.0 (Apple Git-157)
+

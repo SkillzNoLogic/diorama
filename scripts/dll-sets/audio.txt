@@ -1,0 +1,68 @@
+# Wine builtin modules for sound (docs/m4/audio.md), staged with --apps by
+# scripts/stage-wine-runtime.sh: WASAPI (mmdevapi), winmm's wave mapper and codecs (msacm32.drv,
+# *.acm), DirectSound (+ dsdmo effects), XAudio2 / X3DAudio / XAPOFX / XACT (Wine's FAudio inside),
+# avrt (MMCSS), midimap. winmm.dll and msacm32.dll are already in apps.txt. About 46 MB unpacked
+# (ARM64X with 64 KB section alignment; each xaudio2_*/xactengine* carries its own FAudio).
+# Regenerate (closure of the tests/pe-audio programs plus every audio module, minus apps.txt,
+# accessories.txt and runtimes.txt):
+#   scripts/dll-closure.py --wine-build build/wine-ios-audio \
+#     --seed mmdevapi.dll,dsound.dll,dsdmo.dll,avrt.dll,msacm32.drv,midimap.dll,<codecs>,<xaudio2_*>,... \
+#     tests/pe-audio/build/*-aarch64.exe
+# Left out: xactengine3_7.dll, which imports mfreadwrite and with it Media Foundation, d3d9 and
+# wined3d (belongs with the graphics set).
+# The driver has no PE side: scripts/stage-wine-runtime.sh copies its Unix library
+# (dlls/winecoreaudio.drv/winecoreaudio.so) and stages this set only when the Wine build has it
+# (a build of the winios/audio branch); builds without it stage exactly what they did before.
+avrt.dll
+dsdmo.dll
+dsound.dll
+imaadp32.acm
+l3codeca.acm
+midimap.dll
+mmdevapi.dll
+msacm32.drv
+msadp32.acm
+msg711.acm
+msgsm32.acm
+x3daudio1_0.dll
+x3daudio1_1.dll
+x3daudio1_2.dll
+x3daudio1_3.dll
+x3daudio1_4.dll
+x3daudio1_5.dll
+x3daudio1_6.dll
+x3daudio1_7.dll
+xactengine2_0.dll
+xactengine2_4.dll
+xactengine2_7.dll
+xactengine2_9.dll
+xactengine3_0.dll
+xactengine3_1.dll
+xactengine3_2.dll
+xactengine3_3.dll
+xactengine3_4.dll
+xactengine3_5.dll
+xactengine3_6.dll
+xapofx1_1.dll
+xapofx1_2.dll
+xapofx1_3.dll
+xapofx1_4.dll
+xapofx1_5.dll
+xaudio2_0.dll
+xaudio2_1.dll
+xaudio2_2.dll
+xaudio2_3.dll
+xaudio2_4.dll
+xaudio2_5.dll
+xaudio2_6.dll
+xaudio2_7.dll
+xaudio2_8.dll
+xaudio2_9.dll
+# XAudio 2.8/2.9 import Media Foundation (xWMA decoding); closure from scripts/dll-closure.py,
+# found missing on the phone 2026-12-21 (LoadLibrary(xaudio2_9.dll) failed with mfplat.dll not found)
+mfplat.dll
+mfreadwrite.dll
+mf.dll
+rtworkq.dll
+evr.dll
+dxva2.dll

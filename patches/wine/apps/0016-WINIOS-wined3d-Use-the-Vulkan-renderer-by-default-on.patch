@@ -1,7 +1,7 @@
 From ac937794b2dbe3dc16288ae0f5c178b22998fe2d Mon Sep 17 00:00:00 2001
 From: WiniOS <noreply@winios.invalid>
 Date: Mon, 21 Dec 2026 18:41:53 +1100
-Subject: [PATCH 16/21] WINIOS: wined3d: Use the Vulkan renderer by default on
+Subject: [PATCH 16/25] WINIOS: wined3d: Use the Vulkan renderer by default on
  iOS.
 
 There is no OpenGL on iOS here; Vulkan goes through MoltenVK. WINE_D3D_CONFIG=renderer=...

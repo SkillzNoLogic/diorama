@@ -1,7 +1,7 @@
 From 63f53e6358058a4a5c5cf0c4a4a7b9a90834c8da Mon Sep 17 00:00:00 2001
 From: WiniOS <noreply@winios.invalid>
 Date: Mon, 21 Dec 2026 18:42:03 +1100
-Subject: [PATCH 13/21] WINIOS: wineuikit.drv, xinput: Relative mouse, cursor
+Subject: [PATCH 13/25] WINIOS: wineuikit.drv, xinput: Relative mouse, cursor
  state and an XInput backend for the iOS app.
 
 wineuikit.drv: __wine_uikit_mouse_event (relative motion, X buttons, both wheels) in the input
