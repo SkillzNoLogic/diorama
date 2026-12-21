@@ -1,0 +1,279 @@
+From 342f50efd77f719518ff03f259a25ae428bb1753 Mon Sep 17 00:00:00 2001
+From: WiniOS <winios@localhost>
+Date: Tue, 22 Dec 2026 00:13:43 +1100
+Subject: [PATCH 21/23] [WINIOS] Interpreter: inline the operand decoders, keep
+ the instruction pointer in a register
+
+GetEd, GetEb, GetGd, GetEx and friends are out-of-line functions in
+x64run_private.c that take the address of the caller's "addr". That address
+escapes, so in Run() and the other interpreter loops "addr" lives on the stack:
+every opcode, ModRM and immediate fetch was a reload and a store.
+
+Add always_inline copies (GetEd_inl ... GetECommonEA_inl) in x64run_private.h,
+used by the GETED/GETGD/... macros of modrm.h. The 64-bit addressing forms
+are decoded inline; the 16/32-bit forms (is32bits, 0x67) go to the out-of-line
+code (GetECommonEA_slow, the former GetECommonEA) through a temporary, so
+"addr" itself never escapes. INT3 passes a copy to EmuInt3 for the same
+reason. The decoding itself is unchanged.
+
+Mac host, interpreter: Crispy Doom timedemo -8.6 % CPU cycles,
+tests/perf +3 % geometric mean (docs/perf/interpreter.md).
+---
+ src/emu/modrm.h          |  30 ++++-----
+ src/emu/x64run.c         |   6 +-
+ src/emu/x64run_private.c |   9 +--
+ src/emu/x64run_private.h | 128 +++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 153 insertions(+), 20 deletions(-)
+
+diff --git a/src/emu/modrm.h b/src/emu/modrm.h
+index e94e677..24c11a4 100644
+--- a/src/emu/modrm.h
++++ b/src/emu/modrm.h
+@@ -49,27 +49,27 @@
+ #define GETVY               opvy=getYMM(test->emu, vex.v)
+ #define GETVD               opvd=&test->emu->regs[vex.v]
+ #else
+-#define GETED(D)            oped=GetEd(emu, &addr, rex, nextop, D)
++#define GETED(D)            oped=GetEd_inl(emu, &addr, rex, nextop, D)
+ #define GETE1(D)            GETED(D)
+ #define GETE2(D)            GETED(D)
+ #define GETE4(D)            GETED(D)
+ #define GETE8(D)            GETED(D)
+ #define GETET(D)            GETED(D)
+ #define GETE8xw(D)          GETED(D)
+-#define GETGD               opgd=GetGd(emu, &addr, rex, nextop)
+-#define GETEB(D)            oped=GetEb(emu, &addr, rex, nextop, D)
+-#define GETGB               opgd=GetGb(emu, &addr, rex, nextop)
+-#define GETEW(D)            oped=GetEw(emu, &addr, rex, nextop, D)
+-#define GETGW               opgd=GetGw(emu, &addr, rex, nextop)
+-#define GETEX(D)            opex=GetEx(emu, &addr, rex, nextop, D)
++#define GETGD               opgd=GetGd_inl(emu, &addr, rex, nextop)
++#define GETEB(D)            oped=GetEb_inl(emu, &addr, rex, nextop, D)
++#define GETGB               opgd=GetGb_inl(emu, &addr, rex, nextop)
++#define GETEW(D)            oped=GetEd_inl(emu, &addr, rex, nextop, D)
++#define GETGW               opgd=GetGd_inl(emu, &addr, rex, nextop)
++#define GETEX(D)            opex=GetEx_inl(emu, &addr, rex, nextop, D)
+ #define GETEX2(D)           GETEX(D)
+ #define GETEX4(D)           GETEX(D)
+ #define GETEX8(D)           GETEX(D)
+-#define GETGX               opgx=GetGx(emu, &addr, rex, nextop)
++#define GETGX               opgx=GetGx_inl(emu, &addr, rex, nextop)
+ #define GETGY               opgy=GetGy(emu, &addr, rex, nextop)
+ #define GETEY               opey=MODREG?getYMM(emu, (nextop&0x07)+(rex.b<<3)):((sse_regs_t*)((uintptr_t)opex+16))
+-#define GETEM(D)            opem=GetEm(emu, &addr, rex, nextop, D)
+-#define GETGM               opgm=GetGm(emu, &addr, rex, nextop)
++#define GETEM(D)            opem=GetEm_inl(emu, &addr, rex, nextop, D)
++#define GETGM               opgm=GetGm_inl(emu, &addr, rex, nextop)
+ #define GETVX               opvx=getXMM(emu, vex.v)
+ #define GETVY               opvy=getYMM(emu, vex.v)
+ #define GETVD               opvd=&emu->regs[vex.v]
+@@ -89,11 +89,11 @@
+ #define VY  opvy
+ #define EM  opem
+ #define GM  opgm
+-#define FAKEED(D)           GetEd(emu, &addr, rex, nextop, D)
+-#define GETEA(D)            GetEA(emu, &addr, rex, nextop, D)
+-#define _GETED(D)           oped=GetEd(emu, &addr, rex, nextop, D)
+-#define _GETEB(D)           oped=GetEb(emu, &addr, rex, nextop, D)
+-#define _GETEX(D)           opex=GetEx(emu, &addr, rex, nextop, D)
++#define FAKEED(D)           GetEd_inl(emu, &addr, rex, nextop, D)
++#define GETEA(D)            GetEA_inl(emu, &addr, rex, nextop, D)
++#define _GETED(D)           oped=GetEd_inl(emu, &addr, rex, nextop, D)
++#define _GETEB(D)           oped=GetEb_inl(emu, &addr, rex, nextop, D)
++#define _GETEX(D)           opex=GetEx_inl(emu, &addr, rex, nextop, D)
+ 
+ #define MODREG  ((nextop&0xC0)==0xC0)
+ 
+diff --git a/src/emu/x64run.c b/src/emu/x64run.c
+index 9465f41..99104e7 100644
+--- a/src/emu/x64run.c
++++ b/src/emu/x64run.c
+@@ -1726,7 +1726,11 @@ x64emurun:
+         case 0xCC:                      /* INT 3 */
+             R_RIP = addr;   // update RIP
+             #ifndef TEST_INTERPRETER
+-            EmuInt3(emu, &addr);
++            {
++                uintptr_t int3addr = addr;  // a copy: "addr" must not escape (keeps it in a register)
++                EmuInt3(emu, &int3addr);
++                addr = int3addr;
++            }
+             if(emu->quit) goto fini;    // R_RIP is up to date when returning from x64Int3
+             addr = R_RIP;
+             #endif
+diff --git a/src/emu/x64run_private.c b/src/emu/x64run_private.c
+index 498f395..443a3a9 100644
+--- a/src/emu/x64run_private.c
++++ b/src/emu/x64run_private.c
+@@ -310,8 +310,9 @@ reg64_t* GetECommon32O(x64emu_t* emu, uintptr_t* addr, rex_t rex, uint8_t m, uin
+     }
+ }
+ 
+-// effective address only (LEA, GetEA): never redirected
+-static reg64_t* GetECommonEA(x64emu_t* emu, uintptr_t* addr, rex_t rex, uint8_t m, uint8_t delta)
++// effective address only (LEA, GetEA): never redirected. All modes; the 64-bit one is also
++// inlined into the interpreter as GetECommonEA_inl (x64run_private.h).
++reg64_t* GetECommonEA_slow(x64emu_t* emu, uintptr_t* addr, rex_t rex, uint8_t m, uint8_t delta)
+ {
+     if(rex.is32bits && rex.is67)
+         return GetECommon_16(emu, addr, m, rex.offset);
+@@ -350,7 +351,7 @@ static reg64_t* GetECommonEA(x64emu_t* emu, uintptr_t* addr, rex_t rex, uint8_t
+ // address of a memory operand: WiniOS relocates the KUSER_SHARED_DATA page (winios_usd.h)
+ reg64_t* GetECommon(x64emu_t* emu, uintptr_t* addr, rex_t rex, uint8_t m, uint8_t delta)
+ {
+-    return (reg64_t*)winios_usd_redirect((uintptr_t)GetECommonEA(emu, addr, rex, m, delta));
++    return (reg64_t*)winios_usd_redirect((uintptr_t)GetECommonEA_slow(emu, addr, rex, m, delta));
+ }
+ 
+ reg64_t* GetEb(x64emu_t *emu, uintptr_t* addr, rex_t rex, uint8_t v, uint8_t delta)
+@@ -532,7 +533,7 @@ uintptr_t GetEA(x64emu_t *emu, uintptr_t* addr, rex_t rex, uint8_t v, uint8_t de
+     uint8_t m = v&0xC7;    // filter Ed
+     if(m>=0xC0) {
+          return (uintptr_t)&emu->regs[(m&0x07)+(rex.b<<3)];
+-    } else return (uintptr_t)GetECommonEA(emu, addr, rex, m, delta);
++    } else return (uintptr_t)GetECommonEA_slow(emu, addr, rex, m, delta);
+ }
+ 
+ reg64_t* GetEw16(x64emu_t *emu, uintptr_t* addr, rex_t rex, uint8_t v)
+diff --git a/src/emu/x64run_private.h b/src/emu/x64run_private.h
+index f9175c9..a7ea5b1 100644
+--- a/src/emu/x64run_private.h
++++ b/src/emu/x64run_private.h
+@@ -182,6 +182,134 @@ mmx87_regs_t* TestEm32O(x64test_t *test, uintptr_t* addr, rex_t rex, uint8_t v,
+ sse_regs_t* GetGx(x64emu_t *emu, uintptr_t* addr, rex_t rex, uint8_t v);
+ sse_regs_t* GetGy(x64emu_t *emu, uintptr_t* addr, rex_t rex, uint8_t v);
+ 
++// Operand decoding inlined into the interpreter loops (WiniOS). The out-of-line Get* functions
++// take the address of the caller's "addr", which then lives on the stack for the whole of Run():
++// every opcode and operand fetch went through a store and a reload. These always_inline copies
++// keep the common 64-bit forms in registers; the 16/32-bit addressing forms go out of line with
++// a temporary, so "addr" itself never escapes.
++reg64_t* GetECommonEA_slow(x64emu_t* emu, uintptr_t* addr, rex_t rex, uint8_t m, uint8_t delta);
++#define BOX64_ALWAYS_INLINE static inline __attribute__((always_inline))
++// effective address only (LEA, GetEA): never redirected
++BOX64_ALWAYS_INLINE reg64_t* GetECommonEA_inl(x64emu_t* emu, uintptr_t* addr, rex_t rex, uint8_t m, uint8_t delta)
++{
++    if(__builtin_expect(rex.is32bits || rex.is67, 0)) {
++        uintptr_t tmp = *addr;
++        reg64_t* ret = GetECommonEA_slow(emu, &tmp, rex, m, delta);
++        *addr = tmp;
++        return ret;
++    }
++    uintptr_t a = *addr;
++    if (m<=7) {
++        if(m==0x4) {
++            uint8_t sib = *(uint8_t*)a; a+=1;
++            uintptr_t base;
++            if((sib&0x7)==5) { base = (uint64_t)(int64_t)*(int32_t*)a; a+=4; }
++            else base = emu->regs[(sib&0x7)+(rex.b<<3)].q[0]; // base
++            base += (emu->sbiidx[((sib>>3)&7)+(rex.x<<3)]->sq[0] << (sib>>6));
++            base += rex.offset;
++            *addr = a;
++            return (reg64_t*)base;
++        } else if (m==0x5) { //disp32
++            int32_t base = *(int32_t*)a; a+=4;
++            base += rex.offset;
++            *addr = a;
++            return (reg64_t*)(base+a+delta);
++        }
++        return (reg64_t*)(emu->regs[m+(rex.b<<3)].q[0]+rex.offset);
++    } else {
++        uintptr_t base;
++        if((m&7)==4) {
++            uint8_t sib = *(uint8_t*)a; a+=1;
++            base = emu->regs[(sib&0x7)+(rex.b<<3)].q[0]; // base
++            base += (emu->sbiidx[((sib>>3)&7)+(rex.x<<3)]->sq[0] << (sib>>6));
++        } else {
++            base = emu->regs[(m&0x7)+(rex.b<<3)].q[0];
++        }
++        if(m&0x80) { base += (int64_t)*(int32_t*)a; a+=4; }
++        else { base += (int64_t)*(int8_t*)a; a+=1; }
++        base += rex.offset;
++        *addr = a;
++        return (reg64_t*)base;
++    }
++}
++BOX64_ALWAYS_INLINE reg64_t* GetECommon_inl(x64emu_t* emu, uintptr_t* addr, rex_t rex, uint8_t m, uint8_t delta)
++{
++    return (reg64_t*)winios_usd_redirect((uintptr_t)GetECommonEA_inl(emu, addr, rex, m, delta));
++}
++BOX64_ALWAYS_INLINE reg64_t* GetEb_inl(x64emu_t *emu, uintptr_t* addr, rex_t rex, uint8_t v, uint8_t delta)
++{
++    uint8_t m = v&0xC7;    // filter Eb
++    if(m>=0xC0) {
++        if(rex.rex) {
++            return &emu->regs[(m&0x07)+(rex.b<<3)];
++        } else {
++            int lowhigh = (m&4)>>2;
++            return (reg64_t *)(((char*)(&emu->regs[(m&0x03)]))+lowhigh);
++        }
++    } else return GetECommon_inl(emu, addr, rex, m, delta);
++}
++BOX64_ALWAYS_INLINE reg64_t* GetEd_inl(x64emu_t *emu, uintptr_t* addr, rex_t rex, uint8_t v, uint8_t delta)
++{
++    uint8_t m = v&0xC7;    // filter Ed
++    if(m>=0xC0) {
++         return &emu->regs[(m&0x07)+(rex.b<<3)];
++    } else return GetECommon_inl(emu, addr, rex, m, delta);
++}
++BOX64_ALWAYS_INLINE uintptr_t GetEA_inl(x64emu_t *emu, uintptr_t* addr, rex_t rex, uint8_t v, uint8_t delta)
++{
++    if(__builtin_expect(rex.is67, 0)) {
++        uintptr_t tmp = *addr;
++        uintptr_t ret = GetEA(emu, &tmp, rex, v, delta);
++        *addr = tmp;
++        return ret;
++    }
++    rex.offset = 0; // no segment offset in Effective Address computation
++    uint8_t m = v&0xC7;    // filter Ed
++    if(m>=0xC0) {
++         return (uintptr_t)&emu->regs[(m&0x07)+(rex.b<<3)];
++    } else return (uintptr_t)GetECommonEA_inl(emu, addr, rex, m, delta);
++}
++BOX64_ALWAYS_INLINE mmx87_regs_t* GetEm_inl(x64emu_t *emu, uintptr_t* addr, rex_t rex, uint8_t v, uint8_t delta)
++{
++    uint8_t m = v&0xC7;    // filter Ed
++    if(m>=0xC0) {
++         return &emu->mmx[m&0x07];
++    } else return (mmx87_regs_t*)GetECommon_inl(emu, addr, rex, m, delta);
++}
++BOX64_ALWAYS_INLINE sse_regs_t* GetEx_inl(x64emu_t *emu, uintptr_t* addr, rex_t rex, uint8_t v, uint8_t delta)
++{
++    uint8_t m = v&0xC7;    // filter Ed
++    if(m>=0xC0) {
++         return getXMM(emu, (m&0x07)+(rex.b<<3));
++    } else return (sse_regs_t*)GetECommon_inl(emu, addr, rex, m, delta);
++}
++BOX64_ALWAYS_INLINE reg64_t* GetGd_inl(x64emu_t *emu, uintptr_t* addr, rex_t rex, uint8_t v)
++{
++    (void)addr;
++    return &emu->regs[((v&0x38)>>3)+(rex.r<<3)];
++}
++BOX64_ALWAYS_INLINE reg64_t* GetGb_inl(x64emu_t *emu, uintptr_t* addr, rex_t rex, uint8_t v)
++{
++    (void)addr;
++    uint8_t m = (v&0x38)>>3;
++    if(rex.rex)
++        return &emu->regs[(m&7)+(rex.r<<3)];
++    else
++        return (reg64_t*)&emu->regs[m&3].byte[m>>2];
++}
++BOX64_ALWAYS_INLINE mmx87_regs_t* GetGm_inl(x64emu_t *emu, uintptr_t* addr, rex_t rex, uint8_t v)
++{
++    (void)addr; (void)rex;
++    uint8_t m = (v&0x38)>>3;
++    return &emu->mmx[m&7];
++}
++BOX64_ALWAYS_INLINE sse_regs_t* GetGx_inl(x64emu_t *emu, uintptr_t* addr, rex_t rex, uint8_t v)
++{
++    (void)addr;
++    uint8_t m = (v&0x38)>>3;
++    return getXMM(emu, (m&7)+(rex.r<<3));
++}
++
+ #define CHECK_FLAGS(emu) if(emu->df) UpdateFlags(emu)
+ #define RESET_FLAGS(emu) emu->df = d_none
+ 
+-- 
+2.54.0 (Apple Git-157)
+

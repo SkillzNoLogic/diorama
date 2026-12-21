@@ -1,0 +1,380 @@
+From d9f03bc90b5f726b45f7292b3b626925b2bc59f3 Mon Sep 17 00:00:00 2001
+From: WiniOS <winios@localhost>
+Date: Tue, 22 Dec 2026 00:13:44 +1100
+Subject: [PATCH 22/23] [WINIOS] Interpreter: deferred flags for CMP and TEST,
+ conditions computed from them
+
+CMP and TEST computed all six flags eagerly, and Jcc/SETcc/CMOVcc then read
+them after CHECK_FLAGS. Now the CMP/TEST opcodes of Run() record their
+operands like SUB and AND do (cmpNd/testNd: d_subN/d_andN, the same flags
+once UpdateFlags computes them), and Jcc, SETcc and CMOVcc evaluate their
+condition with x64_cond(): after a deferred SUB/CMP or AND/TEST of 8, 32 or
+64 bits the condition is computed from the operands (signed or unsigned
+compare, equality, sign), and in every other case (and for the parity
+conditions) EFLAGS are materialised first, as before. The flags stay
+deferred, so later readers still go through CHECK_FLAGS.
+
+The string instructions (CMPS/SCAS with REP) keep the eager cmp8..cmp64:
+they test ZF right after the compare.
+
+Mac host, interpreter: Crispy Doom timedemo -1 % CPU cycles (measured on top
+of the inline decoders and a first version of the prefix change; the demo
+still ends at the same gametic, tests/perf has no checksum mismatch).
+---
+ src/emu/modrm.h          | 30 +++++++++++++++++
+ src/emu/x64primop.h      | 15 +++++++++
+ src/emu/x64run.c         | 48 ++++++++++++++--------------
+ src/emu/x64run0f.c       | 11 +++----
+ src/emu/x64run_private.h | 69 ++++++++++++++++++++++++++++++++++++++++
+ 5 files changed, 143 insertions(+), 30 deletions(-)
+
+diff --git a/src/emu/modrm.h b/src/emu/modrm.h
+index 24c11a4..cfa008b 100644
+--- a/src/emu/modrm.h
++++ b/src/emu/modrm.h
+@@ -97,6 +97,36 @@
+ 
+ #define MODREG  ((nextop&0xC0)==0xC0)
+ 
++// as GOCOND, the condition from x64_cond() (deferred flags are not materialised): PREFIX must
++// not do CHECK_FLAGS
++#define GOCONDF_1(BASE, CC, PREFIX, COND, NOTCOND, POST) \
++    case BASE+CC:                               \
++        PREFIX                                  \
++        if(x64_cond(emu, CC)) {                 \
++            COND                                \
++        } else {                                \
++            NOTCOND                             \
++        }                                       \
++        POST                                    \
++        break;
++#define GOCONDF(BASE, PREFIX, COND, NOTCOND, POST) \
++    GOCONDF_1(BASE, 0x0, PREFIX, COND, NOTCOND, POST) \
++    GOCONDF_1(BASE, 0x1, PREFIX, COND, NOTCOND, POST) \
++    GOCONDF_1(BASE, 0x2, PREFIX, COND, NOTCOND, POST) \
++    GOCONDF_1(BASE, 0x3, PREFIX, COND, NOTCOND, POST) \
++    GOCONDF_1(BASE, 0x4, PREFIX, COND, NOTCOND, POST) \
++    GOCONDF_1(BASE, 0x5, PREFIX, COND, NOTCOND, POST) \
++    GOCONDF_1(BASE, 0x6, PREFIX, COND, NOTCOND, POST) \
++    GOCONDF_1(BASE, 0x7, PREFIX, COND, NOTCOND, POST) \
++    GOCONDF_1(BASE, 0x8, PREFIX, COND, NOTCOND, POST) \
++    GOCONDF_1(BASE, 0x9, PREFIX, COND, NOTCOND, POST) \
++    GOCONDF_1(BASE, 0xA, PREFIX, COND, NOTCOND, POST) \
++    GOCONDF_1(BASE, 0xB, PREFIX, COND, NOTCOND, POST) \
++    GOCONDF_1(BASE, 0xC, PREFIX, COND, NOTCOND, POST) \
++    GOCONDF_1(BASE, 0xD, PREFIX, COND, NOTCOND, POST) \
++    GOCONDF_1(BASE, 0xE, PREFIX, COND, NOTCOND, POST) \
++    GOCONDF_1(BASE, 0xF, PREFIX, COND, NOTCOND, POST)
++
+ #define GOCOND(BASE, PREFIX, COND, NOTCOND, POST)\
+     case BASE+0x0:                              \
+         PREFIX                                  \
+diff --git a/src/emu/x64primop.h b/src/emu/x64primop.h
+index 2ad7d29..bb61da8 100644
+--- a/src/emu/x64primop.h
++++ b/src/emu/x64primop.h
+@@ -461,6 +461,21 @@ static inline uint64_t sar64(x64emu_t *emu, uint64_t d, uint8_t s)
+ 		return d;
+ }
+ 
++// WiniOS: CMP and TEST with deferred flags, as SUB and AND (the same flags once UpdateFlags
++// computes them). Used by the interpreter's CMP/TEST opcodes, whose flags are read through
++// CHECK_FLAGS or x64_cond() like those of every other arithmetic instruction; the string
++// instructions (CMPS/SCAS) keep the eager cmp8..cmp64, they test ZF right away.
++#define GO_CMPD(N, T) \
++static inline void cmp##N##d(x64emu_t *emu, T d, T s) \
++{ emu->res.u##N = d - s; emu->op1.u##N = d; emu->op2.u##N = s; emu->df = d_sub##N; } \
++static inline void test##N##d(x64emu_t *emu, T d, T s) \
++{ emu->res.u##N = d & s; emu->df = d_and##N; }
++GO_CMPD(8, uint8_t)
++GO_CMPD(16, uint16_t)
++GO_CMPD(32, uint32_t)
++GO_CMPD(64, uint64_t)
++#undef GO_CMPD
++
+ static inline uint8_t sub8(x64emu_t *emu, uint8_t d, uint8_t s)
+ {
+ 	emu->res.u8 = d - s;
+diff --git a/src/emu/x64run.c b/src/emu/x64run.c
+index 99104e7..2412d6b 100644
+--- a/src/emu/x64run.c
++++ b/src/emu/x64run.c
+@@ -405,40 +405,40 @@ x64emurun:
+             nextop = F8;
+             _GETEB(0);
+             GETGB;
+-            cmp8(emu, EB->byte[0], GB);
++            cmp8d(emu, EB->byte[0], GB);
+             break;
+         case 0x39:
+             nextop = F8;
+             _GETED(0);
+             GETGD;
+             if(rex.w)
+-                cmp64(emu, ED->q[0], GD->q[0]);
++                cmp64d(emu, ED->q[0], GD->q[0]);
+             else
+-                cmp32(emu, ED->dword[0], GD->dword[0]);
++                cmp32d(emu, ED->dword[0], GD->dword[0]);
+             break;
+         case 0x3A:
+             nextop = F8;
+             _GETEB(0);
+             GETGB;
+-            cmp8(emu, GB, EB->byte[0]);
++            cmp8d(emu, GB, EB->byte[0]);
+             break;
+         case 0x3B:
+             nextop = F8;
+             _GETED(0);
+             GETGD;
+             if(rex.w)
+-                cmp64(emu, GD->q[0], ED->q[0]);
++                cmp64d(emu, GD->q[0], ED->q[0]);
+             else
+-                cmp32(emu, GD->dword[0], ED->dword[0]);
++                cmp32d(emu, GD->dword[0], ED->dword[0]);
+             break;
+         case 0x3C:
+-            cmp8(emu, R_AL, F8);
++            cmp8d(emu, R_AL, F8);
+             break;
+         case 0x3D:
+             if(rex.w)
+-                cmp64(emu, R_RAX, F32S64);
++                cmp64d(emu, R_RAX, F32S64);
+             else
+-                cmp32(emu, R_EAX, F32);
++                cmp32d(emu, R_EAX, F32);
+             break;
+ 
+         case 0x3F:                  /* AAS */
+@@ -650,8 +650,8 @@ x64emurun:
+             #endif
+             break;
+ 
+-        GOCOND(0x70
+-            ,   tmp8s = F8S; CHECK_FLAGS(emu);
++        GOCONDF(0x70
++            ,   tmp8s = F8S;
+             ,   addr += tmp8s; addr = (uintptr_t)getAlternate((void*)addr);
+             ,,STEP2
+             )                           /* Jxx Ib */
+@@ -674,7 +674,7 @@ x64emurun:
+                 case 4: EB->byte[0] = and8(emu, EB->byte[0], tmp8u); break;
+                 case 5: EB->byte[0] = sub8(emu, EB->byte[0], tmp8u); break;
+                 case 6: EB->byte[0] = xor8(emu, EB->byte[0], tmp8u); break;
+-                case 7:               cmp8(emu, EB->byte[0], tmp8u); break;
++                case 7:               cmp8d(emu, EB->byte[0], tmp8u); break;
+             }
+             break;
+         case 0x81:                      /* GRP Ed,Id */
+@@ -696,7 +696,7 @@ x64emurun:
+                     case 4: ED->q[0] = and64(emu, ED->q[0], tmp64u); break;
+                     case 5: ED->q[0] = sub64(emu, ED->q[0], tmp64u); break;
+                     case 6: ED->q[0] = xor64(emu, ED->q[0], tmp64u); break;
+-                    case 7:            cmp64(emu, ED->q[0], tmp64u); break;
++                    case 7:            cmp64d(emu, ED->q[0], tmp64u); break;
+                 }
+             } else {
+                 tmp32u = (uint32_t)tmp32s;
+@@ -709,7 +709,7 @@ x64emurun:
+                         case 4: ED->q[0] = and32(emu, ED->dword[0], tmp32u); break;
+                         case 5: ED->q[0] = sub32(emu, ED->dword[0], tmp32u); break;
+                         case 6: ED->q[0] = xor32(emu, ED->dword[0], tmp32u); break;
+-                        case 7:            cmp32(emu, ED->dword[0], tmp32u); break;
++                        case 7:            cmp32d(emu, ED->dword[0], tmp32u); break;
+                     }
+                 else
+                     switch((nextop>>3)&7) {
+@@ -720,7 +720,7 @@ x64emurun:
+                         case 4: ED->dword[0] = and32(emu, ED->dword[0], tmp32u); break;
+                         case 5: ED->dword[0] = sub32(emu, ED->dword[0], tmp32u); break;
+                         case 6: ED->dword[0] = xor32(emu, ED->dword[0], tmp32u); break;
+-                        case 7:                cmp32(emu, ED->dword[0], tmp32u); break;
++                        case 7:                cmp32d(emu, ED->dword[0], tmp32u); break;
+                     }
+             }
+             break;
+@@ -729,16 +729,16 @@ x64emurun:
+             nextop = F8;
+             GETEB(0);
+             GETGB;
+-            test8(emu, EB->byte[0], GB);
++            test8d(emu, EB->byte[0], GB);
+             break;
+         case 0x85:                      /* TEST Ed,Gd */
+             nextop = F8;
+             GETED(0);
+             GETGD;
+             if(rex.w)
+-                test64(emu, ED->q[0], GD->q[0]);
++                test64d(emu, ED->q[0], GD->q[0]);
+             else
+-                test32(emu, ED->dword[0], GD->dword[0]);
++                test32d(emu, ED->dword[0], GD->dword[0]);
+             break;
+         case 0x86:                      /* XCHG Eb,Gb */
+             nextop = F8;
+@@ -1254,13 +1254,13 @@ x64emurun:
+             }
+             break;
+         case 0xA8:                      /* TEST AL, Ib */
+-            test8(emu, R_AL, F8);
++            test8d(emu, R_AL, F8);
+             break;
+         case 0xA9:                      /* TEST EAX, Id */
+             if(rex.w)
+-                test64(emu, R_RAX, F32S64);
++                test64d(emu, R_RAX, F32S64);
+             else
+-                test32(emu, R_EAX, F32);
++                test32d(emu, R_EAX, F32);
+             break;
+ 
+         case 0xAA:                      /* (REP) STOSB */
+@@ -2230,7 +2230,7 @@ x64emurun:
+                 case 0: 
+                 case 1:                 /* TEST Eb,Ib */
+                     tmp8u = F8;
+-                    test8(emu, EB->byte[0], tmp8u);
++                    test8d(emu, EB->byte[0], tmp8u);
+                     break;
+                 case 2:                 /* NOT Eb */
+                     EB->byte[0] = not8(emu, EB->byte[0]);
+@@ -2263,7 +2263,7 @@ x64emurun:
+                     case 0: 
+                     case 1:                 /* TEST Ed,Id */
+                         tmp64u = F32S64;
+-                        test64(emu, ED->q[0], tmp64u);
++                        test64d(emu, ED->q[0], tmp64u);
+                         break;
+                     case 2:                 /* NOT Ed */
+                         ED->q[0] = not64(emu, ED->q[0]);
+@@ -2291,7 +2291,7 @@ x64emurun:
+                     case 0: 
+                     case 1:                 /* TEST Ed,Id */
+                         tmp32u = F32;
+-                        test32(emu, ED->dword[0], tmp32u);
++                        test32d(emu, ED->dword[0], tmp32u);
+                         break;
+                     case 2:                 /* NOT Ed */
+                         if(MODREG)
+diff --git a/src/emu/x64run0f.c b/src/emu/x64run0f.c
+index 8ee8cd5..2d8272f 100644
+--- a/src/emu/x64run0f.c
++++ b/src/emu/x64run0f.c
+@@ -778,11 +778,10 @@ uintptr_t Run0F(x64emu_t *emu, rex_t rex, uintptr_t addr, int *step)
+             EmitSignal(emu, X64_SIGILL, (void*)R_RIP, 0);
+             #endif
+             break;
+-        GOCOND(0x40
++        GOCONDF(0x40
+             , nextop = F8;
+             GETED(0);
+             GETGD;
+-            CHECK_FLAGS(emu);
+             , if(rex.w) {GD->q[0] = ED->q[0]; } else {GD->q[0] = ED->dword[0];}
+             , if(!rex.w) GD->dword[1] = 0;
+             ,
+@@ -1258,13 +1257,13 @@ uintptr_t Run0F(x64emu_t *emu, rex_t rex, uintptr_t addr, int *step)
+             GETGM;
+             EM->q = GM->q;
+             break;
+-        GOCOND(0x80
+-            , tmp32s = F32S; CHECK_FLAGS(emu);
++        GOCONDF(0x80
++            , tmp32s = F32S;
+             , addr += tmp32s; addr = (uintptr_t)getAlternate((void*)addr);
+             ,,STEP3
+         )                               /* 0x80 -> 0x8F Jxx */ //STEP3
+-        GOCOND(0x90
+-            , nextop = F8; CHECK_FLAGS(emu);
++        GOCONDF(0x90
++            , nextop = F8;
+             GETEB(0);
+             , EB->byte[0]=1;
+             , EB->byte[0]=0;
+diff --git a/src/emu/x64run_private.h b/src/emu/x64run_private.h
+index a7ea5b1..7596c9c 100644
+--- a/src/emu/x64run_private.h
++++ b/src/emu/x64run_private.h
+@@ -313,6 +313,75 @@ BOX64_ALWAYS_INLINE sse_regs_t* GetGx_inl(x64emu_t *emu, uintptr_t* addr, rex_t
+ #define CHECK_FLAGS(emu) if(emu->df) UpdateFlags(emu)
+ #define RESET_FLAGS(emu) emu->df = d_none
+ 
++// WiniOS: condition code cc (0 = O ... 15 = NLE, the low nibble of Jcc/SETcc/CMOVcc) of the
++// current flags. After a SUB/CMP or AND/TEST whose flags are still deferred, the condition is
++// computed from the operands without materialising EFLAGS (the flags stay deferred, CHECK_FLAGS
++// computes the same values later); in every other case CHECK_FLAGS first, as before.
++BOX64_ALWAYS_INLINE int x64_cond_eflags(x64emu_t* emu, int cc)
++{
++    int r;
++    switch(cc>>1) {
++        case 0: r = ACCESS_FLAG(F_OF); break;
++        case 1: r = ACCESS_FLAG(F_CF); break;
++        case 2: r = ACCESS_FLAG(F_ZF); break;
++        case 3: r = ACCESS_FLAG(F_ZF) || ACCESS_FLAG(F_CF); break;
++        case 4: r = ACCESS_FLAG(F_SF); break;
++        case 5: r = ACCESS_FLAG(F_PF); break;
++        case 6: r = ACCESS_FLAG(F_SF) != ACCESS_FLAG(F_OF); break;
++        default: r = ACCESS_FLAG(F_ZF) || (ACCESS_FLAG(F_SF) != ACCESS_FLAG(F_OF)); break;
++    }
++    return r ^ (cc&1);
++}
++#define X64_COND_SUB(T, ST, F)                                                      \
++    {                                                                               \
++        T a = emu->op1.F, b = emu->op2.F, res = (T)(a - b);                         \
++        switch(cc>>1) {                                                             \
++            case 0: r = (((a^b)&(a^res)) >> (sizeof(T)*8-1)) & 1; break;            \
++            case 1: r = a < b; break;                                               \
++            case 2: r = a == b; break;                                              \
++            case 3: r = a <= b; break;                                              \
++            case 4: r = (res >> (sizeof(T)*8-1)) & 1; break;                        \
++            case 5: goto slow;                                                      \
++            case 6: r = (ST)a < (ST)b; break;                                       \
++            default: r = (ST)a <= (ST)b; break;                                     \
++        }                                                                           \
++        return r ^ (cc&1);                                                          \
++    }
++#define X64_COND_AND(T, ST, F)                                                      \
++    {                                                                               \
++        T res = emu->res.F;                                                         \
++        switch(cc>>1) {                                                             \
++            case 0: r = 0; break;                                                   \
++            case 1: r = 0; break;                                                   \
++            case 2: r = res == 0; break;                                            \
++            case 3: r = res == 0; break;                                            \
++            case 4: r = (ST)res < 0; break;                                         \
++            case 5: goto slow;                                                      \
++            case 6: r = (ST)res < 0; break;                                         \
++            default: r = (res == 0) || ((ST)res < 0); break;                        \
++        }                                                                           \
++        return r ^ (cc&1);                                                          \
++    }
++BOX64_ALWAYS_INLINE int x64_cond(x64emu_t* emu, int cc)
++{
++    int r;
++    switch(emu->df) {
++        case d_none: return x64_cond_eflags(emu, cc);
++        case d_sub32: X64_COND_SUB(uint32_t, int32_t, u32)
++        case d_sub64: X64_COND_SUB(uint64_t, int64_t, u64)
++        case d_and32: X64_COND_AND(uint32_t, int32_t, u32)
++        case d_and64: X64_COND_AND(uint64_t, int64_t, u64)
++        case d_sub8:  X64_COND_SUB(uint8_t, int8_t, u8)
++        case d_and8:  X64_COND_AND(uint8_t, int8_t, u8)
++        default: break;
++    }
++slow:
++    UpdateFlags(emu);
++    return x64_cond_eflags(emu, cc);
++}
++#undef X64_COND_SUB
++#undef X64_COND_AND
++
+ uintptr_t Run0F(x64emu_t *emu, rex_t rex, uintptr_t addr, int *step);
+ uintptr_t Run66(x64emu_t *emu, rex_t rex, uintptr_t addr, int *step);
+ uintptr_t Run660F(x64emu_t *emu, rex_t rex, uintptr_t addr);
+-- 
+2.54.0 (Apple Git-157)
+

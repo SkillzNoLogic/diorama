@@ -1,0 +1,277 @@
+From d4eb5f0621d8de0458d9c87a1e81207a35ff9ad3 Mon Sep 17 00:00:00 2001
+From: WiniOS <winios@localhost>
+Date: Tue, 22 Dec 2026 00:13:44 +1100
+Subject: [PATCH 23/23] [WINIOS] Interpreter: decode prefixes in the opcode
+ switch, REX without a branch
+
+Before every opcode, Run() went through a chain of eleven compares to find out
+whether the byte is a prefix; a REX prefix (most 64-bit instructions have one)
+then went through the prefix switch's jump table, and every instruction
+tested the segment, LOCK and operand-size prefix bits before the opcode
+switch: two indirect branches and several data-dependent conditional branches
+per instruction.
+
+Now a REX byte right before the opcode is consumed without a branch (the
+opcode is loaded from addr + isrex). The other prefix bytes (F0 F2 F3, the
+segment overrides, 66, 67, and in 64-bit mode a second REX) are cases of the
+opcode switch that go to x64run_prefix, which runs the unchanged prefix loop
+(ending on a 256-byte table instead of the compares), the segment base, the
+LOCK and 0x66 paths, and dispatches the opcode again. The 0x26/0x2E/0x36
+"ignored segment" cases of the opcode switch were unreachable (the prefix
+loop always consumed them) and are gone. Same decoding, fewer instructions
+and fewer mispredicted branches on the common path.
+
+Mac host, interpreter, Crispy Doom timedemo CPU cycles: -23 % for the
+table and branch-free REX, another -10 % for moving the segment/LOCK/0x66
+tests off the common path (docs/perf/interpreter.md).
+---
+ src/emu/x64run.c | 189 +++++++++++++++++++++++++++--------------------
+ 1 file changed, 109 insertions(+), 80 deletions(-)
+
+diff --git a/src/emu/x64run.c b/src/emu/x64run.c
+index 2412d6b..8af5328 100644
+--- a/src/emu/x64run.c
++++ b/src/emu/x64run.c
+@@ -37,6 +37,17 @@
+ 
+ #include "modrm.h"
+ 
++#ifndef X64_PREFIX_TAB
++#define X64_PREFIX_TAB
++/* 1: legacy prefix (F0 F2 F3, segment overrides, 66, 67), 2: REX (64-bit mode only) */
++static const uint8_t x64_prefix_tab[256] = {
++    [0xF0] = 1, [0xF2] = 1, [0xF3] = 1,
++    [0x26] = 1, [0x2E] = 1, [0x36] = 1, [0x3E] = 1, [0x64] = 1, [0x65] = 1,
++    [0x66] = 1, [0x67] = 1,
++    [0x40 ... 0x4F] = 2,
++};
++#endif
++
+ #ifdef TEST_INTERPRETER
+ int RunTest(x64test_t *test)
+ #else
+@@ -133,8 +144,6 @@ x64emurun:
+         #endif
+ #endif
+ 
+-        opcode = F8;
+-        
+         rex.rex = 0;
+         rex.seg = 0;
+         rex.offset = 0;
+@@ -143,82 +152,23 @@ x64emurun:
+         rex.is67 = 0;
+         rex.isf0 = 0;
+         rex.rep = 0;
+-        while((opcode==0xF2) || (opcode==0xF3) || (opcode==0xF0)
+-            || (opcode==0x3E) || (opcode==0x26) || (opcode==0x2e) || (opcode==0x36) 
+-            || (opcode==0x64) || (opcode==0x65) || (opcode==0x66) || (opcode==0x67)
+-            || (!is32bits && (opcode>=0x40 && opcode<=0x4f))) {
+-            switch (opcode) {
+-                case 0xF0: rex.isf0 = 1; rex.rex = 0; break;
+-                case 0xF2: rex.rep = 1; rex.rex = 0; break;
+-                case 0xF3: rex.rep = 2; rex.rex = 0; break;
+-                case 0x26: /* ES: */
+-                case 0x2E: /* CS: */
+-                case 0x36: /* SS; */
+-                case 0x3E: /* DS; */ 
+-                           rex.seg =   0; rex.rex = 0; break;
+-                case 0x64: rex.seg = _FS; rex.rex = 0; break;
+-                case 0x65: rex.seg = _GS; rex.rex = 0; break;
+-                case 0x66: rex.is66 = 1; rex.rex = 0; break;
+-                case 0x67: rex.is67 = 1; rex.rex = 0; break;
+-                case 0x40 ... 0x4F: rex.rex = opcode; break;
+-            }
+-            opcode = F8;
++        {
++            /* WiniOS: a REX prefix right before the opcode (most 64-bit instructions) is taken
++             * without a branch; the other prefixes are cases of the opcode switch that go to
++             * x64run_prefix, instead of a chain of compares before every opcode: the same
++             * decoding, fewer mispredicted branches. */
++            uint8_t b0 = *(uint8_t*)addr;
++            int isrex = ((b0&0xF0)==0x40) & !is32bits;
++            rex.rex = isrex?b0:0;
++            opcode = *(uint8_t*)(addr+isrex);
++            addr += 1+isrex;
+         }
+-
+-        if(rex.seg)
+-            #ifdef TEST_INTERPRETER
+-            rex.offset = GetSegmentBaseEmu(test->ref, rex.seg);
+-            #else
+-            rex.offset = GetSegmentBaseEmu(emu, rex.seg);
+-            #endif
+-        
+-        if(rex.isf0) {
+-            /* LOCK prefix */
+-            if(rex.is66 && !rex.w) {
+-                #ifdef TEST_INTERPRETER
+-                if(!(addr = Test66F0(test, rex, addr-1)))
+-                    unimp = 1;
+-                #else
+-                if(!(addr =  Run66F0(emu, rex, addr-1))) {
+-                    unimp = 1;
+-                    goto fini;
+-                }
+-                #endif
+-            } else {
+-                #ifdef TEST_INTERPRETER
+-                if(!(addr = TestF0(test, rex, addr-1)))
+-                    unimp = 1;
+-                #else
+-                if(!(addr = RunF0(emu, rex, addr-1))) {
+-                    unimp = 1;
+-                    goto fini;
+-                }
+-                #endif
+-            }
+-            #ifndef TEST_INTERPRETER
+-            if(emu->quit) {
+-                R_RIP = addr;
+-                goto fini;
+-            }
+-            #endif
+-        } else if(rex.is66 && (!rex.w || opcode==0x0F)) {
+-            /* 16bits prefix */
+-            #ifdef TEST_INTERPRETER
+-            if(!(addr = Test66(test, rex, addr-1, &step)))
+-                unimp = 1;
+-            #else
+-            if(!(addr = Run66(emu, rex, addr-1, &step))) {
+-                unimp = 1;
+-                goto fini;
+-            }
+-            if(emu->quit) {
+-                R_RIP = addr;
+-                goto fini;
+-            }
+-            tf = ACCESS_FLAG(F_TF);
+-            #endif
+-        } else
++        x64run_dispatch:
+         switch(opcode) {
++        case 0xF0: case 0xF2: case 0xF3:    /* prefixes (WiniOS): see x64run_prefix */
++        case 0x26: case 0x2E: case 0x36: case 0x3E:
++        case 0x64: case 0x65: case 0x66: case 0x67:
++            goto x64run_prefix;
+ 
+         #define GO(B, OP)                                   \
+         case B+0:                                           \
+@@ -389,10 +339,6 @@ x64emurun:
+                 goto fini;
+             }
+             break;
+-        case 0x2E:          /* segments are ignored */
+-        case 0x26:
+-        case 0x36:          /* SS: (ignored) */
+-            break;
+         case 0x37:                  /* AAA */
+             if(rex.is32bits) {
+                 R_AX = aaa16(emu, R_AX);
+@@ -457,6 +403,7 @@ x64emurun:
+         case 0x45:
+         case 0x46:
+         case 0x47:                      /* INC Reg (32bits only)*/
++            if(!is32bits) goto x64run_prefix;   /* REX after REX */
+             tmp8u = opcode&7;
+             emu->regs[tmp8u].dword[0] = inc32(emu, emu->regs[tmp8u].dword[0]);
+             break;
+@@ -468,6 +415,7 @@ x64emurun:
+         case 0x4D:
+         case 0x4E:
+         case 0x4F:                      /* DEC Reg (32bits only)*/
++            if(!is32bits) goto x64run_prefix;   /* REX after REX */
+             tmp8u = opcode&7;
+             emu->regs[tmp8u].dword[0] = dec32(emu, emu->regs[tmp8u].dword[0]);
+             break;
+@@ -2516,6 +2464,87 @@ x64emurun:
+             unimp = 1;
+             goto fini;
+         }
++        goto x64run_next;
++
++        x64run_prefix:
++        /* WiniOS: reached from the opcode switch when the byte after an optional REX is a
++         * prefix: segment, LOCK and operand-size prefixes are only looked at here */
++        while(x64_prefix_tab[opcode] & (is32bits?1:3)) {    // REX prefixes only in 64-bit mode
++            switch (opcode) {
++                case 0xF0: rex.isf0 = 1; rex.rex = 0; break;
++                case 0xF2: rex.rep = 1; rex.rex = 0; break;
++                case 0xF3: rex.rep = 2; rex.rex = 0; break;
++                case 0x26: /* ES: */
++                case 0x2E: /* CS: */
++                case 0x36: /* SS; */
++                case 0x3E: /* DS; */ 
++                           rex.seg =   0; rex.rex = 0; break;
++                case 0x64: rex.seg = _FS; rex.rex = 0; break;
++                case 0x65: rex.seg = _GS; rex.rex = 0; break;
++                case 0x66: rex.is66 = 1; rex.rex = 0; break;
++                case 0x67: rex.is67 = 1; rex.rex = 0; break;
++                case 0x40 ... 0x4F: rex.rex = opcode; break;
++            }
++            opcode = F8;
++        }
++
++        if(rex.seg)
++            #ifdef TEST_INTERPRETER
++            rex.offset = GetSegmentBaseEmu(test->ref, rex.seg);
++            #else
++            rex.offset = GetSegmentBaseEmu(emu, rex.seg);
++            #endif
++        
++        if(rex.isf0) {
++            /* LOCK prefix */
++            if(rex.is66 && !rex.w) {
++                #ifdef TEST_INTERPRETER
++                if(!(addr = Test66F0(test, rex, addr-1)))
++                    unimp = 1;
++                #else
++                if(!(addr =  Run66F0(emu, rex, addr-1))) {
++                    unimp = 1;
++                    goto fini;
++                }
++                #endif
++            } else {
++                #ifdef TEST_INTERPRETER
++                if(!(addr = TestF0(test, rex, addr-1)))
++                    unimp = 1;
++                #else
++                if(!(addr = RunF0(emu, rex, addr-1))) {
++                    unimp = 1;
++                    goto fini;
++                }
++                #endif
++            }
++            #ifndef TEST_INTERPRETER
++            if(emu->quit) {
++                R_RIP = addr;
++                goto fini;
++            }
++            #endif
++        } else if(rex.is66 && (!rex.w || opcode==0x0F)) {
++            /* 16bits prefix */
++            #ifdef TEST_INTERPRETER
++            if(!(addr = Test66(test, rex, addr-1, &step)))
++                unimp = 1;
++            #else
++            if(!(addr = Run66(emu, rex, addr-1, &step))) {
++                unimp = 1;
++                goto fini;
++            }
++            if(emu->quit) {
++                R_RIP = addr;
++                goto fini;
++            }
++            tf = ACCESS_FLAG(F_TF);
++            #endif
++        } else
++            goto x64run_dispatch;
++        goto x64run_next;
++
++        x64run_next:
+         R_RIP = addr;
+     }
+ 
+-- 
+2.54.0 (Apple Git-157)
+
