@@ -1,4 +1,68 @@
-# WiniOS: handoff (2026-12-21, evening)
+# WiniOS: handoff (2026-12-22, 03:00)
+
+## Night of 2026-12-21/22: x64 game speed and Steam, no phone (23:15 to 03:00)
+
+The owner was away from the phone. Everything below ran on the Mac (M2 Pro) only, or is
+**compiled only** for iOS. Nothing of it has run on the phone. Agents were named by job.
+
+| Agent | Result (Mac only unless said) | Where |
+|---|---|---|
+| Frame-pacing | Doom's 2-image swapchain leaves the layer 2 drawables: half the refresh rate (Mac repro 61 vs 120 fps). Switches for a phone A/B, default unchanged; pacing log line | `docs/m4/frame-pacing.md`, Wine `0027`, `wi_vulkan.m` |
+| Steam-scout | Steam (64-bit) reaches login with 2 processes (steam.exe + single-process web helper), a game needs a 3rd. On box64ec the web helper hit a misaligned critical section, then an exception loop | `docs/m5/steam.md` |
+| Multi-process-design | Several Windows processes in one Unix process work on the Mac: one copy of Wine's unix libraries per process ("slots"). Plan MP-0..MP-7 | `docs/m5/multiprocess.md`, `tests/mp-proto`, `tests/mp-dyld` |
+| Box64-call-cost | x64 to Wine calls 20-45 % cheaper, direct ntdll syscalls 218 to 9 ns, perf geomean 43 to 49.5 % of native | Box64 `0011-0014`, `docs/perf/call-cost.md` |
+| Game-bench-tuning | Headless Doom benchmark on the Mac; `SAFEFLAGS=0` +10-14 % on Doom; per-program Box64 profiles in the app (compiled only) | `docs/perf/game-bench.md`, `App/Models/PerformanceProfile.swift`, `tests/games` |
+| Interpreter-speed | Interpreter (no JIT) 1.59x faster on Doom (CPU cycles -37 %, same result) | Box64 `0021-0023`, `docs/perf/interpreter.md` |
+| Misaligned-atomics | Misaligned locks from x64 code fixed in ntdll and Box64; tests/pe-atomics 66 to 85 of 91 | Wine `0028`, Box64 `0031-0032`, `docs/m5/misaligned-atomics.md` |
+| Steamcmd-scout | 64-bit steamcmd runs on box64ec with no faults; anonymous download byte-identical. Gaps: root certs (fixed below), self-update relaunch, no console input | `docs/m5/steamcmd.md` |
+| Root-certs | Bottles get Mozilla's root store from a bundle in the app; also fixed a Wine bug that trusted partial chains | Wine `0031-0032`, `scripts/root-certs`, `docs/m5/root-certificates.md` |
+| TLS-backend | GnuTLS for iOS; WinHTTP/WinINet/schannel HTTPS pass on the Mac incl. TLS 1.3 | `scripts/build-gnutls-ios.sh`, Wine `0041`, `docs/m5/tls.md` |
+| MP-0-harness | MP-0 done, MP-1 on the Mac: a program ends, its slot is torn down, the next starts in the same run; `tests/mp0/run.sh` 16/16; 3 real bugs fixed (shared cwd, main-thread claim, win32u pthread key) | `tests/mp0`, `patches/wine/mp/0001-0006` (experimental), `docs/m5/multiprocess.md` |
+| Interpreter-dispatch | One check per instruction + threaded dispatch: Doom interpreter cycles -22.6 % more (about half of the phone's current build overall); SSE code -7..11 % vs 0024 alone (`-DBOX64EC_THREADED_DISPATCH=OFF`) | Box64 `0024-0025`, `docs/perf/interpreter.md` |
+| Exception-loop | **Steam's real login window draws on the Mac through box64ec.** "Crash 2" was Chromium recursing for a font (host Wine has no fonts; the phone has). Box64 `0033`: suspended threads never report the native SP | Box64 `0033`, `tests/pe-exceptions`, `docs/m5/exception-loop.md` |
+
+**State of the tree at 02:00:** `vendor/wine` `winios/apps` now has Wine `0027`, `0028`, `0031`,
+`0032`, `0041` (at `ab1322f`); `build/wine-ios` rebuilt incrementally (without GnuTLS). Box64 for
+the phone (`build/box64-ios-perf-lto-a12`) rebuilt with all 22 patches (`0001-0014`, `0021-0025`,
+`0031-0033`); **the previous phone build is kept as `build/box64-ios-baseline-0010/box64ec.dll`**
+for before/after runs. `scripts/stage-all.sh --x64 --apps --dotnet` staged (CA bundle included) and
+the app compiles for iOS. Nothing installed. Combined Box64 on the Mac: tests/perf 0 mismatches
+(dynarec and interpreter), pe-atomics 85/83 of 91 as expected, pe-exceptions ok with 0 bad Rsp.
+
+### Phone test queue for the next session (in this order)
+1. Install the staged build. Regression: Notepad++ x64 (no JIT and JIT), dnhello, wasapi, input
+   script, pe-crash, `perf-x86_64.exe` both modes (0 mismatches; compare with
+   `BOX64EC=build/box64-ios-baseline-0010/box64ec.dll`). If anything regresses, bisect the Box64
+   series first (0011-0014 call path, 0021-0025 interpreter, 0031-0033).
+2. Doom timedemo without JIT (was 16.9 fps; Mac says about 2x) and with JIT; threaded vs
+   `build/box64-ios-dispatch/nothreaded/box64ec.dll`.
+3. Frame pacing A/B: `docs/m4/frame-pacing.md` section 4 (baseline, `WINIOS_VK_DRAWABLES=3`, ...).
+4. Doom with and without `BOX64_DYNAREC_SAFEFLAGS=1` (profile sets 0): CPU time.
+5. New test programs on the phone: `calltest`, `atomics-x86_64.exe`, `exceptions-x86_64.exe`
+   (`suspend_context`, `system_fonts`), `tls-*.exe`.
+6. HTTPS: needs `WINE_GNUTLS=1 scripts/build-wine-ios.sh` (full reconfigure, about 3.4 GB of disk:
+   free space first) then `https-*.exe --sspi example.com 443` (`docs/m5/tls.md`).
+7. Owner only: Doom's touch controls with fingers; the Input Builder by hand (move Fire, save,
+   reopen).
+
+### Open tasks found tonight
+- **Interpreter crash in `exceptions-x86_64.exe suspend_context`** (GetThreadContext of a
+  suspended thread, interpreter mode): also with the old 0001-0010 build, so not from tonight's
+  patches; matters for .NET's GC and crash reporters. Not yet looked at.
+- Multi-process MP-2: slots in the app (`wi_wine.c`, staging), then MP-3 (two processes on the
+  phone). Spike the iOS extension-process fallback (D0) early. `docs/m5/multiprocess.md`.
+- Steam: web helper restarts every 30-80 s on box64ec: memory corruption in both modes (not
+  STRONGMEM, not CALLRET); first suspect: `lock` ops crossing 16 bytes (next item). Next steps in
+  `docs/m5/exception-loop.md` section 11. `.box64rc` cannot set `BOX64_DYNAREC` per process.
+  Wine's ARM64EC `RtlIsEcCode` needs a range check (195 handled faults per run).
+  `nsiproxy` needs a driver host process (multi-process); per-program Chromium flags rule.
+- steamcmd in the app: download the 64-bit zip from Valve's manifest, native login/Steam Guard
+  screens, `+runscript`, relaunch after self-update (`docs/m5/steamcmd.md`).
+- Box64: `lock` ops on values crossing 16 bytes still fault or lose updates; 16-bit misaligned
+  `lock` in the interpreter (`docs/m5/misaligned-atomics.md`).
+- Native ARM64EC builds of game DLLs (SDL2 first): see Native-SDL2's notes.
+- Disk on the Mac is low (about 10 GB free): old `build/*` clones from earlier sessions can go.
+
 
 ## M4 status (2026-12-21 19:15)
 

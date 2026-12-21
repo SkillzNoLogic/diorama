@@ -311,3 +311,43 @@ a 3-image swapchain, wined3d may ask for 2), `displaySyncEnabled`, the swapchain
 wined3d picks (FIFO vs MAILBOX), and whether CSMT adds a frame of latency that makes every second
 vsync miss. A game that ticks at 35 Hz should present 35 or 60, not 30.
 
+
+## Ideas from the no-phone night of 2026-12-21/22 (details in the linked docs)
+
+Speed:
+- Native ARM64EC builds of the DLLs games ship (SDL2, SDL2_mixer, zlib, libpng): SDL2's x64 code
+  was 51-69 % of a Doom frame on the Mac (`docs/perf/game-bench.md`, `docs/perf/native-dlls.md`).
+- Interpreter: a decoded-instruction cache run as threaded code (no executable memory; 2-4 days,
+  design in `docs/perf/interpreter.md`); fewer values held across the threaded dispatch so SSE code
+  stops losing; fused CMP/TEST + Jcc; PGO with a Mac-collected profile (same ARM64EC target).
+- Call path: per-thread pointers stored once instead of TEB lookups; skip the return check when the
+  return record matches; keep callback registers in registers; decide the FPSR trade (+16 % critsec,
+  branch `callcost-with-fpsr`); win32u `NtUser*`/`NtGdi*` stubs still take the exception path
+  (`docs/perf/call-cost.md`).
+- `BOX64_DYNAREC_SAFEFLAGS=0` as a global default once more programs are checked; STRONGMEM only as
+  a per-program last resort (costs 80 %+ on SDL pixel loops).
+- Frame pacing: 3 drawables by default if the phone confirms; timed presents for 35 Hz games at
+  120 Hz; an in-app HUD from the pacing statistics (`docs/m4/frame-pacing.md`).
+
+Correctness:
+- One crossing-16-bytes compare-and-swap exported by ntdll and used by box64ec for x86 `lock` ops,
+  so Wine and x86 code share one lock; first suspect for Steam's web helper corruption.
+- `RtlIsEcCode` range check (garbage addresses during stack walks cost a full exception each).
+- Vectored continue handlers are never called by Wine (any architecture).
+- `.box64rc` cannot switch `BOX64_DYNAREC` per process: per-program interpreter needs another way.
+
+Multi-process and Steam (`docs/m5/`):
+- Slots (one copy of Wine's unix libraries per Windows process) work on the Mac; MP-1 alone lets the
+  app go back to the bottle list instead of the end screen. Keep a permanent system slot 0 for
+  explorer/services/winedevice; JIT cache eviction because every x64 process shares the 2 GB pool.
+- Spike iOS extension processes (LiveContainer's approach) as the fallback for Chromium's address
+  space (about 78 GB reserved per web helper).
+- Per-program Chromium/CEF/Electron flags (`--single-process --in-process-gpu --disable-gpu
+  --no-sandbox`), like CrossOver and Proton.
+- steamcmd as the in-app downloader for owned games: native login and Steam Guard screens,
+  `+runscript`, relaunch after self-update, progress from `Update state` lines, warn when the game
+  ships `steam_api64.dll`. Check whether passwords reach steamcmd's logs.
+- Root certificates: bundle freshness check at staging; user-added roots per bottle.
+- HTTPS: make `WINE_GNUTLS=1` the default after the phone test; TLS 1.3 by default later; GMP
+  assembly if handshakes are slow; send the crypt32 partial-chain fix (0032) and the TLS 1.3
+  reporting lines upstream.
