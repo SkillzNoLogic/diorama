@@ -1,0 +1,336 @@
+From b340c022090d93544e98a03ac145bedd435a8bdf Mon Sep 17 00:00:00 2001
+From: winios <winios@localhost>
+Date: Tue, 22 Dec 2026 00:29:07 +1100
+Subject: [PATCH 32/32] WINIOS: Box64EC: Use atomics for misaligned LOCK
+ operations inside 16 bytes in the interpreter
+
+The interpreter took its non-atomic misaligned fallback (exclusive on the first byte, plain
+store of the whole value, or the global mutex for the 0x81/0x83 group and GRP3) for any
+misaligned address. With LSE2 (cpuext.uscat) the hardware handles exclusives that are
+misaligned but inside 16 bytes, as the dynarec already assumes: lock_misaligned() now sends only
+values that cross 16 bytes (or any misaligned value without LSE2) to the fallback. Fixes lost
+updates for 32- and 64-bit LOCK ADD/XADD/INC/CMPXCHG/... at misaligned addresses with
+BOX64_DYNAREC=0, and keeps the interpreter consistent with the dynarec and with Wine's
+misaligned-object path (which uses a 16-byte exclusive pair there).
+Not fixed: values that cross 16 bytes, and 16-bit LOCK CMPXCHG/XADD at odd addresses, which
+still lose updates in the interpreter (not investigated). Docs: docs/m5/misaligned-atomics.md
+---
+ src/emu/x64run66f0.c     | 10 ++++----
+ src/emu/x64run_private.h | 15 ++++++++++++
+ src/emu/x64runf0.c       | 52 ++++++++++++++++++++--------------------
+ 3 files changed, 46 insertions(+), 31 deletions(-)
+
+diff --git a/src/emu/x64run66f0.c b/src/emu/x64run66f0.c
+index b93d818..6ecd504 100644
+--- a/src/emu/x64run66f0.c
++++ b/src/emu/x64run66f0.c
+@@ -423,7 +423,7 @@ uintptr_t Run66F0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                     GETEW(0);
+                     GETGW;
+ #if defined(DYNAREC) && !defined(TEST_INTERPRETER)
+-                    if(((uintptr_t)ED)&1) {
++                    if(lock_misaligned(ED, 2)) {
+                         do {
+                             tmp16u = ED->word[0] & ~0xff;
+                             tmp16u |= native_lock_read_b(ED);
+@@ -462,7 +462,7 @@ uintptr_t Run66F0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+             GETEW(0);                                                        \
+             GETGW;                                                           \
+             {                                                                \
+-                int aligned = (((uintptr_t)ED) & 1) == 0;                    \
++                int aligned = !lock_misaligned(ED, 2);                    \
+                 if (!aligned) pthread_mutex_lock(&my_context->mutex_lock);   \
+                 if (F) {                                                     \
+                     CHECK_FLAGS(emu);                                        \
+@@ -516,7 +516,7 @@ uintptr_t Run66F0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+             tmp16u = (uint16_t)tmp16s;
+ #if defined(DYNAREC) && !defined(TEST_INTERPRETER)
+             {
+-                int aligned = (((uintptr_t)ED) & 1) == 0;
++                int aligned = !lock_misaligned(ED, 2);
+                 if (!aligned) pthread_mutex_lock(&my_context->mutex_lock);
+                 switch ((nextop >> 3) & 7) {
+                     case 0:
+@@ -652,7 +652,7 @@ uintptr_t Run66F0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                 case 2: /* NOT Ed */
+ #if defined(DYNAREC) && !defined(TEST_INTERPRETER)
+                 {
+-                    int aligned = rex.w ? (((uintptr_t)ED) & 7) == 0 : (((uintptr_t)ED) & 1) == 0;
++                    int aligned = !lock_misaligned(ED, rex.w ? 8 : 2);
+                     if (!aligned) pthread_mutex_lock(&my_context->mutex_lock);
+                     if (rex.w) {
+                         if (aligned) do {
+@@ -686,7 +686,7 @@ uintptr_t Run66F0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                 case 3: /* NEG Ed */
+ #if defined(DYNAREC) && !defined(TEST_INTERPRETER)
+                 {
+-                    int aligned = rex.w ? (((uintptr_t)ED) & 7) == 0 : (((uintptr_t)ED) & 1) == 0;
++                    int aligned = !lock_misaligned(ED, rex.w ? 8 : 2);
+                     if (!aligned) pthread_mutex_lock(&my_context->mutex_lock);
+                     if (rex.w) {
+                         if (aligned) do {
+diff --git a/src/emu/x64run_private.h b/src/emu/x64run_private.h
+index f9175c9..0c2299a 100644
+--- a/src/emu/x64run_private.h
++++ b/src/emu/x64run_private.h
+@@ -253,4 +253,19 @@ uintptr_t TestAVX_F30F3A(x64test_t *test, vex_t vex, uintptr_t addr, int *step);
+ void PrintTrace(x64emu_t* emu, uintptr_t ip, int dynarec);
+ #endif
+ 
++
++// A LOCK operation on this address needs the fallback for misaligned atomics: misaligned and,
++// unless the host has LSE2 (cpuext.uscat), anywhere; with LSE2 only when it crosses 16 bytes, as
++// the hardware handles atomics and exclusives that are misaligned inside 16 bytes (the dynarec
++// makes the same choice, see the uscat tests in dynarec_arm64_f0.c)
++static inline int lock_misaligned(void* p, int size)
++{
++    uintptr_t a = (uintptr_t)p;
++    if (!(a & (size - 1))) return 0;
++#ifdef DYNAREC
++    if (cpuext.uscat && (a & 15) + size <= 16) return 0;
++#endif
++    return 1;
++}
++
+ #endif //__X86RUN_PRIVATE_H_
+diff --git a/src/emu/x64runf0.c b/src/emu/x64runf0.c
+index 05b10c3..35df3b2 100644
+--- a/src/emu/x64runf0.c
++++ b/src/emu/x64runf0.c
+@@ -78,7 +78,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+             GETED(0);                                               \
+             GETGD;                                                  \
+             if(F) {CHECK_FLAGS(emu); eflags=emu->eflags;}           \
+-            if(((uintptr_t)ED)&(rex.w?7:3)) {                       \
++            if(lock_misaligned(ED, rex.w?8:4)) {                       \
+                 if(rex.w) {                                         \
+                     do {                                            \
+                         if(F) emu->eflags = eflags;                 \
+@@ -180,7 +180,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                 #if defined(DYNAREC) && !defined(TEST_INTERPRETER)
+                 if(rex.w) {
+                     tmp8u&=63;
+-                    if((uintptr_t)ED&7) {
++                    if(lock_misaligned(ED, 8)) {
+                         do {
+                             tmp32u = native_lock_read_b(&ED->byte[tmp8u>>3]);
+                             if(tmp32u & (1<<(tmp8u&7))) {
+@@ -207,7 +207,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                     }
+                 } else {
+                     tmp8u&=31;
+-                    if((uintptr_t)ED&3) {
++                    if(lock_misaligned(ED, 4)) {
+                         do {
+                             tmp32u = native_lock_read_b(&ED->byte[tmp8u>>3]);
+                             if(tmp32u & (1<<(tmp8u&7))) {
+@@ -303,7 +303,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                     GETGD;
+ #if defined(DYNAREC) && !defined(TEST_INTERPRETER)
+                     if(rex.w) {
+-                        if(((uintptr_t)ED)&7) {
++                        if(lock_misaligned(ED, 8)) {
+                             do {
+                                 tmp64u = ED->q[0] & ~0xffLL;
+                                 tmp64u |= native_lock_read_b(ED);
+@@ -329,7 +329,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                                 }
+                             } while(tmp32s);
+                     } else {
+-                        if(((uintptr_t)ED)&3) {
++                        if(lock_misaligned(ED, 4)) {
+                             do {
+                                 tmp32u = ED->q[0] & ~0xffLL;
+                                 tmp32u |= native_lock_read_b(ED);
+@@ -402,7 +402,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                     tmp8u&=rex.w?63:31;
+                     #if defined(DYNAREC) && !defined(TEST_INTERPRETER)
+                     if(rex.w) {
+-                        if((uintptr_t)ED&7) {
++                        if(lock_misaligned(ED, 8)) {
+                             do {
+                                 tmp32u = native_lock_read_b(&ED->byte[tmp8u>>3]);
+                                 if(tmp32u & (1<<(tmp8u&7))) {
+@@ -428,7 +428,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                             } while(tmp32s);
+                         }
+                     } else {
+-                        if((uintptr_t)ED&3) {
++                        if(lock_misaligned(ED, 4)) {
+                             do {
+                                 tmp32u = native_lock_read_b(&ED->byte[tmp8u>>3]);
+                                 if(tmp32u & (1<<(tmp8u&7))) {
+@@ -496,7 +496,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                                 #if defined(DYNAREC) && !defined(TEST_INTERPRETER)
+                                 if(rex.w) {
+                                     tmp8u&=63;
+-                                    if((uintptr_t)ED&7) {
++                                    if(lock_misaligned(ED, 8)) {
+                                         do {
+                                             tmp32u = native_lock_read_b(&ED->byte[tmp8u>>3]);
+                                             if(tmp32u & (1<<(tmp8u&7))) {
+@@ -523,7 +523,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                                     }
+                                 } else {
+                                     tmp8u&=31;
+-                                    if((uintptr_t)ED&3) {
++                                    if(lock_misaligned(ED, 4)) {
+                                         do {
+                                             tmp32u = native_lock_read_b(&ED->byte[tmp8u>>3]);
+                                             if(tmp32u & (1<<(tmp8u&7))) {
+@@ -584,7 +584,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                                 #if defined(DYNAREC) && !defined(TEST_INTERPRETER)
+                                 if(rex.w) {
+                                     tmp8u&=63;
+-                                    if((uintptr_t)ED&7) {
++                                    if(lock_misaligned(ED, 8)) {
+                                         do {
+                                             tmp32u = native_lock_read_b(&ED->byte[tmp8u>>3]);
+                                             if(tmp32u & (1<<(tmp8u&7))) {
+@@ -611,7 +611,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                                     }
+                                 } else {
+                                     tmp8u&=31;
+-                                    if((uintptr_t)ED&3) {
++                                    if(lock_misaligned(ED, 4)) {
+                                         do {
+                                             tmp32u = native_lock_read_b(&ED->byte[tmp8u>>3]);
+                                             if(tmp32u & (1<<(tmp8u&7))) {
+@@ -670,7 +670,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                                 #if defined(DYNAREC) && !defined(TEST_INTERPRETER)
+                                 if(rex.w) {
+                                     tmp8u&=63;
+-                                    if((uintptr_t)ED&7) {
++                                    if(lock_misaligned(ED, 8)) {
+                                         do {
+                                             tmp32u = native_lock_read_b(&ED->byte[tmp8u>>3]);
+                                             if(tmp32u & (1<<(tmp8u&7)))
+@@ -693,7 +693,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                                     }
+                                 } else {
+                                     tmp8u&=31;
+-                                    if((uintptr_t)ED&3) {
++                                    if(lock_misaligned(ED, 4)) {
+                                         do {
+                                             tmp32u = native_lock_read_b(&ED->byte[tmp8u>>3]);
+                                             if(tmp32u & (1<<(tmp8u&7)))
+@@ -770,7 +770,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                     tmp8u&=rex.w?63:31;
+                     #if defined(DYNAREC) && !defined(TEST_INTERPRETER)
+                     if(rex.w) {
+-                        if((uintptr_t)ED&7) {
++                        if(lock_misaligned(ED, 8)) {
+                             do {
+                                 tmp32u = native_lock_read_b(&ED->byte[tmp8u>>3]);
+                                 if(tmp32u & (1<<(tmp8u&7)))
+@@ -793,7 +793,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                             } while(tmp32s);
+                         }
+                     } else {
+-                        if((uintptr_t)ED&3) {
++                        if(lock_misaligned(ED, 4)) {
+                             do {
+                                 tmp32u = native_lock_read_b(&ED->byte[tmp8u>>3]);
+                                 if(tmp32u & (1<<(tmp8u&7)))
+@@ -875,7 +875,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                         } while(native_lock_write_dd(ED, tmp64u2));
+                         GD->q[0] = tmp64u;
+                     } else {
+-                        if(((uintptr_t)ED)&3) {
++                        if(lock_misaligned(ED, 4)) {
+                             do {
+                                 tmp32u = ED->dword[0] & ~0xff;
+                                 tmp32u |= native_lock_read_b(ED);
+@@ -1139,7 +1139,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                 tmp64u = F32S64;
+ #if defined(DYNAREC) && !defined(TEST_INTERPRETER)
+             if (rex.w) {
+-                int aligned = (((uintptr_t)ED) & 7) == 0;
++                int aligned = !lock_misaligned(ED, 8);
+                 if (!aligned) pthread_mutex_lock(&my_context->mutex_lock);
+                 switch((nextop>>3)&7) {
+                     case 0:
+@@ -1213,7 +1213,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                 }
+                 if (!aligned) pthread_mutex_unlock(&my_context->mutex_lock);
+             } else {
+-                int aligned = (((uintptr_t)ED) & 3) == 0;
++                int aligned = !lock_misaligned(ED, 4);
+                 if (!aligned) pthread_mutex_lock(&my_context->mutex_lock);
+                 switch ((nextop >> 3) & 7) {
+                     case 0:
+@@ -1348,7 +1348,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+             GETED(0);
+             GETGD;
+             if(rex.w) {
+-                if((uintptr_t)ED&7) {
++                if(lock_misaligned(ED, 8)) {
+                     // unaligned
+                     do {
+                         tmp64u = ED->q[0] & 0xffffffffffffff00LL;
+@@ -1361,7 +1361,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                     GD->q[0] = native_lock_xchg_dd(ED, GD->q[0]);
+                 }
+             } else {
+-                if((uintptr_t)ED&3) {
++                if(lock_misaligned(ED, 4)) {
+                     // unaligned
+                     do {
+                         tmp32u = ED->dword[0] & 0xffffff00;
+@@ -1440,7 +1440,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                 case 2: /* NOT Ed */
+ #if defined(DYNAREC) && !defined(TEST_INTERPRETER)
+                 {
+-                    int aligned = rex.w ? (((uintptr_t)ED) & 7) == 0 : (((uintptr_t)ED) & 3) == 0;
++                    int aligned = !lock_misaligned(ED, rex.w ? 8 : 4);
+                     if (!aligned) pthread_mutex_lock(&my_context->mutex_lock);
+                     if (rex.w) {
+                         if (aligned) do {
+@@ -1474,7 +1474,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                 case 3: /* NEG Ed */
+ #if defined(DYNAREC) && !defined(TEST_INTERPRETER)
+                 {
+-                    int aligned = rex.w ? (((uintptr_t)ED) & 7) == 0 : (((uintptr_t)ED) & 3) == 0;
++                    int aligned = !lock_misaligned(ED, rex.w ? 8 : 4);
+                     if (!aligned) pthread_mutex_lock(&my_context->mutex_lock);
+                     if (rex.w) {
+                         if (aligned) do {
+@@ -1556,7 +1556,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                 case 0:                 /* INC Ed */
+ #if defined(DYNAREC) && !defined(TEST_INTERPRETER)
+                     if(rex.w)
+-                        if(((uintptr_t)ED)&7) {
++                        if(lock_misaligned(ED, 8)) {
+                             // unaligned
+                             do {
+                                 tmp64u = ED->q[0] & 0xffffffffffffff00LL;
+@@ -1570,7 +1570,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                                 tmp64u = native_lock_read_dd(ED);
+                             } while(native_lock_write_dd(ED, inc64(emu, tmp64u)));
+                     else {
+-                        if((uintptr_t)ED&3) { 
++                        if(lock_misaligned(ED, 4)) { 
+                             //meh.
+                             do {
+                                 tmp32u = ED->dword[0];
+@@ -1598,7 +1598,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                 case 1:                 /* DEC Ed */
+ #if defined(DYNAREC) && !defined(TEST_INTERPRETER)
+                     if(rex.w)
+-                        if(((uintptr_t)ED)&7) {
++                        if(lock_misaligned(ED, 8)) {
+                             // unaligned
+                             do {
+                                 tmp64u = ED->q[0] & 0xffffffffffffff00LL;
+@@ -1612,7 +1612,7 @@ uintptr_t RunF0(x64emu_t *emu, rex_t rex, uintptr_t addr)
+                                 tmp64u = native_lock_read_dd(ED);
+                             } while(native_lock_write_dd(ED, dec64(emu, tmp64u)));
+                     else {
+-                        if((uintptr_t)ED&3) { 
++                        if(lock_misaligned(ED, 4)) { 
+                             //meh.
+                             do {
+                                 tmp32u = ED->dword[0];
+-- 
+2.54.0 (Apple Git-157)
+

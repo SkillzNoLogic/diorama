@@ -1,0 +1,446 @@
+From 7d79c95f26d3a446a9b693ff319453a369dd8861 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Tue, 22 Dec 2026 00:38:13 +1100
+Subject: [PATCH] WINIOS: ntdll: Handle misaligned synchronization objects of
+ x86-64 code on ARM64EC.
+
+x86 locked instructions work at any alignment, so Windows x64 accepts a critical section, SRW
+lock, condition variable, run-once block or barrier at any address. ARM64 exclusive and atomic
+instructions fault on a misaligned address (Apple CPUs tolerate one inside 16 bytes, not one
+that crosses 16 bytes): Steam's web helper (Chromium) died with EXCEPTION_DATATYPE_MISALIGNMENT
+in RtlEnterCriticalSection on a critical section whose LockCount crossed a 16-byte line.
+
+In an x86-64 process (ARM64EC) the atomic operations in sync.c on such objects now check the
+alignment (one test, after hiding the pointer from the optimizer, which otherwise assumes a
+structure pointer is aligned and drops it) and take misaligned_cmpxchg() when needed: a 16-byte
+exclusive pair on the granule when the value is inside one 16-byte granule, and across 16 bytes
+a spin lock hashed on the boundary, the exclusive pair on the first granule and a plain store of
+the rest. The slow path is preserve_most, so the aligned path keeps its register usage: no
+measurable change in uncontended EnterCriticalSection/LeaveCriticalSection pairs on the Mac.
+Native ARM64 processes and other architectures are unchanged (Windows on ARM requires natural
+alignment too). Test: tests/pe-atomics; docs/m5/misaligned-atomics.md.
+---
+ dlls/ntdll/sync.c | 214 +++++++++++++++++++++++++++++++++++++++-------
+ 1 file changed, 181 insertions(+), 33 deletions(-)
+
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+index f4090d5..3766cac 100644
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -39,6 +39,154 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(sync);
+ WINE_DECLARE_DEBUG_CHANNEL(relay);
+ 
++/* Atomic operations on synchronization objects that belong to the application.
++ *
++ * x86-64 code may put a critical section, SRW lock, condition variable, run-once block or barrier
++ * at any address: x86 locked instructions work at every alignment, so Windows x64 accepts that.
++ * ARM64 exclusive (LDXR/STXR) and LSE atomic instructions raise an alignment fault on a misaligned
++ * address instead (Apple cores tolerate one inside a 16-byte granule, never one that crosses 16
++ * bytes). In an x86-64 process (ARM64EC) those objects therefore go through sync_cmpxchg() and
++ * friends: an aligned object costs one extra test and keeps the inline atomic; a misaligned one
++ * takes misaligned_cmpxchg(), a compare-and-swap that every other operation is built on:
++ *
++ *  - inside one 16-byte granule: a 16-byte exclusive pair (LDAXP/STLXP) on the granule. That is
++ *    single-copy atomic, so it is exact, also against atomics on other fields of the granule and
++ *    against the emulator's atomics for x86 code (Box64 uses ordinary exclusives or LSE atomics
++ *    there, which the hardware allows inside 16 bytes).
++ *  - across 16 bytes no instruction is atomic. Under a spin lock hashed on the 16-byte boundary
++ *    being crossed, the part in the second granule is read, the part in the first granule is
++ *    compared and replaced with a 16-byte exclusive pair, then the second part is stored. Exact
++ *    between callers here, and against atomics on fields that lie entirely in the first granule
++ *    (e.g. the waiter count of an SRW lock whose lock word crosses 16 bytes). Not exact against
++ *    concurrent x86 locked instructions on the same bytes: Box64 handles those with its own
++ *    best-effort scheme (an exclusive on the first byte, then a plain store of the whole value),
++ *    which can't take this lock; see docs/m5/misaligned-atomics.md. Plain readers may see a torn
++ *    value while an update is under way, which the compare-and-swap loops tolerate.
++ *
++ * Other architectures, and native ARM64 processes (Windows on ARM requires natural alignment
++ * there too), use the plain Interlocked functions. */
++#ifdef __arm64ec__
++
++static LONG misaligned_spinlocks[64];
++
++/* preserve_most: the aligned fast path of the callers then needs no extra register saves */
++#if __has_attribute(preserve_most)
++#define MISALIGNED_PATH __attribute__((noinline, cold, preserve_most))
++#else
++#define MISALIGNED_PATH __attribute__((noinline, cold))
++#endif
++
++static ULONG64 MISALIGNED_PATH misaligned_cmpxchg( volatile void *ptr, ULONG64 xchg, ULONG64 cmp, unsigned int size )
++{
++    ULONG_PTR addr = (ULONG_PTR)ptr, off = addr & 15;
++    volatile unsigned __int128 *granule = (volatile unsigned __int128 *)(addr & ~(ULONG_PTR)15);
++    ULONG64 mask = size == 8 ? ~(ULONG64)0 : ((ULONG64)1 << (size * 8)) - 1, cur, high = 0;
++    unsigned int shift = off * 8, low_bytes = min( 16 - off, size ), i;
++    ULONG64 low_mask = low_bytes == 8 ? ~(ULONG64)0 : ((ULONG64)1 << (low_bytes * 8)) - 1;
++    volatile BYTE *next = (volatile BYTE *)(granule + 1);
++    unsigned __int128 old = *granule, new;   /* a torn first guess only makes the CAS fail */
++    LONG *lock = NULL;
++
++    xchg &= mask;
++    cmp &= mask;
++    if (low_bytes < size)   /* crosses into the next granule */
++    {
++        lock = &misaligned_spinlocks[((ULONG_PTR)next >> 4) % ARRAY_SIZE(misaligned_spinlocks)];
++        while (InterlockedCompareExchange( lock, 1, 0 )) YieldProcessor();
++        for (i = 0; i < size - low_bytes; i++) high |= (ULONG64)next[i] << (i * 8);
++    }
++    for (;;)
++    {
++        cur = ((ULONG64)(old >> shift) & low_mask) | (lock ? high << (low_bytes * 8) : 0);
++        new = old;
++        if (cur == cmp)
++            new = (old & ~((unsigned __int128)low_mask << shift)) | ((unsigned __int128)(xchg & low_mask) << shift);
++        /* also store when the comparison fails: x86 cmpxchg is a locked write too, and that
++         * proves the value was read atomically */
++        if (__atomic_compare_exchange_n( granule, &old, new, FALSE, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST )) break;
++    }
++    if (lock)
++    {
++        if (cur == cmp)
++            for (i = 0; i < size - low_bytes; i++) next[i] = (BYTE)(xchg >> ((low_bytes + i) * 8));
++        __atomic_store_n( lock, 0, __ATOMIC_SEQ_CST );
++    }
++    return cur;
++}
++
++/* The address goes through an empty asm statement: the compiler otherwise assumes that a pointer to
++ * a structure is aligned for its type and drops the test. */
++static inline BOOL is_misaligned( const volatile void *ptr, ULONG_PTR size )
++{
++    ULONG_PTR addr = (ULONG_PTR)ptr;
++    __asm__( "" : "+r" (addr) );
++    return __builtin_expect( (addr & (size - 1)) != 0, 0 );
++}
++#define IS_MISALIGNED(p) is_misaligned( (p), sizeof(*(p)) )
++
++static inline LONG sync_cmpxchg( LONG volatile *dest, LONG xchg, LONG cmp )
++{
++    if (IS_MISALIGNED( dest )) return (LONG)misaligned_cmpxchg( dest, (ULONG)xchg, (ULONG)cmp, 4 );
++    return InterlockedCompareExchange( dest, xchg, cmp );
++}
++
++static inline void *sync_cmpxchg_ptr( void * volatile *dest, void *xchg, void *cmp )
++{
++    if (IS_MISALIGNED( dest )) return (void *)misaligned_cmpxchg( dest, (ULONG_PTR)xchg, (ULONG_PTR)cmp, 8 );
++    return InterlockedCompareExchangePointer( dest, xchg, cmp );
++}
++
++static inline LONG sync_add( LONG volatile *dest, LONG val )   /* returns the new value */
++{
++    LONG old;
++    if (!IS_MISALIGNED( dest )) return InterlockedAdd( dest, val );
++    do old = *dest; while ((LONG)misaligned_cmpxchg( dest, (ULONG)old + (ULONG)val, (ULONG)old, 4 ) != old);
++    return (LONG)((ULONG)old + (ULONG)val);
++}
++
++static inline LONG sync_xchg( LONG volatile *dest, LONG val )
++{
++    LONG old;
++    if (!IS_MISALIGNED( dest )) return InterlockedExchange( dest, val );
++    do old = *dest; while ((LONG)misaligned_cmpxchg( dest, (ULONG)val, (ULONG)old, 4 ) != old);
++    return old;
++}
++
++static inline short sync_add16( short volatile *dest, short val )   /* returns the old value */
++{
++    short old;
++    if (!IS_MISALIGNED( dest )) return InterlockedExchangeAdd16( dest, val );
++    do old = *dest; while ((short)misaligned_cmpxchg( dest, (USHORT)((USHORT)old + (USHORT)val), (USHORT)old, 2 ) != old);
++    return old;
++}
++
++static inline LONG sync_read_acquire( LONG volatile *src )
++{
++    LONG val;
++    if (!IS_MISALIGNED( src )) return ReadAcquire( src );
++    val = *src;
++    __asm__ __volatile__( "dmb ish" ::: "memory" );
++    return val;
++}
++
++static inline void sync_write_release( LONG volatile *dest, LONG val )
++{
++    if (!IS_MISALIGNED( dest )) { WriteRelease( dest, val ); return; }
++    sync_xchg( dest, val );
++}
++
++#else  /* __arm64ec__ */
++
++#define sync_cmpxchg(dest, xchg, cmp) InterlockedCompareExchange( dest, xchg, cmp )
++#define sync_cmpxchg_ptr(dest, xchg, cmp) InterlockedCompareExchangePointer( dest, xchg, cmp )
++#define sync_add(dest, val) InterlockedAdd( dest, val )
++#define sync_xchg(dest, val) InterlockedExchange( dest, val )
++#define sync_add16(dest, val) InterlockedExchangeAdd16( dest, val )
++#define sync_read_acquire(src) ReadAcquire( src )
++#define sync_write_release(dest, val) WriteRelease( dest, val )
++
++#endif  /* __arm64ec__ */
++
+ static const char *debugstr_timeout( const LARGE_INTEGER *timeout )
+ {
+     if (!timeout) return "(infinite)";
+@@ -75,7 +223,7 @@ DWORD WINAPI RtlRunOnceBeginInitialize( RTL_RUN_ONCE *once, ULONG flags, void **
+         switch (val & 3)
+         {
+         case 0:  /* first time */
+-            if (!InterlockedCompareExchangePointer( &once->Ptr,
++            if (!sync_cmpxchg_ptr( &once->Ptr,
+                                                     (flags & RTL_RUN_ONCE_ASYNC) ? (void *)3 : (void *)1, 0 ))
+                 return STATUS_PENDING;
+             break;
+@@ -83,7 +231,7 @@ DWORD WINAPI RtlRunOnceBeginInitialize( RTL_RUN_ONCE *once, ULONG flags, void **
+         case 1:  /* in progress, wait */
+             if (flags & RTL_RUN_ONCE_ASYNC) return STATUS_INVALID_PARAMETER;
+             next = val & ~3;
+-            if (InterlockedCompareExchangePointer( &once->Ptr, (void *)((ULONG_PTR)&next | 1),
++            if (sync_cmpxchg_ptr( &once->Ptr, (void *)((ULONG_PTR)&next | 1),
+                                                    (void *)val ) == (void *)val)
+                 NtWaitForKeyedEvent( 0, &next, FALSE, NULL );
+             break;
+@@ -120,7 +268,7 @@ DWORD WINAPI RtlRunOnceComplete( RTL_RUN_ONCE *once, ULONG flags, void *context
+         switch (val & 3)
+         {
+         case 1:  /* in progress */
+-            if (InterlockedCompareExchangePointer( &once->Ptr, context, (void *)val ) != (void *)val) break;
++            if (sync_cmpxchg_ptr( &once->Ptr, context, (void *)val ) != (void *)val) break;
+             val &= ~3;
+             while (val)
+             {
+@@ -132,7 +280,7 @@ DWORD WINAPI RtlRunOnceComplete( RTL_RUN_ONCE *once, ULONG flags, void *context
+ 
+         case 3:  /* in progress, async */
+             if (!(flags & RTL_RUN_ONCE_ASYNC)) return STATUS_INVALID_PARAMETER;
+-            if (InterlockedCompareExchangePointer( &once->Ptr, context, (void *)val ) != (void *)val) break;
++            if (sync_cmpxchg_ptr( &once->Ptr, context, (void *)val ) != (void *)val) break;
+             return STATUS_SUCCESS;
+ 
+         default:
+@@ -176,7 +324,7 @@ static inline NTSTATUS wait_semaphore( RTL_CRITICAL_SECTION *crit, int timeout )
+     else
+     {
+         LONG *lock = (LONG *)&crit->LockSemaphore;
+-        while (!InterlockedCompareExchange( lock, 0, 1 ))
++        while (!sync_cmpxchg( lock, 0, 1 ))
+         {
+             static const LONG zero;
+             /* this may wait longer than specified in case of multiple wake-ups */
+@@ -335,7 +483,7 @@ NTSTATUS WINAPI RtlpUnWaitCriticalSection( RTL_CRITICAL_SECTION *crit )
+     else
+     {
+         LONG *lock = (LONG *)&crit->LockSemaphore;
+-        InterlockedExchange( lock, 1 );
++        sync_xchg( lock, 1 );
+         RtlWakeAddressSingle( lock );
+     }
+     return STATUS_SUCCESS;
+@@ -357,13 +505,13 @@ NTSTATUS WINAPI RtlEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
+             if (crit->LockCount > 0) break;  /* more than one waiter, don't bother spinning */
+             if (crit->LockCount == -1)       /* try again */
+             {
+-                if (InterlockedCompareExchange( &crit->LockCount, 0, -1 ) == -1) goto done;
++                if (sync_cmpxchg( &crit->LockCount, 0, -1 ) == -1) goto done;
+             }
+             YieldProcessor();
+         }
+     }
+ 
+-    if (InterlockedIncrement( &crit->LockCount ))
++    if (sync_add( &crit->LockCount, 1 ))
+     {
+         NTSTATUS status;
+ 
+@@ -389,7 +537,7 @@ done:
+ BOOL WINAPI RtlTryEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
+ {
+     BOOL ret = FALSE;
+-    if (InterlockedCompareExchange( &crit->LockCount, 0, -1 ) == -1)
++    if (sync_cmpxchg( &crit->LockCount, 0, -1 ) == -1)
+     {
+         crit->OwningThread   = ULongToHandle(GetCurrentThreadId());
+         crit->RecursionCount = 1;
+@@ -397,7 +545,7 @@ BOOL WINAPI RtlTryEnterCriticalSection( RTL_CRITICAL_SECTION *crit )
+     }
+     else if (crit->OwningThread == ULongToHandle(GetCurrentThreadId()))
+     {
+-        InterlockedIncrement( &crit->LockCount );
++        sync_add( &crit->LockCount, 1 );
+         crit->RecursionCount++;
+         ret = TRUE;
+     }
+@@ -431,13 +579,13 @@ NTSTATUS WINAPI RtlLeaveCriticalSection( RTL_CRITICAL_SECTION *crit )
+ {
+     if (--crit->RecursionCount)
+     {
+-        if (crit->RecursionCount > 0) InterlockedDecrement( &crit->LockCount );
++        if (crit->RecursionCount > 0) sync_add( &crit->LockCount, -1 );
+         else ERR( "section %p %s is not acquired\n", crit, debugstr_a( crit_section_get_name( crit )));
+     }
+     else
+     {
+         crit->OwningThread = 0;
+-        if (InterlockedDecrement( &crit->LockCount ) >= 0)
++        if (sync_add( &crit->LockCount, -1 ) >= 0)
+         {
+             /* someone is waiting */
+             RtlpUnWaitCriticalSection( crit );
+@@ -512,7 +660,7 @@ void WINAPI RtlAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
+ {
+     union { RTL_SRWLOCK *rtl; struct srw_lock *s; LONG *l; } u = { lock };
+ 
+-    InterlockedExchangeAdd16( &u.s->exclusive_waiters, 2 );
++    sync_add16( &u.s->exclusive_waiters, 2 );
+ 
+     for (;;)
+     {
+@@ -536,7 +684,7 @@ void WINAPI RtlAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
+             {
+                 wait = TRUE;
+             }
+-        } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
++        } while (sync_cmpxchg( u.l, new.l, old.l ) != old.l);
+ 
+         if (!wait) return;
+         RtlWaitOnAddress( &u.s->owners, &new.s.owners, sizeof(short), NULL );
+@@ -575,7 +723,7 @@ void WINAPI RtlAcquireSRWLockShared( RTL_SRWLOCK *lock )
+             {
+                 wait = TRUE;
+             }
+-        } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
++        } while (sync_cmpxchg( u.l, new.l, old.l ) != old.l);
+ 
+         if (!wait) return;
+         RtlWaitOnAddress( u.s, &new.s, sizeof(struct srw_lock), NULL );
+@@ -599,7 +747,7 @@ void WINAPI RtlReleaseSRWLockExclusive( RTL_SRWLOCK *lock )
+ 
+         new.s.owners = 0;
+         new.s.exclusive_waiters &= ~1;
+-    } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
++    } while (sync_cmpxchg( u.l, new.l, old.l ) != old.l);
+ 
+     if (new.s.exclusive_waiters)
+         RtlWakeAddressSingle( &u.s->owners );
+@@ -624,7 +772,7 @@ void WINAPI RtlReleaseSRWLockShared( RTL_SRWLOCK *lock )
+         else if (!old.s.owners) ERR("Lock %p is not owned shared!\n", lock);
+ 
+         --new.s.owners;
+-    } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
++    } while (sync_cmpxchg( u.l, new.l, old.l ) != old.l);
+ 
+     if (!new.s.owners)
+         RtlWakeAddressSingle( &u.s->owners );
+@@ -659,7 +807,7 @@ BOOLEAN WINAPI RtlTryAcquireSRWLockExclusive( RTL_SRWLOCK *lock )
+         {
+             ret = FALSE;
+         }
+-    } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
++    } while (sync_cmpxchg( u.l, new.l, old.l ) != old.l);
+ 
+     return ret;
+ }
+@@ -689,7 +837,7 @@ BOOLEAN WINAPI RtlTryAcquireSRWLockShared( RTL_SRWLOCK *lock )
+         {
+             ret = FALSE;
+         }
+-    } while (InterlockedCompareExchange( u.l, new.l, old.l ) != old.l);
++    } while (sync_cmpxchg( u.l, new.l, old.l ) != old.l);
+ 
+     return ret;
+ }
+@@ -727,7 +875,7 @@ void WINAPI RtlInitializeConditionVariable( RTL_CONDITION_VARIABLE *variable )
+  */
+ void WINAPI RtlWakeConditionVariable( RTL_CONDITION_VARIABLE *variable )
+ {
+-    InterlockedIncrement( (LONG *)&variable->Ptr );
++    sync_add( (LONG *)&variable->Ptr, 1 );
+     RtlWakeAddressSingle( variable );
+ }
+ 
+@@ -738,7 +886,7 @@ void WINAPI RtlWakeConditionVariable( RTL_CONDITION_VARIABLE *variable )
+  */
+ void WINAPI RtlWakeAllConditionVariable( RTL_CONDITION_VARIABLE *variable )
+ {
+-    InterlockedIncrement( (LONG *)&variable->Ptr );
++    sync_add( (LONG *)&variable->Ptr, 1 );
+     RtlWakeAddressAll( variable );
+ }
+ 
+@@ -1418,13 +1566,13 @@ void WINAPI RtlDeleteBarrier( RTL_BARRIER *barrier )
+     TRACE( "barrier %p.\n", barrier );
+ 
+     if (!barrier) return;
+-    if (ReadAcquire( &b->reached_thread_count ) < b->total_thread_count && b->structure_lock_count)
++    if (sync_read_acquire( &b->reached_thread_count ) < b->total_thread_count && b->structure_lock_count)
+     {
+         /* On Windows this case will make RtlDeleteBarrier and the threads joining after wait forever,
+          * unless the threads joining after will have SYNCHRONIZATION_BARRIER_FLAGS_NO_DELETE. */
+         ERR( "called before the barrier wait is satisfied.\n" );
+     }
+-    while ((count = ReadAcquire( &b->structure_lock_count )))
++    while ((count = sync_read_acquire( &b->structure_lock_count )))
+         RtlWaitOnAddress( (void *)&b->structure_lock_count, &count, sizeof(b->structure_lock_count), NULL );
+ }
+ 
+@@ -1448,7 +1596,7 @@ BOOLEAN WINAPI RtlBarrier( RTL_BARRIER *barrier, ULONG flags )
+ 
+     /* Incrementing reached_thread_count may trigger RTL_BARRIER data desrtuction from another thread,
+      * so lock RtlDeleteBarrier with waiting_thread_count before that. */
+-    if (flags & 0x10000) InterlockedIncrement( &b->structure_lock_count );
++    if (flags & 0x10000) sync_add( &b->structure_lock_count, 1 );
+ 
+     /* On Windows the long wait doesn't consume CPU with any spin count, so probably the spin count
+      * is limited or not used at all. */
+@@ -1456,7 +1604,7 @@ BOOLEAN WINAPI RtlBarrier( RTL_BARRIER *barrier, ULONG flags )
+ 
+     /* Wait for previous wait iteration to complete. */
+     count = 0;
+-    while (ReadAcquire( &b->reached_thread_count ) >= b->total_thread_count)
++    while (sync_read_acquire( &b->reached_thread_count ) >= b->total_thread_count)
+     {
+         if (count < spin_count)
+         {
+@@ -1467,16 +1615,16 @@ BOOLEAN WINAPI RtlBarrier( RTL_BARRIER *barrier, ULONG flags )
+         RtlWaitOnAddress( (void *)&b->reached_thread_count, &b->total_thread_count,
+                           sizeof(b->reached_thread_count), NULL );
+     }
+-    InterlockedIncrement( &b->waiting_thread_count );
+-    if (InterlockedIncrement( &b->reached_thread_count ) >= b->total_thread_count)
++    sync_add( &b->waiting_thread_count, 1 );
++    if (sync_add( &b->reached_thread_count, 1 ) >= b->total_thread_count)
+     {
+-        WriteRelease( &b->wait_barrier_complete, 1 );
++        sync_write_release( &b->wait_barrier_complete, 1 );
+         RtlWakeAddressAll( (const void *)&b->wait_barrier_complete );
+         ret = TRUE;
+         goto done;
+     }
+     count = 0;
+-    while (ReadAcquire( &b->reached_thread_count ) < b->total_thread_count )
++    while (sync_read_acquire( &b->reached_thread_count ) < b->total_thread_count )
+     {
+         if (count < spin_count)
+         {
+@@ -1488,14 +1636,14 @@ BOOLEAN WINAPI RtlBarrier( RTL_BARRIER *barrier, ULONG flags )
+     }
+ 
+ done:
+-    if (!InterlockedDecrement( &b->waiting_thread_count ))
++    if (!sync_add( &b->waiting_thread_count, -1 ))
+     {
+-        WriteRelease( &b->wait_barrier_complete, 0 );
+-        WriteRelease( &b->reached_thread_count, 0 );
++        sync_write_release( &b->wait_barrier_complete, 0 );
++        sync_write_release( &b->reached_thread_count, 0 );
+         RtlWakeAddressAll( (const void *)&b->reached_thread_count );
+     }
+ 
+-    if (flags & 0x10000 && !InterlockedDecrement( &b->structure_lock_count ))
++    if (flags & 0x10000 && !sync_add( &b->structure_lock_count, -1 ))
+     {
+         /* Now RTL_BARRIER structure contents may become invalid. Signaling on its address should be fine, the worst
+          * (unlikely) case it will wake something unrelated on reused address but that should be a legitimate spurious
+-- 
+2.54.0 (Apple Git-157)
+

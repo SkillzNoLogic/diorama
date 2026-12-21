@@ -1,0 +1,43 @@
+From 024f3460c756706b2059d30a561ed61905eea6c1 Mon Sep 17 00:00:00 2001
+From: winios <winios@localhost>
+Date: Tue, 22 Dec 2026 00:29:06 +1100
+Subject: [PATCH 31/32] WINIOS: Box64EC: Take LSE2 (uscat) from the processor
+ features
+
+Under Wine, hostext_wine.c reads ID_AA64MMFR2_EL1 from the registry value "CP 403A", which
+Wine does not write, so cpuext.uscat stayed 0 and the dynarec sent every misaligned LOCK
+operation to its fallback: an exclusive on the first byte and a plain store of the whole value,
+which is not atomic (lost updates under contention, 1-5 % of the increments in
+tests/pe-atomics), or, for operations without a fallback (LOCK OR Ed,Gd, 16-bit LOCK XADD),
+to an atomic instruction that faults when the value crosses 16 bytes.
+
+Wine reports FEAT_LSE2 as PF_ARM_LSE2_AVAILABLE (ARM64 features come from the real CPU even in
+an ARM64EC process). With it the dynarec uses its ordinary atomics for values that are
+misaligned but inside 16 bytes, which the hardware executes atomically.
+Docs: docs/m5/misaligned-atomics.md
+---
+ src/os/hostext_wine.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+diff --git a/src/os/hostext_wine.c b/src/os/hostext_wine.c
+index b50560e..e2e1499 100644
+--- a/src/os/hostext_wine.c
++++ b/src/os/hostext_wine.c
+@@ -15,6 +15,14 @@ int DetectHostCpuFeatures(void)
+         cpuext.crc32 = 1;
+     if (IsProcessorFeaturePresent(PF_ARM_V81_ATOMIC_INSTRUCTIONS_AVAILABLE))
+         cpuext.atomics = 1;
++#ifndef PF_ARM_LSE2_AVAILABLE
++#define PF_ARM_LSE2_AVAILABLE 62
++#endif
++    // Wine has no "CP 403A" (ID_AA64MMFR2_EL1) value in the registry below, but reports LSE2 here:
++    // atomics and exclusives that are misaligned but inside 16 bytes then work, and the dynarec
++    // uses them instead of its non-atomic fallback for misaligned LOCK operations
++    if (IsProcessorFeaturePresent(PF_ARM_LSE2_AVAILABLE))
++        cpuext.uscat = 1;
+ 
+     // Read from the registry to get the rest, consider as a success even if it fails
+     HKEY key;
+-- 
+2.54.0 (Apple Git-157)
+
