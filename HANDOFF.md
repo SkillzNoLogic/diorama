@@ -1,4 +1,85 @@
-# WiniOS: handoff (2026-12-22, 03:00)
+# WiniOS: handoff (2026-12-22, for the next session)
+
+## START HERE
+
+WiniOS is a sideloadable iOS 27+ app that runs Windows programs CrossOver-style, with no VM:
+Wine 12.0-rc3 ported to iOS (ARM64EC) plus Box64's `box64ec.dll` for x64 code, bottles and
+program import. Private repo `SkillzNoLogic/winios`, branch `main`.
+
+**What works on the phone** (iPhone 18 Pro, iOS 27.0.1):
+- Notepad++ x64, PuTTY, SumatraPDF, Wine's accessories.
+- .NET (Wine Mono), Direct3D 9/11 and Vulkan on the GPU, sound, the input system with scripted
+  touches.
+- Crispy Doom (x64) + Freedoom: GPU, sound and keys; 30 fps with JIT, 16.9 fps without.
+- Doom's ready-made touch controls are picked automatically (Fire took ammo 50 to 47 with
+  scripted touches).
+
+**What is new but has not run on the phone:** the whole night of 2026-12-21/22 (next section).
+The staged build already contains it: Wine `ab1322f` on `vendor/wine` `winios/apps`, and Box64
+with 22 patches in `build/box64-ios-perf-lto-a12`. **The phone still has the build from
+`5654c50`.** So the first job with the phone is the test queue below, regression first.
+
+**Order of work for the next session:**
+1. **If the phone is plugged in:** run the "Phone test queue" below, in order.
+   - Compare against `build/box64-ios-baseline-0010/box64ec.dll` when something looks slower or
+     breaks.
+2. **Without the phone:** pick from "Open tasks found tonight". The owner's last direction was
+   "optimise performance for x64 games and get Steam running".
+   - Steam's biggest blocker is several processes in one app: multi-process **MP-2**, in
+     `docs/m5/multiprocess.md`.
+   - Steam's next blocker is the web helper's memory corruption: `lock` ops crossing 16 bytes,
+     in `docs/m5/exception-loop.md` section 11.
+   - For speed: finish Native-SDL2, then the interpreter `suspend_context` crash.
+3. **Free Mac disk before any new Wine build.** Only 7.7 GB is free; one Wine build dir is
+   about 3.4 GB.
+   - Candidates are the merged M4 workstream builds `build/wine-ios-{graphics,dotnet,audio,input}`
+     (13.6 GB, all merged into `build/wine-ios`), `build/ma-wine-ios`, and
+     `build/steam-scout` (8.3 GB).
+   - Ask the owner before deleting.
+
+**Rules from the owner (keep them):**
+- Up to 5 sub-agents in parallel, each named after its job; report by that name.
+- Only the main session uses the phone.
+- Test on the phone automatically when a piece of work finishes.
+- Commit and push to `main` after each milestone. `vendor/` and `build/` stay git-ignored;
+  Wine and Box64 changes go into `patches/`.
+- Explain the plan briefly before a big new phase. Keep reports short, with tables.
+- Never say something works until it has run on the phone; say "compiled only" or "Mac only"
+  when true.
+- Real functionality, no UI placeholders. If something is impossible on iOS, say exactly why and
+  give the alternatives.
+- Workaround and performance ideas go in `docs/IDEAS.md`.
+- Ask the owner when you reach these, which only they can do:
+  - StikDebug inside the app
+  - real fingers on the UI
+  - a real Bluetooth keyboard, mouse or controller
+  - Sideloadly signing
+  - Steam account actions
+
+**Hard limits:**
+- No Steam emulator or ownership bypass, ever.
+  - `~/Downloads/Celeste-SteamRIP.com` has the Goldberg emulator as `steam_api.dll`; never run it.
+  - Celeste needs the real Steam client first. Crispy Doom + Freedoom (`scripts/prepare-doom.sh`)
+    is the test game.
+- Never commit game files or third-party binaries.
+- Never log in to a Steam account and never enter credentials. Anonymous steamcmd is fine.
+- `build/el-steam/shots/login-final.png` has a live sign-in QR code: never commit it.
+- Keep the owner's personal details out of anything sent to outside services.
+- Commits end with `Co-Authored-By: <model> <noreply@anthropic.com>`.
+
+**Device loop, short version** (full version under "Device loop" further down):
+```sh
+U=00008160-001529522180000A; B=dev.winios.app.46656N78RW
+scripts/stage-all.sh --x64 --apps --dotnet && scripts/device-build.sh $U 46656N78RW
+SHOTS="20 30" SHOT_NAME=doom scripts/device-jit-test.sh $U $B -run-bottle=games \
+  '-run-exe=Programs\doom\crispy-doom.exe' '-run-args=-iwad freedoom2.wad -warp 1 -skill 2' \
+  -run-screen=fit-landscape          # add --no-debugger after $B for the no-JIT mode
+```
+- Retry when the log lacks `mode: jit attached`.
+- `-input-script` times are counted from desktop start (about +12 s of app time). Screenshot
+  times run about 5 s behind app time.
+- On the Mac, `tests/perf/host-run.sh` prints "FAILED ... exit status 0" even when it works:
+  read the exit status in that line.
 
 ## Night of 2026-12-21/22: x64 game speed and Steam, no phone (23:15 to 03:00)
 
@@ -67,7 +148,7 @@ the app compiles for iOS. Nothing installed. Combined Box64 on the Mac: tests/pe
   (`build/sdl2-arm64ec/sdl2/`, CMake toolchain `toolchain-arm64ec.cmake`, export lists
   `orig-`/`new-SDL2.exports` not yet compared). Not measured. Next: compare exports, check the
   machine type, put it in a copy of `build/games/doom` and run `tests/games/host-doom-bench.sh`.
-- Disk on the Mac is low (about 10 GB free): old `build/*` clones from earlier sessions can go.
+- Disk on the Mac is low (7.7 GB free on 2026-12-22): old `build/*` clones from earlier sessions can go.
 
 
 ## M4 status (2026-12-21 19:15)
