@@ -1,4 +1,63 @@
-# WiniOS: handoff (2026-12-20)
+# WiniOS: handoff (2026-12-21, evening)
+
+## START HERE: M4 is in progress (2026-12-21 18:20)
+
+The owner asked for a full gaming environment: input system, controllers, Direct3D on the GPU,
+sound, 32-bit programs, .NET, a settings area. Plan and working rules: **`docs/m4/plan.md`**.
+Five agents were started at 17:58 by the previous session; **a new session does not receive
+their reports**. They were told to commit in their worktrees and keep `docs/m4/<name>.md`
+current. They may have stopped mid-step (session end, usage limit).
+
+| Workstream | Notes file | Wine worktree (branch) | Build dir |
+|---|---|---|---|
+| Graphics-Vulkan | `docs/m4/graphics.md` | `vendor/wine-graphics` (`winios/graphics`) | `build/wine-ios-graphics` |
+| Audio-Driver | `docs/m4/audio.md` | `vendor/wine-audio` (`winios/audio`) | `build/wine-ios-audio` |
+| Input-System | `docs/m4/input.md` | `vendor/wine-input` (`winios/input`) | `build/wine-ios-input` |
+| WoW64-32bit | `docs/m4/wow64.md` | `vendor/wine-wow64`, `vendor/wine-wow64-host` | `build/wine-ios-wow64` |
+| DotNet-Mono | `docs/m4/dotnet.md` | `vendor/wine-dotnet` only if it needed one | Wine Mono 11.3.0 under `vendor/` |
+
+First steps for whoever continues:
+1. `git status` in the main repository: the agents edit it but never commit (rule). Whatever is
+   uncommitted there is theirs and unreviewed. At 18:17 that was `scripts/build-wine-ios.sh`
+   (modified), `scripts/bootstrap-moltenvk.sh`, `scripts/bootstrap-wine-mono.sh`.
+2. For each workstream: read its notes file, `git -C vendor/wine-<name> log --oneline winios/apps..`
+   and `git -C vendor/wine-<name> status`. If the notes file is missing or stops early, the agent
+   was cut off: restart that workstream with its brief (the briefs are summarised in the plan,
+   section 3; give the new agent the notes file and the worktree to continue from, not a fresh start).
+3. Test on the phone one workstream at a time, in this order: Audio, Input, Graphics, .NET,
+   32-bit. Stage that workstream's build (`WINE_BUILD=build/wine-ios-<name> scripts/stage-all.sh
+   --x64 --apps`), `scripts/device-build.sh`, run its test programs, write results into its notes.
+   Before each: check that `scripts/build-wine-ios.sh` and the stage scripts still build the
+   plain `winios/apps` tree (the agents were told not to break the default build).
+4. When a workstream passes: rebase its branch onto `winios/apps` in `vendor/wine`, rebuild
+   `build/wine-ios`, export patches (command below under "Device loop"), run the regression set
+   (Notepad++ x64 with and without JIT, crash tests, `tests/pe-runtimes`, `tests/app-flow/run.sh`,
+   `tests/jit-pool/run.sh`), commit, push.
+5. Known and told to the owner: 32-bit is research because nothing can be mapped below 4 GB on
+   iOS (guest addresses must be offset in the translator and in Wine's wow64 layer); controllers
+   need their own XInput backend because Wine's driver stack does not run in a one-process app;
+   pointer lock is an iPad feature. 64-bit games have no fundamental blocker but nothing of M4
+   has run on the phone yet.
+6. Test game: the owner owns Celeste on Steam. Its Windows build is 32-bit .NET/XNA with 32-bit
+   FMOD. Do not use the copy in `~/Downloads/Celeste-SteamRIP.com` (it replaces Steam's library);
+   when a game test is due, ask the owner to download the Windows files with their own Steam
+   login (steamcmd, platform forced to windows). The WoW64 notes should say whether a 64-bit way
+   to run it exists.
+
+State of the phone and the main tree at hand-over: the phone has the build of commit `470e8b4`
+(plain `winios/apps`, Visual C++ runtimes in every bottle), bottles `npp`, `tools`, `npp-arm64`,
+`npp-arm64b`, `Demo`; `build/WiniOS.ipa` (78 MB) matches it. `main` is pushed up to the commit
+that adds this section. Disk: 32 GB were free before the agents started; each Wine build dir is
+about 3.4 GB. An iPad Pro (M2) is paired with the Mac but has never been used for this project;
+ask the owner before using it as a second test device.
+
+Not yet done with the owner present (unchanged): StikDebug inside the app, real fingers on the UI,
+Sideloadly signing, any real Bluetooth keyboard, mouse or controller.
+
+---
+
+(The sections below are the state before M4 started.)
+
 
 CrossOver-style iOS 27 app that runs Windows programs: **Wine 12.0-rc3 (iOS port) +
 Box64's ARM64EC emulator (box64ec.dll)**, sideloaded (Sideloadly for users; Xcode free
