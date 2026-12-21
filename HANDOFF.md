@@ -5,7 +5,9 @@
 The owner asked for a full gaming environment: input system, controllers, Direct3D on the GPU,
 sound, 32-bit programs, .NET, a settings area. Plan and working rules: **`docs/m4/plan.md`**.
 Five agents worked on it for about 20 minutes (17:58 to 18:20) and were then **stopped on
-purpose** by the owner (usage limit, change of session). No agent is running. Each wrote a
+purpose** by the owner (usage limit, change of session). **Restarted at 18:25 by the next
+session (Opus 5.5), same five names, continuing from their notes.** If you find no agent
+running, they were stopped again: the notes files say where. Each wrote a
 notes file with its findings, design and next steps; most of the time went into reading and
 design, so almost nothing is built and **nothing of M4 has been compiled into the app or run
 on the phone**.
@@ -49,9 +51,9 @@ First steps for whoever continues:
    pointer lock is an iPad feature. 64-bit games have no fundamental blocker but nothing of M4
    has run on the phone yet.
 6. Test game: the owner owns Celeste on Steam. Its Windows build is 32-bit .NET/XNA with 32-bit
-   FMOD. Do not use the copy in `~/Downloads/Celeste-SteamRIP.com` (it replaces Steam's library);
-   when a game test is due, ask the owner to download the Windows files with their own Steam
-   login (steamcmd, platform forced to windows). The WoW64 notes should say whether a 64-bit way
+   FMOD. Files: `~/Downloads/Celeste-SteamRIP.com/Celeste`;
+   the owner owns it on Steam and said (2026-12-21) to use the copy in that Downloads folder for
+   game tests (read only, never copied into the repository). The WoW64 notes should say whether a 64-bit way
    to run it exists.
 
 State of the phone and the main tree at hand-over: the phone has the build of commit `470e8b4`
