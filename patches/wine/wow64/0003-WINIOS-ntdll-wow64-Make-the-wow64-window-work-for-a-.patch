@@ -1,0 +1,171 @@
+From 7099bfa8f8a4b10eb441f191a05d410c8b9ed909 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 18:58:38 +1100
+Subject: [PATCH 3/7] WINIOS: ntdll, wow64: Make the wow64 window work for a
+ console program.
+
+ntdll: reserve the window after the memory areas exist, block KUSER at window +
+0x7ffe0000 with allocation granularity, turn the window off for 64-bit main
+images, rebase ULongToPtr() in the Unix side (wow64 Unix calls such as
+wine_server_call and dbg_write). wow64: NtQueryVirtualMemory compares guest
+addresses with the 32-bit address limit.
+Verified on the arm64 macOS test bed: tests/pe-hello32 prints, reads KUSER,
+VirtualAlloc and a file round trip work; a second thread does not run yet.
+---
+ dlls/ntdll/unix/unix_private.h | 14 ++++++++++++
+ dlls/ntdll/unix/virtual.c      | 41 +++++++++++++++++++++-------------
+ dlls/wow64/virtual.c           | 12 +++++-----
+ 3 files changed, 45 insertions(+), 22 deletions(-)
+
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 92778ff..33cf752 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -603,6 +603,20 @@ static inline client_ptr_t iosb_client_ptr( IO_STATUS_BLOCK *io )
+     return wine_server_client_ptr( io );
+ }
+ 
++#ifdef _WIN64
++/* WiniOS wow64 window (virtual.c, WiniOS docs/m4/wow64.md §3): 32-bit guest pointers that
++ * the Unix side dereferences are rebased; NULL, the first and the last 64K stay as they are */
++extern char *wow_window;
++static inline void *wow_g2h( ULONG g )
++{
++    if (!wow_window || g < 0x10000 || g >= 0xffff0000) return (void *)(ULONG_PTR)g;
++    return wow_window + g;
++}
++#undef UlongToPtr
++#define ULongToPtr(ul) wow_g2h( (ULONG)(ul) )
++#define UlongToPtr(ul) wow_g2h( (ULONG)(ul) )
++#endif
++
+ static inline ULONG_PTR get_zero_bits_limit( ULONG_PTR zero_bits )
+ {
+     unsigned int shift;
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 3005dfe..4f638c3 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -216,7 +216,7 @@ struct _KUSER_SHARED_DATA *user_shared_data = (void *)WINE_USER_SHARED_DATA_ADDR
+  * window to 32 bits gives the guest address. Enabled with WINE_WOW64_WINDOW=<hex base>
+  * (experiment); 0 = off. Every request for memory below 4 GB (an address or a limit
+  * below 4 GB) is moved into the window by map_view(). */
+-static char *wow_window;
++char *wow_window;
+ #endif
+ 
+ /* TEB allocation blocks */
+@@ -4434,20 +4434,6 @@ void virtual_init(void)
+     winios_init( host_page_size );
+     host_addr_space_limit = get_host_addr_space_limit();
+     TRACE( "host addr space limit: %p\n", host_addr_space_limit );
+-#ifdef _WIN64
+-    {
+-        const char *env = getenv( "WINE_WOW64_WINDOW" );
+-        ULONG_PTR base = env ? strtoull( env, NULL, 16 ) : 0;
+-        if (base && !(base & (limit_4g - 1)) &&
+-            anon_mmap_tryfixed( (void *)base, limit_4g, PROT_NONE, MAP_NORESERVE ) != MAP_FAILED)
+-        {
+-            wow_window = (char *)base;
+-            set_mem_area_state( wow_window, limit_4g, AREA_RESERVED );
+-            MESSAGE( "wine: wow64 window at %p-%p\n", wow_window, wow_window + limit_4g );
+-        }
+-        else if (base) MESSAGE( "wine: cannot reserve the wow64 window at %p\n", (void *)base );
+-    }
+-#endif
+ 
+     mem_areas = anon_mmap_alloc( mem_areas_size * sizeof(*mem_areas), PROT_READ | PROT_WRITE );
+     memcpy( mem_areas, initial_mem_areas, mem_areas_count * sizeof(*mem_areas) );
+@@ -4492,6 +4478,21 @@ void virtual_init(void)
+     winios_log( WINIOS_LOG_INFO, "KUSER_SHARED_DATA at %p", user_shared_data );
+ #endif
+ 
++#ifdef _WIN64
++    {
++        const char *env = getenv( "WINE_WOW64_WINDOW" );
++        ULONG_PTR base = env ? strtoull( env, NULL, 16 ) : 0;
++        if (base && !(base & (limit_4g - 1)) &&
++            anon_mmap_tryfixed( (void *)base, limit_4g, PROT_NONE, MAP_NORESERVE ) != MAP_FAILED)
++        {
++            wow_window = (char *)base;
++            set_mem_area_state( wow_window, limit_4g, AREA_RESERVED );
++            MESSAGE( "wine: wow64 window at %p-%p\n", wow_window, wow_window + limit_4g );
++        }
++        else if (base) MESSAGE( "wine: cannot reserve the wow64 window at %p\n", (void *)base );
++    }
++#endif
++
+ #ifdef _WIN64
+     pages_vprot_size = ((size_t)host_addr_space_limit >> page_shift >> pages_vprot_shift) + 1;
+     pages_vprot = calloc( pages_vprot_size, sizeof(*pages_vprot) );
+@@ -4858,6 +4859,14 @@ static struct thread_data *init_thread_data( void *ptr )
+ /* enable use of a large address space when allowed by the application */
+ static void set_large_address_space(void)
+ {
++#ifdef _WIN64
++    if (wow_window && is_machine_64bit( main_image_info.Machine ))
++    {
++        /* only 32-bit processes use the window (it stays reserved) */
++        wow_window = NULL;
++        return;
++    }
++#endif
+     if (is_machine_64bit( main_image_info.Machine )) return;
+ 
+     if (main_image_info.Machine == IMAGE_FILE_MACHINE_I386)
+@@ -5415,7 +5424,7 @@ void virtual_map_user_shared_data(void)
+         if (mmap( wow_window + 0x7ffe0000, page_size, PROT_READ, MAP_SHARED|MAP_FIXED, fd, 0 ) == MAP_FAILED)
+             ERR( "failed to map the USD for the wow64 window\n" );
+         else
+-            set_mem_area_state( wow_window + 0x7ffe0000, page_size, AREA_BLOCKED );
++            set_mem_area_state( wow_window + 0x7ffe0000, granularity_mask + 1, AREA_BLOCKED );
+     }
+ #endif
+     if (needs_close) close( fd );
+diff --git a/dlls/wow64/virtual.c b/dlls/wow64/virtual.c
+index 605abe1..ec25089 100644
+--- a/dlls/wow64/virtual.c
++++ b/dlls/wow64/virtual.c
+@@ -597,7 +597,7 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
+     case MemoryBasicInformation:  /* MEMORY_BASIC_INFORMATION */
+         if (len < sizeof(MEMORY_BASIC_INFORMATION32))
+             status = STATUS_INFO_LENGTH_MISMATCH;
+-        else if ((ULONG_PTR)addr > highest_user_address)
++        else if (PtrToUlong( addr ) > highest_user_address)  /* WiniOS: guest address */
+             status = STATUS_INVALID_PARAMETER;
+         else
+         {
+@@ -613,8 +613,8 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
+                 info32->State = info.State;
+                 info32->Protect = info.Protect;
+                 info32->Type = info.Type;
+-                if ((ULONG_PTR)info.BaseAddress + info.RegionSize > highest_user_address)
+-                    info32->RegionSize = highest_user_address - (ULONG_PTR)info.BaseAddress + 1;
++                if (PtrToUlong( info.BaseAddress ) + info.RegionSize > highest_user_address)
++                    info32->RegionSize = highest_user_address - PtrToUlong( info.BaseAddress ) + 1;
+             }
+         }
+         res_len = sizeof(MEMORY_BASIC_INFORMATION32);
+@@ -642,7 +642,7 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
+     {
+         if (len < sizeof(MEMORY_REGION_INFORMATION32))
+             status = STATUS_INFO_LENGTH_MISMATCH;
+-        else if ((ULONG_PTR)addr > highest_user_address)
++        else if (PtrToUlong( addr ) > highest_user_address)  /* WiniOS: guest address */
+             status = STATUS_INVALID_PARAMETER;
+         else
+         {
+@@ -658,8 +658,8 @@ NTSTATUS WINAPI wow64_NtQueryVirtualMemory( UINT *args )
+                 info32->CommitSize = info.CommitSize;
+                 info32->PartitionId = info.PartitionId;
+                 info32->NodePreference = info.NodePreference;
+-                if ((ULONG_PTR)info.AllocationBase + info.RegionSize > highest_user_address)
+-                    info32->RegionSize = highest_user_address - (ULONG_PTR)info.AllocationBase + 1;
++                if (PtrToUlong( info.AllocationBase ) + info.RegionSize > highest_user_address)
++                    info32->RegionSize = highest_user_address - PtrToUlong( info.AllocationBase ) + 1;
+             }
+         }
+         res_len = sizeof(MEMORY_REGION_INFORMATION32);
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,64 @@
+From 9daf77bbc2a22c095e98e889cef00375b6e4a7b1 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 19:14:19 +1100
+Subject: [PATCH 6/7] WINIOS: ntdll: Don't block the KUSER page in the wow64
+ window; guest blocked areas in the window.
+
+virtual_alloc_first_thread_data() creates the KUSER_SHARED_DATA view with
+map_view(), which refuses AREA_BLOCKED: on iOS (KUSER at window + 0x7ffe0000) every
+process with the window failed with 'failed to map the shared user data: c0000018'.
+The view itself keeps other allocations out. The 0x7fff0000 / 0xfffe0000 blocks of
+32-bit processes are guest addresses and go into the window too.
+---
+ dlls/ntdll/unix/virtual.c | 24 ++++++++++++++++++------
+ 1 file changed, 18 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 3b17289..ed0ebf2 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4500,10 +4500,10 @@ void virtual_init(void)
+         }
+         set_mem_area_state( user_shared_data, granularity_mask + 1, AREA_RESERVED );
+     }
+-#ifdef _WIN64
+-    if (wow_window && (char *)user_shared_data == wow_window + 0x7ffe0000)
+-        set_mem_area_state( user_shared_data, granularity_mask + 1, AREA_BLOCKED );  /* shared with the guest */
+-#endif
++    /* with the wow64 window at 0x70_0000_0000 this page is also the guest's KUSER_SHARED_DATA
++     * (window + 0x7ffe0000). It stays AREA_RESERVED: virtual_alloc_first_thread_data() maps
++     * its view there with map_view(), which refuses blocked areas; the view keeps other
++     * allocations out. */
+     winios_log( WINIOS_LOG_INFO, "KUSER_SHARED_DATA at %p", user_shared_data );
+ #endif
+ 
+@@ -4918,12 +4918,24 @@ static void set_large_address_space(void)
+         {
+             user_space_wow_limit = limit_4g - 1;
+             /* block a bit of top memory: some apps break if the entire high 2G is available */
+-            set_mem_area_state( (void *)0xfffe0000, 0x20000, AREA_BLOCKED );
++            {
++#ifdef _WIN64
++                if (wow_window) set_mem_area_state( wow_window + 0xfffe0000, 0x20000, AREA_BLOCKED );  /* guest addresses */
++                else
++#endif
++                set_mem_area_state( (void *)0xfffe0000, 0x20000, AREA_BLOCKED );
++            }
+         }
+         else
+         {
+             user_space_wow_limit = limit_2g - 1;
+-            set_mem_area_state( (void *)0x7fff0000, 0x10000, AREA_BLOCKED );
++            {
++#ifdef _WIN64
++                if (wow_window) set_mem_area_state( wow_window + 0x7fff0000, 0x10000, AREA_BLOCKED );  /* guest addresses */
++                else
++#endif
++                set_mem_area_state( (void *)0x7fff0000, 0x10000, AREA_BLOCKED );
++            }
+         }
+     }
+     else if (!(main_image_info.ImageCharacteristics & IMAGE_FILE_LARGE_ADDRESS_AWARE))
+-- 
+2.54.0 (Apple Git-157)
+

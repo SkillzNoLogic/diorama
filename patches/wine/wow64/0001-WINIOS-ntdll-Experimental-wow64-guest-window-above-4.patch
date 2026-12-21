@@ -1,0 +1,143 @@
+From 5e574892c625bdd7a04423efeb9fed71fb91999f Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 18:44:40 +1100
+Subject: [PATCH 1/7] WINIOS: ntdll: Experimental wow64 guest window above 4 GB
+ (WINE_WOW64_WINDOW).
+
+With WINE_WOW64_WINDOW=<hex base, multiple of 4 GB> virtual_init reserves 4 GB at that
+base. map_view() moves every request below 4 GB (fixed address or limit) into the
+window, 32-bit images at window + their base count as not relocated, the DOS area
+and KUSER_SHARED_DATA (window + 0x7ffe0000) are mapped there. Off by default.
+docs/m4/wow64.md (WiniOS) step W1.
+---
+ dlls/ntdll/unix/virtual.c | 72 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 72 insertions(+)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 970ba67..3005dfe 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -209,6 +209,16 @@ static struct file_view *arm64ec_view;
+ ULONG_PTR user_space_wow_limit = 0;
+ struct _KUSER_SHARED_DATA *user_shared_data = (void *)WINE_USER_SHARED_DATA_ADDRESS;
+ 
++#ifdef _WIN64
++/* WiniOS WoW64 guest window (docs/m4/wow64.md §3): nothing can be mapped below 4 GB on
++ * iOS (or in an arm64 macOS process), so the 32-bit guest address g lives at host
++ * wow_window + g. wow_window is a multiple of 4 GB, so truncating a host address in the
++ * window to 32 bits gives the guest address. Enabled with WINE_WOW64_WINDOW=<hex base>
++ * (experiment); 0 = off. Every request for memory below 4 GB (an address or a limit
++ * below 4 GB) is moved into the window by map_view(). */
++static char *wow_window;
++#endif
++
+ /* TEB allocation blocks */
+ static void *teb_block;
+ static void **next_free_teb;
+@@ -2483,6 +2493,22 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+         return STATUS_SUCCESS;
+     }
+ 
++#ifdef _WIN64
++#ifdef __WINIOS__
++    /* native code (the CPU DLL, linked low) must stay where it can be primed or signed */
++    if (wow_window && !(vprot & VPROT_NATIVE_CODE))
++#else
++    if (wow_window)
++#endif
++    {
++        if (base && (ULONG_PTR)base < limit_4g) base = wow_window + (ULONG_PTR)base;
++        if (limit_high && limit_high < limit_4g)
++        {
++            limit_low = (ULONG_PTR)wow_window + max( limit_low, (ULONG_PTR)address_space_start );
++            limit_high += (ULONG_PTR)wow_window;
++        }
++    }
++#endif
+     if (limit_high && limit_low >= limit_high) return STATUS_INVALID_PARAMETER;
+ 
+     if (use_kernel_writewatch && vprot & VPROT_WRITEWATCH)
+@@ -2510,6 +2536,16 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+         if (limit_high && (void *)limit_high < end) end = (char *)limit_high + 1;
+         if (top_down && limit_high == user_space_wow_limit) end = (char *)end - top_down_wow_offset;
+ 
++#ifdef _WIN64
++        if (wow_window && (char *)start >= wow_window && (char *)end <= wow_window + limit_4g)
++        {
++            /* WiniOS wow64 window: 32-bit memory (never native code) */
++            if (!(ptr = map_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
++                return STATUS_NO_MEMORY;
++            TRACE( "got mem in the wow64 window %p-%p\n", ptr, (char *)ptr + size );
++        }
++        else
++#endif
+ #ifdef __WINIOS__
+         if (!top_down && (image_signed_anywhere || !((vprot & VPROT_NATIVE_CODE) && (vprot & VPROT_EXEC))) &&
+             (ptr = winios_map_data_area( start, end, host_size, unix_prot, align_mask )))
+@@ -4398,6 +4434,20 @@ void virtual_init(void)
+     winios_init( host_page_size );
+     host_addr_space_limit = get_host_addr_space_limit();
+     TRACE( "host addr space limit: %p\n", host_addr_space_limit );
++#ifdef _WIN64
++    {
++        const char *env = getenv( "WINE_WOW64_WINDOW" );
++        ULONG_PTR base = env ? strtoull( env, NULL, 16 ) : 0;
++        if (base && !(base & (limit_4g - 1)) &&
++            anon_mmap_tryfixed( (void *)base, limit_4g, PROT_NONE, MAP_NORESERVE ) != MAP_FAILED)
++        {
++            wow_window = (char *)base;
++            set_mem_area_state( wow_window, limit_4g, AREA_RESERVED );
++            MESSAGE( "wine: wow64 window at %p-%p\n", wow_window, wow_window + limit_4g );
++        }
++        else if (base) MESSAGE( "wine: cannot reserve the wow64 window at %p\n", (void *)base );
++    }
++#endif
+ 
+     mem_areas = anon_mmap_alloc( mem_areas_size * sizeof(*mem_areas), PROT_READ | PROT_WRITE );
+     memcpy( mem_areas, initial_mem_areas, mem_areas_count * sizeof(*mem_areas) );
+@@ -4677,6 +4727,11 @@ NTSTATUS virtual_relocate_module( void *module )
+ 
+ 
+     if (!(delta = (ULONG_PTR)module - image_base)) return STATUS_SUCCESS;
++#ifdef _WIN64
++    /* a 32-bit image at wow_window + its base is at its base for the guest */
++    if (wow_window && nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR32_MAGIC &&
++        (ULONG)(ULONG_PTR)module == image_base) return STATUS_SUCCESS;
++#endif
+ 
+     if (nt->FileHeader.Characteristics & IMAGE_FILE_RELOCS_STRIPPED)
+     {
+@@ -4812,6 +4867,13 @@ static void set_large_address_space(void)
+         char *end, *start = address_space_start;  /* low 64K */
+         address_space_start = (void *)0x110000;
+         end = min( address_space_start, main_module );
++#ifdef _WIN64
++        if (wow_window)
++        {
++            start += (ULONG_PTR)wow_window;
++            end = min( wow_window + (ULONG_PTR)address_space_start, (char *)main_module );
++        }
++#endif
+         if (end > start) map_fixed_area( start, end - start, PROT_READ | PROT_WRITE );
+     }
+ 
+@@ -5346,6 +5408,16 @@ void virtual_map_user_shared_data(void)
+         ERR( "failed to remap the process USD: %d\n", res );
+         exit(1);
+     }
++#ifdef _WIN64
++    /* the guest reads KUSER_SHARED_DATA at 0x7ffe0000 */
++    if (wow_window && (char *)user_shared_data != wow_window + 0x7ffe0000)
++    {
++        if (mmap( wow_window + 0x7ffe0000, page_size, PROT_READ, MAP_SHARED|MAP_FIXED, fd, 0 ) == MAP_FAILED)
++            ERR( "failed to map the USD for the wow64 window\n" );
++        else
++            set_mem_area_state( wow_window + 0x7ffe0000, page_size, AREA_BLOCKED );
++    }
++#endif
+     if (needs_close) close( fd );
+     NtClose( section );
+ }
+-- 
+2.54.0 (Apple Git-157)
+

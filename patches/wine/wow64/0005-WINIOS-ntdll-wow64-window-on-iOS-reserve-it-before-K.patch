@@ -1,0 +1,104 @@
+From 9ccf8a5d975ba0621d47b4f59d47f5a0afa34356 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 19:01:47 +1100
+Subject: [PATCH 5/7] WINIOS: ntdll: wow64 window on iOS: reserve it before
+ KUSER_SHARED_DATA, keep native code out.
+
+On iOS the window at 0x70_0000_0000 contains Wine's KUSER_SHARED_DATA page
+(0x70_7ffe_0000 = window + 0x7ffe0000), so it is reserved first and the KUSER
+granule is blocked for allocations and shared with the guest. Images with
+native code (the CPU DLL) are not moved into the window: they must stay where
+they can be primed or signed. 64-bit processes give the unused window back.
+Logged through winios_log. WiniOS docs/m4/wow64.md.
+---
+ dlls/ntdll/unix/virtual.c | 56 ++++++++++++++++++++++++++++-----------
+ 1 file changed, 41 insertions(+), 15 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 4f638c3..3b17289 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4462,6 +4462,31 @@ void virtual_init(void)
+     if (high_range.start > host_addr_space_limit)
+         high_range.start = high_range.end = ROUND_ADDR( host_addr_space_limit, limit_4g - 1 );
+ 
++/* WiniOS: the wow64 window first; on iOS it contains KUSER_SHARED_DATA (window + 0x7ffe0000) */
++#ifdef _WIN64
++    {
++        const char *env = getenv( "WINE_WOW64_WINDOW" );
++        ULONG_PTR base = env ? strtoull( env, NULL, 16 ) : 0;
++        if (base && !(base & (limit_4g - 1)) &&
++            anon_mmap_tryfixed( (void *)base, limit_4g, PROT_NONE, MAP_NORESERVE ) != MAP_FAILED)
++        {
++            wow_window = (char *)base;
++            set_mem_area_state( wow_window, limit_4g, AREA_RESERVED );
++            MESSAGE( "wine: wow64 window at %p-%p\n", wow_window, wow_window + limit_4g );
++#ifdef __WINIOS__
++            winios_log( WINIOS_LOG_INFO, "wow64 window at %p-%p", wow_window, wow_window + limit_4g );
++#endif
++        }
++        else if (base)
++        {
++            MESSAGE( "wine: cannot reserve the wow64 window at %p\n", (void *)base );
++#ifdef __WINIOS__
++            winios_log( WINIOS_LOG_ERROR, "cannot reserve the wow64 window at %p: %s", (void *)base, strerror(errno) );
++#endif
++        }
++    }
++#endif
++
+ #ifdef __WINIOS__
+     /* Nothing below 4 GB can be mapped on iOS, so KUSER_SHARED_DATA lives at
+      * WINE_USER_SHARED_DATA_ADDRESS (see wine/winios.h). The PE side has the address
+@@ -4475,23 +4500,13 @@ void virtual_init(void)
+         }
+         set_mem_area_state( user_shared_data, granularity_mask + 1, AREA_RESERVED );
+     }
++#ifdef _WIN64
++    if (wow_window && (char *)user_shared_data == wow_window + 0x7ffe0000)
++        set_mem_area_state( user_shared_data, granularity_mask + 1, AREA_BLOCKED );  /* shared with the guest */
++#endif
+     winios_log( WINIOS_LOG_INFO, "KUSER_SHARED_DATA at %p", user_shared_data );
+ #endif
+ 
+-#ifdef _WIN64
+-    {
+-        const char *env = getenv( "WINE_WOW64_WINDOW" );
+-        ULONG_PTR base = env ? strtoull( env, NULL, 16 ) : 0;
+-        if (base && !(base & (limit_4g - 1)) &&
+-            anon_mmap_tryfixed( (void *)base, limit_4g, PROT_NONE, MAP_NORESERVE ) != MAP_FAILED)
+-        {
+-            wow_window = (char *)base;
+-            set_mem_area_state( wow_window, limit_4g, AREA_RESERVED );
+-            MESSAGE( "wine: wow64 window at %p-%p\n", wow_window, wow_window + limit_4g );
+-        }
+-        else if (base) MESSAGE( "wine: cannot reserve the wow64 window at %p\n", (void *)base );
+-    }
+-#endif
+ 
+ #ifdef _WIN64
+     pages_vprot_size = ((size_t)host_addr_space_limit >> page_shift >> pages_vprot_shift) + 1;
+@@ -4862,8 +4877,19 @@ static void set_large_address_space(void)
+ #ifdef _WIN64
+     if (wow_window && is_machine_64bit( main_image_info.Machine ))
+     {
+-        /* only 32-bit processes use the window (it stays reserved) */
++        /* only 32-bit processes use the window: give its unused parts back */
++        char *start = wow_window, *end = wow_window + limit_4g;
++        unsigned int area;
++
+         wow_window = NULL;
++        for (area = find_mem_area( start ); start < end; start = mem_area_base( ++area ))
++        {
++            char *stop = min( end, (char *)mem_area_end( area ));
++            if (mem_area_state( area ) != AREA_RESERVED) continue;
++            munmap( start, stop - start );
++            set_mem_area_state( start, stop - start, AREA_FREE );
++            area = find_mem_area( start );
++        }
+         return;
+     }
+ #endif
+-- 
+2.54.0 (Apple Git-157)
+

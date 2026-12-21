@@ -1,0 +1,45 @@
+From 78b8d732e20c2e73157af948cc2bf05df124cea7 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 18:45:45 +1100
+Subject: [PATCH 2/7] WINIOS: wow64: Rebase guest pointers into the wow64
+ window.
+
+get_ptr() and ULongToPtr()/UlongToPtr() add the window base, read from the upper half
+of the 64-bit TEB address (0 where 32-bit memory is below 4 GB, so a no-op there).
+WiniOS docs/m4/wow64.md step W2.
+---
+ dlls/wow64/wow64_private.h | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+diff --git a/dlls/wow64/wow64_private.h b/dlls/wow64/wow64_private.h
+index e7c17fc..a17087e 100644
+--- a/dlls/wow64/wow64_private.h
++++ b/dlls/wow64/wow64_private.h
+@@ -24,6 +24,24 @@
+ #include "../ntdll/ntsyscalls.h"
+ #include "struct32.h"
+ 
++#ifdef __WINIOS__
++/* WiniOS guest window (WiniOS docs/m4/wow64.md §3): where nothing can be mapped below 4 GB,
++ * the 32-bit guest address g lives at host B | g, B a multiple of 4 GB. The 64-bit TEB of a
++ * wow64 thread is allocated in the same window, so B is the upper half of its address (0 on
++ * hosts that give 32-bit processes memory below 4 GB). Host to guest is truncation, as
++ * everywhere in this DLL. NULL, the first 64K (atoms, resource ids) and the top 64K
++ * (never mapped, -1 style values) are not rebased. */
++static inline void *wow64_g2h( ULONG g )
++{
++    ULONG_PTR base = (ULONG_PTR)NtCurrentTeb() & ~(ULONG_PTR)0xffffffff;
++    if (g < 0x10000 || g >= 0xffff0000) return (void *)(ULONG_PTR)g;
++    return (void *)(base | g);
++}
++#undef UlongToPtr
++#define ULongToPtr(ul) wow64_g2h( (ULONG)(ul) )
++#define UlongToPtr(ul) wow64_g2h( (ULONG)(ul) )
++#endif
++
+ #define SYSCALL_ENTRY(id,name,_args) extern NTSTATUS WINAPI wow64_ ## name( UINT *args );
+ ALL_SYSCALLS32
+ #undef SYSCALL_ENTRY
+-- 
+2.54.0 (Apple Git-157)
+

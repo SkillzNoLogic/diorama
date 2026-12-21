@@ -1,0 +1,33 @@
+From 26d2bc40abb45370f7497db301b5d69f65a56c96 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 19:01:03 +1100
+Subject: [PATCH 4/7] WINIOS: wow64: Pass the thread start routine of
+ NtCreateThreadEx unrebased.
+
+The 64-bit loader runs init_wow64 for threads whose entry point is below 4 GB;
+the start routine and its parameter are guest values used only by 32-bit code.
+With this the macOS test bed passes tests/pe-hello32 (WiniOS docs/m4/wow64.md).
+---
+ dlls/wow64/process.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/wow64/process.c b/dlls/wow64/process.c
+index 16ea098..13597bc 100644
+--- a/dlls/wow64/process.c
++++ b/dlls/wow64/process.c
+@@ -377,8 +377,10 @@ NTSTATUS WINAPI wow64_NtCreateThreadEx( UINT *args )
+     ACCESS_MASK access = get_ulong( &args );
+     OBJECT_ATTRIBUTES32 *attr32 = get_ptr( &args );
+     HANDLE process = get_handle( &args );
+-    PRTL_THREAD_START_ROUTINE start = get_ptr( &args );
+-    void *param = get_ptr( &args );
++    /* guest values, only used by 32-bit code; not rebased (WiniOS window): the 64-bit
++     * loader tells 32-bit threads by a start address below 4 GB */
++    PRTL_THREAD_START_ROUTINE start = (void *)(ULONG_PTR)get_ulong( &args );
++    void *param = (void *)(ULONG_PTR)get_ulong( &args );
+     ULONG flags = get_ulong( &args );
+     ULONG_PTR zero_bits = get_ulong( &args );
+     SIZE_T stack_commit = get_ulong( &args );
+-- 
+2.54.0 (Apple Git-157)
+

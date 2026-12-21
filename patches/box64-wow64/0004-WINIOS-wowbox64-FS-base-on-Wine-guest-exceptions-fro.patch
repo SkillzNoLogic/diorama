@@ -1,0 +1,103 @@
+From fec557b02c7e087cbab81bba78dc40e985b535b4 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 19:01:04 +1100
+Subject: [PATCH 4/4] [WINIOS] wowbox64: FS base on Wine, guest exceptions from
+ the interpreter
+
+GetSegmentBaseEmu: the WoA rule (FS = TEB32, no GetSegmentBase) for Wine's WoW64
+too; upstream's Wine path calls the GetSegmentBase stub and loses the FS base.
+Interpreter build: a fault while guest code runs saves the guest context
+(EIP = old_ip) and continues from the BTCpuSimulate entry context, so wow64
+can dispatch it to 32-bit code. Verified on the macOS test bed with a 32-bit
+hello (docs/m4/wow64.md).
+---
+ src/emu/x64emu.c      |  2 +-
+ wine/wow64/wowbox64.c | 29 +++++++++++++++++++++++++++++
+ 2 files changed, 30 insertions(+), 1 deletion(-)
+
+diff --git a/src/emu/x64emu.c b/src/emu/x64emu.c
+index 323826b..4bb5c2b 100644
+--- a/src/emu/x64emu.c
++++ b/src/emu/x64emu.c
+@@ -1682,7 +1682,7 @@ uintptr_t GetSegmentBaseEmu(x64emu_t* emu, int seg)
+     if (seg == _FS)
+         return emu->segs_offs[_FS];
+ #endif
+-#if defined(WOA) && defined(WOW64)
++#if defined(WOW64)  /* WiniOS: Wine WoW64 too (upstream only did it for WOA; GetSegmentBase is a stub in Wine) */
+     return seg == _FS ? emu->segs_offs[_FS] : 0;
+ #else
+     if(emu->segs[seg]) {
+diff --git a/wine/wow64/wowbox64.c b/wine/wow64/wowbox64.c
+index fe8179c..313d864 100644
+--- a/wine/wow64/wowbox64.c
++++ b/wine/wow64/wowbox64.c
+@@ -87,6 +87,11 @@ static const UINT_PTR page_mask = 0xfff;
+ */
+ #define WOW64_TLS_ENTRY_CONTEXT (WOW64_TLS_MAX_NUMBER - 1)
+ #define WOW64_TLS_EMU           (WOW64_TLS_MAX_NUMBER - 2)
++#ifndef DYNAREC
++/* WiniOS interpreter build: set while the interpreter runs guest code (not during system
++ * calls), so a fault there can be turned into a guest exception */
++#define WOW64_TLS_IN_GUEST      (WOW64_TLS_MAX_NUMBER - 3)
++#endif
+ 
+ #ifndef DYNAREC
+ /* WiniOS interpreter-only build: there are no translated blocks to invalidate */
+@@ -500,6 +505,19 @@ NTSTATUS WINAPI BTCpuResetToConsistentState(EXCEPTION_POINTERS* ptrs)
+ 
+     /* Replace the host context with one captured before JIT entry so host code can unwind */
+     memcpy(ctx, NtCurrentTeb()->TlsSlots[WOW64_TLS_ENTRY_CONTEXT], sizeof(*ctx));
++#else
++    /* interpreter: the guest state is in emu, the faulting instruction started at old_ip */
++    if (NtCurrentTeb()->TlsSlots[WOW64_TLS_IN_GUEST]) {
++        WOW64_CPURESERVED* cpu = NtCurrentTeb()->TlsSlots[WOW64_TLS_CPURESERVED];
++        WOW64_CONTEXT* wctx = (WOW64_CONTEXT*)(cpu + 1);
++        NtCurrentTeb()->TlsSlots[WOW64_TLS_IN_GUEST] = NULL;
++        R_RIP = (uint32_t)emu->old_ip;
++        save_guest_context(wctx, emu);
++        printf_log(LOG_DEBUG, "guest exception 0x%08lx at eip 0x%08x\n", rec->ExceptionCode, (uint32_t)R_RIP);
++        rec->ExceptionAddress = (void*)(uintptr_t)(uint32_t)R_RIP;
++        /* continue as if the exception happened where BTCpuSimulate started, so host code can unwind */
++        memcpy(ctx, NtCurrentTeb()->TlsSlots[WOW64_TLS_ENTRY_CONTEXT], sizeof(*ctx));
++    }
+ #endif
+     return STATUS_SUCCESS;
+ }
+@@ -550,8 +568,13 @@ void WINAPI BTCpuSimulate(void)
+     if (box64env.dynarec)
+         DynaRun(emu);
+     else
++#else
++    NtCurrentTeb()->TlsSlots[WOW64_TLS_IN_GUEST] = (void*)1;
+ #endif
+         Run(emu, 0);
++#ifndef DYNAREC
++    NtCurrentTeb()->TlsSlots[WOW64_TLS_IN_GUEST] = NULL;
++#endif
+ }
+ 
+ NTSTATUS WINAPI BTCpuThreadInit(void)
+@@ -636,6 +659,9 @@ void EmitInterruptionImpl(x64emu_t* emu, int code)
+         cpu->Flags = 0;
+ 
+         box_to_fpu(ctx, emu);
++#ifndef DYNAREC
++        NtCurrentTeb()->TlsSlots[WOW64_TLS_IN_GUEST] = NULL;
++#endif
+ 
+ #ifdef WOA
+         if (wow64_process_pending_work)
+@@ -656,6 +682,9 @@ void EmitInterruptionImpl(x64emu_t* emu, int code)
+ #endif
+ 
+         fpu_to_box(ctx, emu);
++#ifndef DYNAREC
++        NtCurrentTeb()->TlsSlots[WOW64_TLS_IN_GUEST] = (void*)1;
++#endif
+ 
+         R_EBX = ctx->Ebx;
+         R_ESI = ctx->Esi;
+-- 
+2.54.0 (Apple Git-157)
+

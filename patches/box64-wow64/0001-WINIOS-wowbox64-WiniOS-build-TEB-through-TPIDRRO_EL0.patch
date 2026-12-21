@@ -1,0 +1,216 @@
+From 1d67318bd1c710b9fd4ced5899e11a17461cb310 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 18:29:35 +1100
+Subject: [PATCH 1/4] [WINIOS] wowbox64: WiniOS build (TEB through TPIDRRO_EL0,
+ 16 KB sections, interpreter only)
+
+CMake option WINIOS for wine/wow64: wine/winios/include/winnt.h in front of
+llvm-mingw's headers (NtCurrentTeb() from the TSD slot, no x18), 16 KB section
+alignment, and no dynarec: the 32-bit dynarec uses the Linux register map
+(guest R8 in x18), reloads x18 in its epilog, and its code memory is not
+dual-mapped yet. Verified: 0 x18 operands in the DLL (27 in the stock build).
+---
+ src/include/debug.h       |  2 +-
+ wine/wow64/CMakeLists.txt | 54 ++++++++++++++++++++++++++++++---------
+ wine/wow64/wowbox64.c     | 17 ++++++++++--
+ 3 files changed, 58 insertions(+), 15 deletions(-)
+
+diff --git a/src/include/debug.h b/src/include/debug.h
+index 1ed5aea..e4a072a 100644
+--- a/src/include/debug.h
++++ b/src/include/debug.h
+@@ -28,7 +28,7 @@ extern int box64_ymm_split;
+ #endif
+ extern int box64_nolibs;
+ extern int box64_hasinterp;
+-#if defined(DYNAREC) || defined(BOX64EC)
++#if defined(DYNAREC) || defined(BOX64EC) || defined(WOW64)
+ extern cpu_ext_t cpuext;
+ #endif
+ #ifdef HAVE_TRACE
+diff --git a/wine/wow64/CMakeLists.txt b/wine/wow64/CMakeLists.txt
+index 0fbc8ac..8f20c50 100644
+--- a/wine/wow64/CMakeLists.txt
++++ b/wine/wow64/CMakeLists.txt
+@@ -19,8 +19,27 @@ endif()
+ 
+ set(BOX64_ROOT "${CMAKE_SOURCE_DIR}/../..")
+ 
++# WiniOS (iOS, and the arm64 macOS test bed): the TEB is read through TPIDRRO_EL0 + a TSD slot
++# instead of x18 (wine/winios/include/winnt.h, as box64ec), 16 KB section alignment, and no
++# dynarec yet: the 32-bit dynarec maps guest R8 to x18 and loads x18 in its epilog, and its
++# code memory is not dual-mapped. Interpreter only (WiniOS docs/m4/wow64.md).
++option(WINIOS "Build wowbox64 for WiniOS (no x18, interpreter only)" OFF)
++set(WINIOS_SHARED_DIR "" CACHE PATH "WiniOS shared/ directory (winios_teb.h)")
++set(WINIOS_TEB_TSD_SLOT "" CACHE STRING "pthread TSD slot holding the TEB (shared/winios_teb.h)")
++if(WINIOS)
++    if(NOT EXISTS "${WINIOS_SHARED_DIR}/winios_teb.h" OR WINIOS_TEB_TSD_SLOT STREQUAL "")
++        message(FATAL_ERROR "WINIOS=ON needs WINIOS_SHARED_DIR (with winios_teb.h) and WINIOS_TEB_TSD_SLOT")
++    endif()
++    include_directories(BEFORE "${BOX64_ROOT}/wine/winios/include" "${WINIOS_SHARED_DIR}")
++    add_compile_definitions(WINIOS WINIOS_TEB_TSD_SLOT=${WINIOS_TEB_TSD_SLOT})
++    set(DYNAREC_ASM "")
++    set(DYNAREC_PASS "")
++endif()
++
++if(NOT WINIOS)
+ string(REPLACE "," ";" DYNAREC_ASM "${DYNAREC_ASM_STR}")
+ string(REPLACE "," ";" DYNAREC_PASS "${DYNAREC_PASS_STR}")
++endif()
+ string(REPLACE "," ";" INTERPRETER "${INTERPRETER_STR}")
+ 
+ set(WOW64_MAIN_SRC
+@@ -55,17 +74,21 @@ set(MUSL_SRC
+ 
+ set_source_files_properties(${DYNAREC_ASM} PROPERTIES COMPILE_OPTIONS "-mcpu=cortex-a76")
+ 
++set(WOW64_DYNAREC_OBJECTS "")
++if(NOT WINIOS)
+ foreach(STEP_VALUE RANGE 3)
+     add_library(wow64_dynarec_pass${STEP_VALUE} OBJECT ${DYNAREC_PASS})
+     target_compile_definitions(wow64_dynarec_pass${STEP_VALUE} PRIVATE STEP=${STEP_VALUE})
++    list(APPEND WOW64_DYNAREC_OBJECTS $<TARGET_OBJECTS:wow64_dynarec_pass${STEP_VALUE}>)
+ endforeach()
+ 
+ add_library(wow64_test_interpreter OBJECT ${INTERPRETER})
+ set_target_properties(wow64_test_interpreter PROPERTIES COMPILE_DEFINITIONS "TEST_INTERPRETER")
++list(APPEND WOW64_DYNAREC_OBJECTS $<TARGET_OBJECTS:wow64_test_interpreter> ${WOW64_DYNAREC_SRC})
++endif()
+ 
+-set(WOW64_BOX64CPU_SRC
+-    "${BOX64_ROOT}/src/build_info.c"
+-    "${BOX64_ROOT}/src/custommem.c"
++set(WOW64_DYNAREC_SRC
++    "${BOX64_ROOT}/src/emu/x64test.c"
+     "${BOX64_ROOT}/src/dynarec/arm64/arm64_immenc.c"
+     "${BOX64_ROOT}/src/dynarec/arm64/arm64_printer.c"
+     "${BOX64_ROOT}/src/dynarec/arm64/dynarec_arm64_arch.c"
+@@ -76,13 +99,17 @@ set(WOW64_BOX64CPU_SRC
+     "${BOX64_ROOT}/src/dynarec/dynablock.c"
+     "${BOX64_ROOT}/src/dynarec/dynarec_native_functions.c"
+     "${BOX64_ROOT}/src/dynarec/dynarec_native.c"
+-    "${BOX64_ROOT}/src/dynarec/dynarec.c"
+     "${BOX64_ROOT}/src/dynarec/dynacache_reloc.c"
++)
++
++set(WOW64_BOX64CPU_SRC
++    "${BOX64_ROOT}/src/dynarec/dynarec.c"
++    "${BOX64_ROOT}/src/build_info.c"
++    "${BOX64_ROOT}/src/custommem.c"
+     "${BOX64_ROOT}/src/emu/x64compstrings.c"
+     "${BOX64_ROOT}/src/emu/x64emu.c"
+     "${BOX64_ROOT}/src/emu/x64primop.c"
+     "${BOX64_ROOT}/src/emu/x64shaext.c"
+-    "${BOX64_ROOT}/src/emu/x64test.c"
+     "${BOX64_ROOT}/src/emu/x64trace.c"
+     "${BOX64_ROOT}/src/emu/x64run_private.c"
+     "${BOX64_ROOT}/src/emu/x87emu_private.c"
+@@ -114,11 +141,7 @@ else()
+ endif()
+ 
+ add_library(wowbox64 SHARED ${WOW64_MAIN_SRC} ${MUSL_SRC} ${WOW64_BOX64CPU_SRC} ${INTERPRETER} ${DYNAREC_ASM}
+-    $<TARGET_OBJECTS:wow64_dynarec_pass0>
+-    $<TARGET_OBJECTS:wow64_dynarec_pass1>
+-    $<TARGET_OBJECTS:wow64_dynarec_pass2>
+-    $<TARGET_OBJECTS:wow64_dynarec_pass3>
+-    $<TARGET_OBJECTS:wow64_test_interpreter>
++    ${WOW64_DYNAREC_OBJECTS}
+     ${WOW64_EXPORTS})
+ 
+ include_directories(
+@@ -165,8 +188,12 @@ else()
+     import_dll(wow64)
+ endif()
+ 
+-# always enable DynaRec, only supports ARM64 for now.
+-add_compile_definitions(DYNAREC ARM64 WOW64)
++# always enable DynaRec, only supports ARM64 for now (not in the WiniOS build: see above).
++if(WINIOS)
++    add_compile_definitions(ARM64 WOW64)
++else()
++    add_compile_definitions(DYNAREC ARM64 WOW64)
++endif()
+ 
+ target_compile_options(wowbox64 PRIVATE -Wno-inconsistent-dllimport)
+ target_link_options(wowbox64 PRIVATE -nostdlib -nodefaultlibs 
+@@ -176,6 +203,9 @@ target_link_options(wowbox64 PRIVATE -nostdlib -nodefaultlibs
+ if(NOT WOA)
+     target_link_options(wowbox64 PRIVATE -Wl,--image-base,0x004c0000)
+ endif()
++if(WINIOS)
++    target_link_options(wowbox64 PRIVATE -Wl,--section-alignment,0x4000)
++endif()
+ set_target_properties(wowbox64 PROPERTIES
+     PREFIX ""
+     SUFFIX ".dll"
+diff --git a/wine/wow64/wowbox64.c b/wine/wow64/wowbox64.c
+index 7a1f745..1848b8f 100644
+--- a/wine/wow64/wowbox64.c
++++ b/wine/wow64/wowbox64.c
+@@ -81,6 +81,11 @@ static const UINT_PTR page_mask = 0xfff;
+ #define WOW64_TLS_ENTRY_CONTEXT (WOW64_TLS_MAX_NUMBER - 1)
+ #define WOW64_TLS_EMU           (WOW64_TLS_MAX_NUMBER - 2)
+ 
++#ifndef DYNAREC
++/* WiniOS interpreter-only build: there are no translated blocks to invalidate */
++#define unprotectDB(addr, size, mark) do { (void)(addr); (void)(size); } while (0)
++#endif
++
+ int is_addr_unaligned(uintptr_t addr)
+ {
+     // FIXME
+@@ -331,9 +336,11 @@ NTSTATUS WINAPI BTCpuProcessInit(void)
+     InitializeSystemInfo();
+ 
+     if (!BOX64ENV(nobanner)) PrintBox64Version(1);
+-    if (DetectHostCpuFeatures())
++    if (DetectHostCpuFeatures()) {
++#ifdef DYNAREC
+         PrintHostCpuFeatures();
+-    else {
++#endif
++    } else {
+         printf_log(LOG_INFO, "Minimum CPU requirements not met, disabling DynaRec\n");
+         SET_BOX64ENV(dynarec, 0);
+     }
+@@ -376,7 +383,9 @@ NTSTATUS WINAPI BTCpuProcessInit(void)
+     __wine_unix_call_dispatcher = *p__wine_unix_call_dispatcher;
+ #endif
+ 
++#ifdef DYNAREC
+     box64_context.db_sizes = rbtree_init("db_sizes");
++#endif
+     RtlInitializeCriticalSection(&box64_context.mutex_dyndump);
+     RtlInitializeCriticalSection(&box64_context.mutex_trace);
+     RtlInitializeCriticalSection(&box64_context.mutex_tls);
+@@ -429,6 +438,7 @@ NTSTATUS WINAPI BTCpuResetToConsistentState(EXCEPTION_POINTERS* ptrs)
+     EXCEPTION_RECORD* rec = ptrs->ExceptionRecord;
+     CONTEXT* ctx = ptrs->ContextRecord;
+ 
++#ifdef DYNAREC
+     if (rec->ExceptionCode == EXCEPTION_ACCESS_VIOLATION) {
+         void* addr = NULL;
+ 
+@@ -459,6 +469,7 @@ NTSTATUS WINAPI BTCpuResetToConsistentState(EXCEPTION_POINTERS* ptrs)
+ 
+     /* Replace the host context with one captured before JIT entry so host code can unwind */
+     memcpy(ctx, NtCurrentTeb()->TlsSlots[WOW64_TLS_ENTRY_CONTEXT], sizeof(*ctx));
++#endif
+     return STATUS_SUCCESS;
+ }
+ 
+@@ -504,9 +515,11 @@ void WINAPI BTCpuSimulate(void)
+ 
+     fpu_to_box(ctx, emu);
+ 
++#ifdef DYNAREC
+     if (box64env.dynarec)
+         DynaRun(emu);
+     else
++#endif
+         Run(emu, 0);
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

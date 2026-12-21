@@ -1,0 +1,93 @@
+From 56f420d643fbf2221b98466d569333fa19bf7c6c Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Mon, 21 Dec 2026 19:23:31 +1100
+Subject: [PATCH 7/7] WINIOS: ntdll: wow64 window: guest allocations are not
+ native code on iOS; catch missed paths.
+
+allocate_virtual_memory() flagged every allocation of a non-ARM64EC process as native
+code, and map_view() keeps native code out of the window, so the 32-bit process
+parameters (build_wow64_parameters, zero_bits limit 2 GB) were searched at 0x110000
+and the process aborted (phone, 2026-12-21). In a window process only EC code
+allocations are native; map_view() keeps only native *executable* views (images of
+the CPU DLL) out. map_view() now asserts with an ERR when a request of a window process
+is still below 4 GB after the rebase; DOS memory goes into the window.
+---
+ dlls/ntdll/unix/virtual.c | 34 ++++++++++++++++++++++++++++++++--
+ 1 file changed, 32 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index ed0ebf2..d146f8c 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -217,6 +217,17 @@ struct _KUSER_SHARED_DATA *user_shared_data = (void *)WINE_USER_SHARED_DATA_ADDR
+  * (experiment); 0 = off. Every request for memory below 4 GB (an address or a limit
+  * below 4 GB) is moved into the window by map_view(). */
+ char *wow_window;
++
++/* every host mapping a 32-bit (window) process makes below 4 GB is a missed rebase: nothing
++ * can be mapped there on iOS or in an arm64 macOS process, and the guest would not see it */
++#define WOW_WINDOW_CHECK(addr,size) do { \
++    if (wow_window && (ULONG_PTR)(addr) < limit_4g) { \
++        ERR( "wow64 window: %p-%p below 4 GB was not moved into the window\n", \
++             (void *)(addr), (char *)(addr) + (size) ); \
++        assert( !"wow64 window: unrebased low address" ); \
++    } } while (0)
++#else
++#define WOW_WINDOW_CHECK(addr,size) do { } while (0)
+ #endif
+ 
+ /* TEB allocation blocks */
+@@ -2495,8 +2506,9 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+ 
+ #ifdef _WIN64
+ #ifdef __WINIOS__
+-    /* native code (the CPU DLL, linked low) must stay where it can be primed or signed */
+-    if (wow_window && !(vprot & VPROT_NATIVE_CODE))
++    /* native code images (the CPU DLL, linked low) must stay where they can be primed or
++     * signed; everything else of a 32-bit process goes into the window */
++    if (wow_window && !((vprot & VPROT_NATIVE_CODE) && (vprot & VPROT_EXEC)))
+ #else
+     if (wow_window)
+ #endif
+@@ -2508,6 +2520,15 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+             limit_high += (ULONG_PTR)wow_window;
+         }
+     }
++#endif
++#ifdef _WIN64
++    /* after the rebase above, a request of a window process that is still confined below
++     * 4 GB is a missed path (iOS 2026-12-21: a guest allocation flagged as native code) */
++    if (wow_window && !((vprot & VPROT_NATIVE_CODE) && (vprot & VPROT_EXEC)))
++    {
++        if (base) WOW_WINDOW_CHECK( base, size );
++        else if (limit_high) WOW_WINDOW_CHECK( limit_high, size );
++    }
+ #endif
+     if (limit_high && limit_low >= limit_high) return STATUS_INVALID_PARAMETER;
+ 
+@@ -2920,6 +2941,11 @@ static NTSTATUS allocate_dos_memory( struct file_view **view, unsigned int vprot
+     const size_t dosmem_size = 0x110000;
+     int unix_prot = get_unix_prot( vprot ) & ~PROT_EXEC;
+ 
++#ifdef _WIN64
++    /* wow64 window: an ordinary allocation in the window (map_view rebases the limit) */
++    if (wow_window) return map_view( view, NULL, dosmem_size, 0, vprot, 0, limit_2g - 1, 0 );
++#endif
++
+     /* check without the first 64K */
+ 
+     if (map_fixed_area( low_64k, dosmem_size - 0x10000, unix_prot ))
+@@ -6117,6 +6143,10 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+     /* Native code (ARM64 process, or ARM64EC code in an x64 process) needs primed host
+      * pages; x86-64 code is only read by the emulator and needs no host exec. */
+     native = (attributes & MEM_EXTENDED_PARAMETER_EC_CODE) || !is_arm64ec();
++#ifdef _WIN64
++    /* in a wow64 (window) process, allocations are guest x86 memory, read by the emulator */
++    if (wow_window && !(attributes & MEM_EXTENDED_PARAMETER_EC_CODE)) native = FALSE;
++#endif
+     if (native && !get_vprot_flags( protect, &vprot, FALSE ) && (vprot & VPROT_EXEC))
+     {
+         if (vprot & VPROT_WRITE) return STATUS_DYNAMIC_CODE_BLOCKED;  /* W^X */
+-- 
+2.54.0 (Apple Git-157)
+
