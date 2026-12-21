@@ -1,0 +1,113 @@
+From b6a2121d09f4a8d3f2341d68a9b436bfecb73975 Mon Sep 17 00:00:00 2001
+From: WiniOS <winios@localhost>
+Date: Tue, 22 Dec 2026 01:31:37 +1100
+Subject: [PATCH] WINIOS: Box64EC: Keep InSimulation set while SP is on the
+ emulator stack
+
+Two paths ran box64ec or ntdll code on the emulator stack with
+ChpeV2CpuAreaInfo->InSimulation = 0:
+
+- the helper path of arm64_ec_fast_resume (MXCSR capture after FPCR/FPSR
+  changed, cross-process work), which switched SP to the JIT frame and set
+  InSimulation only at its end;
+- raise_emulation_syscall_kiuser (x64 `syscall` in an ntdll stub), which
+  cleared InSimulation and moved SP to its KiUserExceptionDispatcher frame on
+  the emulator stack until Wine's dispatch_syscall set it again.
+
+A SuspendThread from another thread in those windows is then not the
+cooperative one (doorbell, guest context from the emulator): Wine takes the
+native SP/PC as the x64 context, so GetThreadContext returns an Rsp on the
+emulator stack, just below the thread's own stack. Chromium's sampling
+profiler (Steam's web helper) copies the stack from that Rsp up to the TEB's
+StackBase and faults at the thread's stack limit: "Unhandled page fault on
+read access to 0000007000140000", the web helper dies and is restarted.
+
+Set InSimulation before SP moves to the emulator stack on the helper path,
+as the fast path already does, and leave it set on the emulation-syscall
+path (Wine's dispatcher sets it to 1 there anyway). EmitInterruption clears
+it only for the paths that raise a guest exception.
+
+tests/pe-exceptions `suspend_context` (10000 suspend/GetThreadContext
+samples of a thread alternating x64 code, waits and native calls): 7-12 Rsp
+values outside the stack before, 0 after (3 runs).
+---
+ src/dynarec/arm64/arm64_next_ec.S |  8 +++++---
+ wine/box64ec/box64ec_dispatch.c   | 16 ++++++++++------
+ 2 files changed, 15 insertions(+), 9 deletions(-)
+
+diff --git a/src/dynarec/arm64/arm64_next_ec.S b/src/dynarec/arm64/arm64_next_ec.S
+index c8e2b38..96963b5 100644
+--- a/src/dynarec/arm64/arm64_next_ec.S
++++ b/src/dynarec/arm64/arm64_next_ec.S
+@@ -388,6 +388,11 @@ arm64_ec_fast_resume_stable:
+     tbz     x15, #32, 1f
+     add     x16, x16, #16                /* and the CALLRET pair of the call */
+ 1:  str     x16, [x6, #BOX64EC_EMU_CALLRET_SP_OFFSET]
++    /* InSimulation = 1 before SP moves to the emulator stack, as on the path above: with 0,
++     * a suspend in the helpers below is not the cooperative one and Wine reports the native
++     * SP/PC (emulator stack, box64ec/ntdll code) as the thread's x64 Rsp/Rip */
++    mov     w16, #1
++    strb    w16, [x13]                   /* InSimulation = 1 */
+     ldr     x29, [x6, #BOX64EC_EMU_JIT_FRAME_OFFSET]
+     mov     sp,  x29
+ arm64_ec_fast_resume_helpers_stable:
+@@ -420,9 +425,6 @@ arm64_ec_fast_resume_helpers_stable:
+ 4:
+     ldr     x7,  [x19]                   /* guest flags */
+     mov     w7,  w7
+-    ldr_teb  x16, 0x1788
+-    mov     w17, #1
+-    strb    w17, [x16]                   /* InSimulation = 1 */
+ 
+     /* back to the JIT register map */
+     ldr     x10, [x6, (8 *  0)]
+diff --git a/wine/box64ec/box64ec_dispatch.c b/wine/box64ec/box64ec_dispatch.c
+index 66ff62b..74de7e1 100644
+--- a/wine/box64ec/box64ec_dispatch.c
++++ b/wine/box64ec/box64ec_dispatch.c
+@@ -111,8 +111,12 @@ static int raise_emulation_syscall_kiuser(x64emu_t* emu, int advance_rip)
+         thr->pending_callback_depth = 0;
+         thr->pending_callback_seq = 0;
+     }
+-    if (area)
+-        area->InSimulation = FALSE;
++    /* InSimulation stays 1: SP moves to &args on the emulator stack, and Wine's
++     * KiUserExceptionDispatcher -> dispatch_syscall sets it to 1 anyway before
++     * BeginSimulation. With 0 in between, a SuspendThread from another thread is not the
++     * cooperative one and GetThreadContext returns this emulator-stack SP as the guest Rsp
++     * (Chromium's sampling profiler then copies "the stack" from there and faults). */
++    (void)area;
+     emu->quit = 1;
+ 
+     Box64EC_JumpSetStack(Box64EC_KiUserExceptionDispatcher,
+@@ -147,8 +151,8 @@ void EmitInterruption(x64emu_t* emu, int num, void* addr)
+         R_RIP = (uintptr_t)rip + 3;
+     if (area && area->ContextAmd64)
+         emu_to_context(emu, area->ContextAmd64);
+-    if (area)
+-        area->InSimulation = FALSE;
++    /* InSimulation is cleared below, not here: the syscall path keeps it (see
++     * raise_emulation_syscall_kiuser), Box64EC_RaiseGuestException clears it itself */
+ 
+     memset(&rec, 0, sizeof(rec));
+     rec.ExceptionAddress = rip;
+@@ -172,8 +176,6 @@ void EmitInterruption(x64emu_t* emu, int num, void* addr)
+         if (R_RAX == 1 || R_RAX == 3 || R_RAX == 4 || R_RAX == 5) {
+             printf_log(LOG_DEBUG, "box64ec: ignoring INT 0x2d service RAX=%llu\n",
+                        (unsigned long long)R_RAX);
+-            if (area)
+-                area->InSimulation = TRUE;
+             return;
+         }
+         rec.ExceptionAddress = (void*)(uintptr_t)R_RIP;
+@@ -193,5 +195,7 @@ void EmitInterruption(x64emu_t* emu, int num, void* addr)
+         break;
+     }
+ 
++    if (area)
++        area->InSimulation = FALSE;
+     Box64EC_RaiseGuestException(&rec);
+ }
+-- 
+2.54.0 (Apple Git-157)
+
