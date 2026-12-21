@@ -37,6 +37,9 @@ struct WineLaunchRequest {
     /// The bottle's Windows version, written to the prefix's registry before Wine starts
     /// (WindowsVersionSetting in RunCoordinator.swift). nil: the prefix is left as it is.
     var windowsVersion: WindowsVersion?
+    /// The program's own Box64 settings (WinProgram.box64Settings); the built-in profile for
+    /// the program's file name applies in any case (PerformanceProfiles).
+    var box64Settings: String?
 }
 
 /// One Windows program on screen. Wine can start once per app process, and the desktop size
@@ -281,6 +284,14 @@ final class WineSession {
         if case .fixed = r.screen {} else { setenv("WINIOS_AUTO_MAXIMIZE", "1", 0) }
         // The Windows scale factor of this run (win32u and the display driver read it).
         if r.dpi > 96 { setenv("WINIOS_DPI", String(r.dpi), 0) }
+        // Box64 settings for x86-64 programs (box64ec reads them in each process). A value
+        // given with -wine-env= stays; without JIT wi_wine sets BOX64_DYNAREC=0 over all this.
+        let box64 = PerformanceProfiles.settings(forProgram: r.program, own: r.box64Settings)
+        let kept = box64.settings.keys.filter { getenv($0) != nil }.sorted()
+        for (name, value) in box64.settings { setenv(name, value, 0) }
+        DiagnosticReport.log("run: Box64 settings \(PerformanceProfiles.describe(box64.settings))"
+                             + (kept.isEmpty ? "" : "; already in the environment (-wine-env), kept: \(kept.joined(separator: ", "))")
+                             + box64.notes.map { "; ignored \($0)" }.joined())
         EndOfProgram.install(stay: r.stayAfterEnd)
         var o = wi_wine_default_options()
         o.jit_mode = r.jitMode

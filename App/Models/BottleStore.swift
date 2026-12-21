@@ -157,6 +157,15 @@ final class BottleStore {
         commit(updated)
     }
 
+    /// Used from the next run on (PerformanceProfiles). Empty text: none.
+    func setBox64Settings(_ text: String, for program: WinProgram, in bottle: Bottle) {
+        guard var updated = self.bottle(withID: bottle.id),
+              let i = updated.programs.firstIndex(where: { $0.id == program.id }) else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        updated.programs[i].box64Settings = trimmed.isEmpty ? nil : trimmed
+        commit(updated)
+    }
+
     /// Applied to the bottle's registry at the next run (WindowsVersionSetting).
     func setWindowsVersion(_ version: WindowsVersion, for bottle: Bottle) {
         guard var updated = self.bottle(withID: bottle.id), updated.windowsVersion != version else { return }

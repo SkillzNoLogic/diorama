@@ -1,0 +1,4 @@
+# Crispy Doom timedemo demo1, Mac host Wine (Apple M2 Pro), box64ec build/box64-host-perf-lto/arm64ec/box64ec.dll, BOX64_* = [BOX64_DYNAREC=0], 2026-12-21 23:22, load 23.37
+doom demo1 run 1 gametics 2664 realtics 12981 fps 7.182806 wall 375.4 exit 255 
+doom demo1 run 2 gametics 2664 realtics 13067 fps 7.135532 wall 377.8 exit 255 
+doom demo1 run 3 gametics 2664 realtics 13229 fps 7.048152 wall 382.4 exit 255 

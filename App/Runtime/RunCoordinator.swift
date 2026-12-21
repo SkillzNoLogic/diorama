@@ -21,6 +21,8 @@ struct RunOptions {
     /// Show the end screen when the program closes (WineLaunchRequest.stayAfterEnd). The
     /// -run-bottle launch arguments turn it off.
     var stayAfterEnd = true
+    /// nil: the program's own Box64 settings (WinProgram.box64Settings).
+    var box64Settings: String?
 }
 
 @MainActor
@@ -109,6 +111,7 @@ enum RunStarter {
         // The bottle as it is now (the version can have been changed since `bottle` was read).
         request.windowsVersion = (store.bottle(withID: bottle.id) ?? bottle).windowsVersion
         request.stayAfterEnd = options.stayAfterEnd
+        request.box64Settings = options.box64Settings ?? program.box64Settings
         session.begin(request)
         return nil
     }

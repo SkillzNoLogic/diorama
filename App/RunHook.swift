@@ -22,6 +22,9 @@ import os
 ///   -run-none                    stop after the import (no program is started)
 ///   -run-winver=<version>        set the bottle's Windows version first: win11, win10, win7 or
 ///                                winxp (it is written to the prefix's registry before Wine starts)
+///   -run-box64=<settings>        save the program's own Box64 settings first and use them, e.g.
+///                                "BOX64_DYNAREC_BIGBLOCK=3 BOX64_DYNAREC_STRONGMEM=1"; empty clears
+///                                them (PerformanceProfiles; -wine-env= still wins for one run)
 ///   -run-stay                    when the program closes, stay up and show the end screen as a
 ///                                run from the UI does (default: the app ends with the program,
 ///                                which is what the scripts wait for). Also for -wine-hello.
@@ -178,6 +181,11 @@ enum RunHook {
         // The scripts wait for the process to end with the program; -run-stay (read by
         // WineSession) asks for the UI's end screen instead.
         options.stayAfterEnd = false
+        if let text = arg("run-box64") {
+            onMain { BottleStore.shared.setBox64Settings(text, for: program, in: bottle) }
+            options.box64Settings = text
+            log("run: program's Box64 settings set to \"\(text)\" (-run-box64)")
+        }
         // -run-winver: the bottle's Windows version, changed as the picker on its page does.
         if let text = arg("run-winver") {
             guard let version = WindowsVersion(rawValue: text.lowercased()) else {

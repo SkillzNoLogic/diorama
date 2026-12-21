@@ -1,0 +1,8 @@
+doom demo2 run 1 gametics 5444 realtics 156 fps 1221.410278 wall 5.8 exit 255 [baseline noblit]
+doom demo2 run 1 gametics 5444 realtics 157 fps 1213.630615 wall 5.8 exit 255 [BOX64_DYNAREC_SAFEFLAGS=0 noblit]
+doom demo2 run 1 gametics 5444 realtics 156 fps 1221.410278 wall 5.8 exit 255 [baseline noblit]
+doom demo2 run 1 gametics 5444 realtics 156 fps 1221.410278 wall 5.8 exit 255 [BOX64_DYNAREC_SAFEFLAGS=0 noblit]
+doom demo2 run 1 gametics 5444 realtics 157 fps 1213.630615 wall 5.8 exit 255 [baseline noblit]
+doom demo2 run 1 gametics 5444 realtics 156 fps 1221.410278 wall 5.8 exit 255 [BOX64_DYNAREC_SAFEFLAGS=0 noblit]
+doom demo3 run 1 gametics 2743 realtics 4346 fps 22.090427 wall 128.7 exit 255 [interp noblit]
+doom demo3 run 1 gametics 2743 realtics 14114 fps 6.802111 wall 407.9 exit 255 [interp]

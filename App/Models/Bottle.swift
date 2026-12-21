@@ -9,6 +9,9 @@ struct WinProgram: Codable, Identifiable, Hashable {
     var pe: PEInfo?
     /// Extra command-line arguments, as typed (split with `ArgumentSplitter.split`).
     var arguments: String?
+    /// The program's own Box64 settings, as typed ("BOX64_DYNAREC_BIGBLOCK=3 ..."), on top of
+    /// the built-in profile (PerformanceProfiles in PerformanceProfile.swift). nil: none.
+    var box64Settings: String?
 
     init(name: String, relativePath: String, pe: PEInfo? = nil, arguments: String? = nil) {
         self.name = name
