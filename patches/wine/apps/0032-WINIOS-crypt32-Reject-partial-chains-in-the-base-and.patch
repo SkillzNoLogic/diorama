@@ -1,0 +1,59 @@
+From df57b87ce05ccee5b0bfa0f424b74c3ca3617968 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Tue, 22 Dec 2026 01:02:45 +1100
+Subject: [PATCH] WINIOS: crypt32: Reject partial chains in the base and SSL
+ chain policies.
+
+A chain whose last certificate has no known issuer
+(CERT_TRUST_IS_PARTIAL_CHAIN, without CERT_TRUST_IS_UNTRUSTED_ROOT)
+passed CertVerifyCertificateChainPolicy(CERT_CHAIN_POLICY_SSL) and
+CERT_CHAIN_POLICY_BASE with NO_ERROR, so a program that relies on the
+policy result accepted a server chain that reaches no trusted root, for
+example any chain ending in an intermediate made up by an attacker.
+Windows returns CERT_E_CHAINING. Unknown-CA ignore flags still accept it.
+
+Found with an empty root store (WiniOS before the CA bundle): the
+example.com chain ends in a cross-signed certificate whose issuer is not
+in the store, and the SSL policy reported it as trusted.
+---
+ dlls/crypt32/chain.c | 17 +++++++++++++++++
+ 1 file changed, 17 insertions(+)
+
+diff --git a/dlls/crypt32/chain.c b/dlls/crypt32/chain.c
+index aff7c81..f82c233 100644
+--- a/dlls/crypt32/chain.c
++++ b/dlls/crypt32/chain.c
+@@ -3082,6 +3082,14 @@ static BOOL WINAPI verify_base_policy(LPCSTR szPolicyOID,
+          CERT_TRUST_IS_UNTRUSTED_ROOT, &pPolicyStatus->lChainIndex,
+          &pPolicyStatus->lElementIndex);
+     }
++    if (!pPolicyStatus->dwError &&
++     pChainContext->TrustStatus.dwErrorStatus & CERT_TRUST_IS_PARTIAL_CHAIN &&
++     !(checks & CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG))
++    {
++        /* No issuer was found for the last element: the chain doesn't reach any root. */
++        pPolicyStatus->dwError = CERT_E_CHAINING;
++        pPolicyStatus->lChainIndex = pChainContext->cChain - 1;
++    }
+     if (!pPolicyStatus->dwError &&
+      pChainContext->TrustStatus.dwErrorStatus & CERT_TRUST_IS_NOT_TIME_VALID &&
+      !(checks & CERT_CHAIN_POLICY_IGNORE_NOT_TIME_VALID_FLAG))
+@@ -3564,6 +3572,15 @@ static BOOL WINAPI verify_ssl_policy(LPCSTR szPolicyOID,
+          CERT_TRUST_IS_UNTRUSTED_ROOT, &pPolicyStatus->lChainIndex,
+          &pPolicyStatus->lElementIndex);
+     }
++    else if (pChainContext->TrustStatus.dwErrorStatus &
++     CERT_TRUST_IS_PARTIAL_CHAIN &&
++     !(checks & SECURITY_FLAG_IGNORE_UNKNOWN_CA) &&
++     !(baseChecks & CERT_CHAIN_POLICY_ALLOW_UNKNOWN_CA_FLAG))
++    {
++        /* No issuer was found for the last element: the chain doesn't reach any root. */
++        pPolicyStatus->dwError = CERT_E_CHAINING;
++        pPolicyStatus->lChainIndex = pChainContext->cChain - 1;
++    }
+     else if (pChainContext->TrustStatus.dwErrorStatus & CERT_TRUST_IS_CYCLIC)
+     {
+         pPolicyStatus->dwError = CERT_E_UNTRUSTEDROOT;
+-- 
+2.54.0 (Apple Git-157)
+

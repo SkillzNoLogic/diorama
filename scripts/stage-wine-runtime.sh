@@ -208,6 +208,12 @@ else
   done
 fi
 
+# ---- root certificates (docs/m5/root-certificates.md) --------------------------------------
+# crypt32.so on iOS (patches/wine/apps/0031) reads <data dir>/ca-certificates.crt into the
+# Windows ROOT store of every prefix; a newer file here updates existing bottles.
+CA_BUNDLE="${CA_BUNDLE:-$(ls "$ROOT"/scripts/root-certs/cacert-*.pem | sort | tail -1)}"
+cp "$CA_BUNDLE" "$OUT/wine/share/wine/ca-certificates.crt"
+
 # ---- in-process wineserver -------------------------------------------------------------
 LIB="$ROOT/build/inproc-server-test/ios/libwineserver_inproc.a"
 [ -f "$LIB" ] || "$ROOT/tests/inproc-server/build.sh" ios

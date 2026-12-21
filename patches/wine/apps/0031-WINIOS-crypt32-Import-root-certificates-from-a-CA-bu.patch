@@ -1,0 +1,96 @@
+From 9e2dc88ac751daaa4b6b9b7b0a007555159c6082 Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Tue, 22 Dec 2026 01:01:33 +1100
+Subject: [PATCH] WINIOS: crypt32: Import root certificates from a CA bundle
+ shipped with the app on iOS.
+
+iOS gives a process no readable root store: the SecTrustSettings API is
+not available (ios-build 0012) and /etc/ssl/certs does not exist, so the
+Windows ROOT store only held Wine's five Microsoft roots and every TLS
+chain check failed with CERT_TRUST_IS_UNTRUSTED_ROOT.
+
+On __WINIOS__, read the PEM bundle <data dir>/ca-certificates.crt (in a
+build tree <build dir>/ca-certificates.crt), or the file named by
+WINIOS_CA_BUNDLE (empty: none). rootstore.c treats these like host
+certificates: it marks them in HKLM\Software\Wine\HostImportedCertificates,
+so a newer bundle in an app update adds and removes roots in existing
+prefixes the next time a program opens the root store.
+---
+ dlls/crypt32/unixlib.c | 54 ++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 54 insertions(+)
+
+diff --git a/dlls/crypt32/unixlib.c b/dlls/crypt32/unixlib.c
+index 04917d8..26ba3b4 100644
+--- a/dlls/crypt32/unixlib.c
++++ b/dlls/crypt32/unixlib.c
+@@ -954,6 +954,56 @@ static const char * const CRYPT_knownLocations[] = {
+  "/etc/security/cacerts",  /* Android */
+ };
+ 
++#ifdef __WINIOS__
++/* iOS has no root store a process can read (no SecTrustSettings, no /etc/ssl), so the app
++ * ships a PEM bundle next to the NLS files: <data dir>/ca-certificates.crt (in a build tree:
++ * <build dir>/ca-certificates.crt). WINIOS_CA_BUNDLE overrides the path; an empty value
++ * turns the bundle off. rootstore.c records what it imports from here under
++ * HKLM\Software\Wine\HostImportedCertificates, so a newer bundle in an app update adds and
++ * removes roots in existing prefixes. */
++static char *nt_dir_to_unix( const WCHAR *nt_dir, const char *file )
++{
++    static const WCHAR prefix[] = {'\\','?','?','\\','u','n','i','x',0};
++    DWORD len, prefix_len = ARRAY_SIZE(prefix) - 1;
++    char *path, *p;
++    int size;
++
++    if (!nt_dir || wcsncmp( nt_dir, prefix, prefix_len )) return NULL;
++    nt_dir += prefix_len;
++    len = wcslen( nt_dir );
++    if (!(path = malloc( len * 3 + strlen( file ) + 2 ))) return NULL;
++    if ((size = ntdll_wcstoumbs( nt_dir, len, path, len * 3, FALSE )) < 0)
++    {
++        free( path );
++        return NULL;
++    }
++    path[size] = 0;
++    for (p = path; *p; p++) if (*p == '\\') *p = '/';
++    strcat( path, "/" );
++    strcat( path, file );
++    return path;
++}
++
++static void import_bundled_root_certs(void)
++{
++    const char *env = getenv( "WINIOS_CA_BUNDLE" );
++    char *path;
++
++    if (env)
++    {
++        if (*env) import_certs_from_path( env, FALSE );
++        TRACE( "WINIOS_CA_BUNDLE %s\n", debugstr_a(env) );
++        return;
++    }
++    if (!(path = nt_dir_to_unix( ntdll_get_data_dir(), "ca-certificates.crt" )) &&
++        !(path = nt_dir_to_unix( ntdll_get_build_dir(), "ca-certificates.crt" )))
++        return;
++    TRACE( "bundle %s\n", debugstr_a(path) );
++    import_certs_from_path( path, FALSE );
++    free( path );
++}
++#endif
++
+ static void load_root_certs(void)
+ {
+     unsigned int i;
+@@ -991,6 +1041,10 @@ static void load_root_certs(void)
+     }
+ #endif
+ 
++#ifdef __WINIOS__
++    import_bundled_root_certs();
++#endif
++
+     for (i = 0; i < ARRAY_SIZE(CRYPT_knownLocations) && list_empty(&root_cert_list); i++)
+         import_certs_from_path( CRYPT_knownLocations[i], TRUE );
+ }
+-- 
+2.54.0 (Apple Git-157)
+
