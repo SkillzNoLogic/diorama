@@ -77,6 +77,25 @@ XAudio2 ARM64, WASAPI x64 with JIT, Direct3D 11 x64 without JIT (device before a
 vkinfo, .NET AnyCPU without JIT, scripted input (7 of 7 events), Notepad++ with and without JIT,
 crash test: all pass.
 
+## 32-bit programs (WoW64-32bit, `docs/m4/wow64.md`), 2026-12-21
+
+Experimental, on its own branch (`winios/wow64` = `winios/apps` + `patches/wine/wow64`; Box64
+`patches/box64-wow64`); the app still refuses 32-bit programs. `tests/pe-hello32/hello32.exe`,
+started through `-wine-hello -wine-app=hello32` with `WINE_WOW64_WINDOW=7000000000`, no JIT.
+
+| Try | Result |
+|---|---|
+| 1 | `failed to map the shared user data: c0000018` (the window blocked the KUSER page) |
+| 2 | image mapped in the window at 0x7000400000; then an allocation at 0x110000, assert in `build_wow64_parameters` (iOS marked guest allocations as native code) |
+| 3 | `could not load wow64.dll`: not staged (staging gap; wow64.dll and wow64win.dll added by hand as signed code) |
+| 4 | **`hello32: PASS (0 failed)`**: 32-bit x86 process, image at 0x00400000 (real 0x7000400000), stack, TEB, PEB below 4 GB in guest terms, VirtualAlloc, a second thread, file round trip; Box64's 32-bit interpreter (`wowbox64`, guest base 0x7000000000); 0.12 s |
+
+Open from run 4: the program reads `NtMajorVersion=0` from KUSER_SHARED_DATA (the guest sees an
+empty page, not Wine's), and two allocations still try below 4 GB first
+(`map_fixed_area out of memory for 0x4c0000-0x750000`, `try_map_free_area ... 0x110000-0x3a0000`)
+before succeeding elsewhere. Next for 32-bit (estimate from `wow64.md`): window messages and GUI
+structures in `wow64win` (about 2 weeks), then the dynarec for 32-bit code.
+
 ## Regression on the merged build
 
 Crash tests (null and SEH, x64 and ARM64, no JIT) as before; Notepad++ x64 without JIT (first

@@ -8,7 +8,7 @@
 | Graphics (Vulkan, MoltenVK, Direct3D 9/11 through wined3d) | **passes on the phone**, merged |
 | Input (hub, touch controls, Input Builder, keyboards, mouse, XInput) | **passes on the phone** with scripted input, merged; real devices and fingers not tested yet |
 | Sound (iOS port of winecoreaudio.drv) | **passes on the phone** (WASAPI, waveOut, DirectSound, XAudio2; interruption), merged |
-| 32-bit (WoW64) | runs a 32-bit hello on the Mac test bed; phone test next (`docs/m4/wow64.md` section 5) |
+| 32-bit (WoW64) | **32-bit console hello passes on the phone** (no JIT); experimental branch `winios/wow64` (`patches/wine/wow64`, `patches/box64-wow64`), not merged, app still refuses 32-bit; GUI programs need `wow64win` work (weeks) |
 
 `winios/apps` in `vendor/wine` now contains the four merged workstreams (patches `0011` to
 `0025`); `scripts/stage-all.sh --x64 --apps --dotnet` stages everything. The app must be built
