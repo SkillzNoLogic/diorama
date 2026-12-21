@@ -1,7 +1,7 @@
 From b5fac6f50da462f161bc729fa0bbec48029a7e29 Mon Sep 17 00:00:00 2001
 From: WiniOS <noreply@winios.invalid>
 Date: Mon, 21 Dec 2026 18:46:21 +1100
-Subject: [PATCH 22/25] WINIOS: winecoreaudio.drv: Port to iOS (RemoteIO,
+Subject: [PATCH 22/26] WINIOS: winecoreaudio.drv: Port to iOS (RemoteIO,
  AVAudioSession, software mixer).
 
 One render endpoint, one RemoteIO unit for the process, every WASAPI stream

@@ -1,7 +1,7 @@
 From ffaaaea4c5494b7ff6064f359337b69d8e69a7a6 Mon Sep 17 00:00:00 2001
 From: WiniOS <noreply@winios.invalid>
 Date: Mon, 21 Dec 2026 18:45:06 +1100
-Subject: [PATCH 17/25] WINIOS: wined3d: Report feature level 10 and up without
+Subject: [PATCH 17/26] WINIOS: wined3d: Report feature level 10 and up without
  geometry shaders on MoltenVK.
 
 Metal has no geometry shaders, pipeline statistics or cull distances, so wined3d stopped at

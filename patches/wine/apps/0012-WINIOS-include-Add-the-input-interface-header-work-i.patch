@@ -1,7 +1,7 @@
 From 602ff2d47943a544a489e54a5f7cec75ed6e0162 Mon Sep 17 00:00:00 2001
 From: WiniOS <noreply@winios.invalid>
 Date: Mon, 21 Dec 2026 18:19:01 +1100
-Subject: [PATCH 12/25] WINIOS: include: Add the input interface header (work
+Subject: [PATCH 12/26] WINIOS: include: Add the input interface header (work
  in progress, nothing uses it yet).
 
 Mouse events with relative motion, extra buttons and the horizontal wheel, the cursor

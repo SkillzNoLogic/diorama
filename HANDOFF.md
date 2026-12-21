@@ -10,8 +10,13 @@
 | Sound (iOS port of winecoreaudio.drv) | **passes on the phone** (WASAPI, waveOut, DirectSound, XAudio2; interruption), merged |
 | 32-bit (WoW64) | **32-bit console hello passes on the phone** (no JIT); experimental branch `winios/wow64` (`patches/wine/wow64`, `patches/box64-wow64`), not merged, app still refuses 32-bit; GUI programs need `wow64win` work (weeks) |
 
+**First real game runs: Crispy Doom (x64) with Freedoom, drawn by the GPU, sound, keys**
+(`scripts/prepare-doom.sh`, `docs/m4/device-results.md`). Two fixes found by it: memory barriers
+for ARM64EC (`0026`) and committing the Metal layer's settings from Wine threads (`wi_vulkan.m`):
+before that fix no GPU frame had reached the screen in any test.
+
 `winios/apps` in `vendor/wine` now contains the four merged workstreams (patches `0011` to
-`0025`); `scripts/stage-all.sh --x64 --apps --dotnet` stages everything. The app must be built
+`0026`); `scripts/stage-all.sh --x64 --apps --dotnet` stages everything. The app must be built
 with MoltenVK present (`scripts/bootstrap-moltenvk.sh`) to show Direct3D/Vulkan output.
 
 ## START HERE (history): M4 was started and paused (2026-12-21 18:20)

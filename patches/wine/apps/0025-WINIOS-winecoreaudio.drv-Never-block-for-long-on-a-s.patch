@@ -1,7 +1,7 @@
 From 3be16cf26eec926b24b83114a75d08cb29545543 Mon Sep 17 00:00:00 2001
 From: WiniOS <noreply@winios.invalid>
 Date: Mon, 21 Dec 2026 18:59:40 +1100
-Subject: [PATCH 25/25] WINIOS: winecoreaudio.drv: Never block for long on a
+Subject: [PATCH 25/26] WINIOS: winecoreaudio.drv: Never block for long on a
  stream lock when reporting.
 
 ---

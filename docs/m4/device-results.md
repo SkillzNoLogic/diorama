@@ -96,6 +96,24 @@ empty page, not Wine's), and two allocations still try below 4 GB first
 before succeeding elsewhere. Next for 32-bit (estimate from `wow64.md`): window messages and GUI
 structures in `wow64win` (about 2 weeks), then the dynarec for 32-bit code.
 
+## First game: Crispy Doom 7.2 x64 with Freedoom (2026-12-21)
+
+`scripts/prepare-doom.sh` (official win64 build, GPL; Freedoom data, BSD), bottle `games`,
+`-run-screen=fit-landscape` (2250 x 960), SDL2 renderer on Direct3D through wined3d → Vulkan →
+MoltenVK → Metal; sound through SDL on WASAPI; keys through the input hub.
+
+| Step | Found | Fixed by |
+|---|---|---|
+| Timed demo, CSMT on | after ~300 frames `wined3d_cs_execute_next Invalid opcode ...`, presents stop, game thread spins | Graphics-Vulkan: `ReadAcquire`/`WriteRelease` compiled without barriers for ARM64EC (llvm-mingw defines `__x86_64__` there), so the x64 program's Direct3D command queue raced. Patch `0026` (affects every x64 program: heap, locks, win32u too). Two timed demos and 60 s more with CSMT on: no error |
+| Device screenshot while "120 fps" was logged | **screen black: no Metal frame had ever reached the display**, in any earlier test (read-back proved rendering, not display) | Main session, `App/Runtime/wi_vulkan.m`: MoltenVK sets the layer's device, pixel format and drawable size on Wine threads, which have no run loop, so Core Animation never committed them; each setter and each `nextDrawable` now commits (`[CATransaction flush]`). Debug: `WINIOS_VK_TINT=1` paints the layer container red and each layer blue |
+| Playing MAP01 | the level on screen at 30 fps presentation; scripted keys walk, turn and fire (ammo 50 → 48) | |
+| Timed demo without JIT | 16.9 fps (interpreter; the game ticks at 35) | |
+
+Timed-demo numbers before the display fix (112.6 and 112.9 fps with JIT, 325 fps with SDL's
+software renderer) were not limited by the display and are not comparable. With frames shown,
+Doom presents at 30 fps on the 60 Hz path; frame pacing is open (`docs/IDEAS.md`).
+The barrier fix costs 2 % on the x64 benchmark with JIT (heap and lock tests 94 to 96 %).
+
 ## Regression on the merged build
 
 Crash tests (null and SEH, x64 and ARM64, no JIT) as before; Notepad++ x64 without JIT (first

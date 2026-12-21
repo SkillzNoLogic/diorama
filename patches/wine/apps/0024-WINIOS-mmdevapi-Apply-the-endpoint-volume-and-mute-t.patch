@@ -1,7 +1,7 @@
 From 5d57cd9ab7e26b083f9d017032f16ae2a47cd79b Mon Sep 17 00:00:00 2001
 From: WiniOS <noreply@winios.invalid>
 Date: Mon, 21 Dec 2026 18:53:53 +1100
-Subject: [PATCH 24/25] WINIOS: mmdevapi: Apply the endpoint volume and mute to
+Subject: [PATCH 24/26] WINIOS: mmdevapi: Apply the endpoint volume and mute to
  every render stream.
 
 IAudioEndpointVolume was a stub (level stored per object, no effect). On

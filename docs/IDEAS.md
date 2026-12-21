@@ -302,3 +302,12 @@ primer thread sees less than 3 MB free and prepares 4 MB at once. Change `wi_jit
 not grow ahead before the first allocation, and let `RunCoordinator` pass a 1 MB start for ARM64
 (not ARM64EC, not x64) programs. Expected: about 0.3 s off a 3 s launch. x64 programs keep 8 MB.
 
+## Frame pacing of Vulkan/Direct3D output (2026-12-21)
+
+Once Metal frames were really displayed, Crispy Doom presents at 30 fps and the Vulkan triangle at
+60 fps on an iPhone with a 120 Hz screen (`CADisableMinimumFrameDurationOnPhone` is now set in
+Info.plist, not yet re-measured). Look at: the layer's `maximumDrawableCount` (MoltenVK uses 3 for
+a 3-image swapchain, wined3d may ask for 2), `displaySyncEnabled`, the swapchain present mode
+wined3d picks (FIFO vs MAILBOX), and whether CSMT adds a frame of latency that makes every second
+vsync miss. A game that ticks at 35 Hz should present 35 or 60, not 30.
+

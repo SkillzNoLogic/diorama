@@ -1,7 +1,7 @@
 From 19d3eb54f60ea44af416d301a5de4eea75592eb5 Mon Sep 17 00:00:00 2001
 From: WiniOS <noreply@winios.invalid>
 Date: Mon, 21 Dec 2026 18:49:02 +1100
-Subject: [PATCH 18/25] WINIOS: wineuikit.drv: Hide a Vulkan layer while a
+Subject: [PATCH 18/26] WINIOS: wineuikit.drv: Hide a Vulkan layer while a
  window above it overlaps it.
 
 The app shows Vulkan layers above the whole desktop image; without this a dialog or menu over

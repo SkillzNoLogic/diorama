@@ -140,6 +140,11 @@ static void read_back(id<MTLTexture> tex, unsigned sid, unsigned long frame) {
     }
     pthread_mutex_unlock(&g_pause_mutex);
 
+    // MoltenVK sets the layer's device, pixel format and drawable size on this thread, a Wine
+    // thread without a run loop, so Core Animation never commits those changes on its own and the
+    // render server shows nothing of the drawables (measured on the phone 2026-12-21: frames were
+    // presented, the screen kept the window's bitmap). Commit them here; cheap when nothing changed.
+    [CATransaction flush];
     id<CAMetalDrawable> drawable = [super nextDrawable];
     if (!drawable) return nil;
     unsigned long n = ++wi_drawables;
@@ -178,7 +183,21 @@ static void read_back(id<MTLTexture> tex, unsigned sid, unsigned long frame) {
 // images; the debug read-back needs to copy them.
 - (void)setFramebufferOnly:(BOOL)framebufferOnly {
     [super setFramebufferOnly:readback_every() ? NO : framebufferOnly];
+    [CATransaction flush];
 }
+
+// Core Animation keeps changes made outside an explicit transaction in an implicit one per
+// thread, committed only by that thread's run loop. MoltenVK sets these from whichever Wine
+// thread creates or resizes the swapchain (for Direct3D: not the thread that presents), and Wine
+// threads have no run loop, so commit each change at once on the thread that made it.
+- (void)setDevice:(id<MTLDevice>)device { [super setDevice:device]; [CATransaction flush]; }
+- (void)setPixelFormat:(MTLPixelFormat)pixelFormat { [super setPixelFormat:pixelFormat]; [CATransaction flush]; }
+- (void)setDrawableSize:(CGSize)drawableSize { [super setDrawableSize:drawableSize]; [CATransaction flush]; }
+- (void)setMaximumDrawableCount:(NSUInteger)count { [super setMaximumDrawableCount:count]; [CATransaction flush]; }
+- (void)setColorspace:(CGColorSpaceRef)colorspace { [super setColorspace:colorspace]; [CATransaction flush]; }
+- (void)setPresentsWithTransaction:(BOOL)value { [super setPresentsWithTransaction:value]; [CATransaction flush]; }
+- (void)setContentsScale:(CGFloat)scale { [super setContentsScale:scale]; [CATransaction flush]; }
+- (void)setWantsExtendedDynamicRangeContent:(BOOL)value { [super setWantsExtendedDynamicRangeContent:value]; [CATransaction flush]; }
 
 @end
 
@@ -269,6 +288,8 @@ void wi_vulkan_surface_destroy(void *handle) { @autoreleasepool {
 }}
 
 // ---- main thread ----------------------------------------------------------------------------
+void wi_vulkan_note(const char *text) { wi_wine_log("vulkan: host: %s", text); }
+
 void wi_vulkan_attach(void *container) {
     CALayer *c = (__bridge CALayer *)container;
     if (c == g_container) return;
@@ -319,6 +340,19 @@ void wi_vulkan_sync(void) {
             CGRect bounds = CGRectMake(0, 0, c->r - c->l, c->b - c->t);
             if (!CGRectEqualToRect(l.bounds, bounds)) l.bounds = bounds;
             l.position = CGPointMake(c->l + (c->r - c->l) / 2.0, c->t + (c->b - c->t) / 2.0);
+        }
+        if (getenv("WINIOS_VK_TINT") && !l.borderWidth) {     // debug (MetalLayerHost): where this layer is
+            CGColorRef blue = CGColorCreateSRGB(0, 0, 1, 1), yellow = CGColorCreateSRGB(1, 1, 0, 1);
+            l.backgroundColor = blue;
+            l.borderColor = yellow;
+            l.borderWidth = 4;
+            CGColorRelease(blue);
+            CGColorRelease(yellow);
+            CGRect f = l.frame, sb = l.superlayer.bounds;
+            wi_wine_log("vulkan: surface %u tint: frame %.0f,%.0f %.0fx%.0f in container %.0fx%.0f, superlayer %d, opacity %.2f, drawable %.0fx%.0f, device %s, pixel format %lu",
+                        l->wi_id, f.origin.x, f.origin.y, f.size.width, f.size.height, sb.size.width, sb.size.height,
+                        l.superlayer != nil, l.opacity, l.drawableSize.width, l.drawableSize.height,
+                        l.device ? l.device.name.UTF8String : "(none)", (unsigned long)l.pixelFormat);
         }
         if (l.hidden == c->show) {
             l.hidden = !c->show;

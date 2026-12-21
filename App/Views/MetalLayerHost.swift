@@ -17,6 +17,8 @@ final class MetalLayerHost: NSObject {
     private static weak var current: MetalLayerHost?
     private static var associationKey: UInt8 = 0
     private static var lifecycleTokens: [NSObjectProtocol] = []
+    private static var created = 0
+    private var serial = 0
 
     @discardableResult
     static func attach(to view: UIView) -> MetalLayerHost {
@@ -38,8 +40,10 @@ final class MetalLayerHost: NSObject {
         let link = CADisplayLink(target: LinkTarget(self), selector: #selector(LinkTarget.tick))
         link.add(to: .main, forMode: .common)
         self.link = link
-        Self.current = self
-        wi_vulkan_attach(Unmanaged.passUnretained(container).toOpaque())
+        Self.created += 1
+        serial = Self.created
+        // The layers go to the host whose view is in a window (tick): SwiftUI may make more than
+        // one desktop view, and the last one made need not be the one on screen.
         Self.observeLifecycle()
         layout()
     }
@@ -66,7 +70,19 @@ final class MetalLayerHost: NSObject {
     }
 
     fileprivate func tick() {
+        if let view, view.window != nil, Self.current !== self {
+            Self.current = self
+            layout()
+            wi_vulkan_attach(Unmanaged.passUnretained(container).toOpaque())
+            wi_vulkan_note("host \(serial) of \(Self.created) is on screen (view \(Int(view.bounds.width))x\(Int(view.bounds.height)) pt, container \(Int(container.bounds.width))x\(Int(container.bounds.height)) px): it shows the Vulkan surfaces")
+        }
         if let view, view.layer.bounds.size != laidOut { layout() }   // desktop size known only after start
+        if getenv("WINIOS_VK_TINT") != nil, container.backgroundColor == nil {     // debug: where the layers are
+            container.backgroundColor = UIColor.red.withAlphaComponent(0.35).cgColor
+            container.borderColor = UIColor.green.cgColor
+            container.borderWidth = 6
+            wi_vulkan_note("tint on: container frame \(container.frame) in a view of \(view?.bounds ?? .zero), \(container.sublayers?.count ?? 0) layers, superlayer \(container.superlayer != nil)")
+        }
         wi_vulkan_sync()
     }
 

@@ -5,7 +5,8 @@ Workstream Graphics-Vulkan of `docs/m4/plan.md`. Goal: Windows Direct3D -> Wine'
 compositor of `wineuikit.drv` stays as it is for ordinary programs.
 
 **This file is the hand-over.** It is updated after every finished step. Last update:
-2026-12-21 night, checkpoint 5 (first device run by the main session: Vulkan, D3D11 and D3D9
+2026-12-21 21:10, checkpoint 6 (CSMT hang of x64 games: root cause found, fixed in
+`winios/graphics2` 7f7c465, built, not run; `texstream` test). Before that: checkpoint 5 (first device run by the main session: Vulkan, D3D11 and D3D9
 triangles drawn by the GPU with and without JIT; the "Vulkan before any window" hang found and
 fixed, fix compiled only; re-test commands in section 5).
 
@@ -68,6 +69,46 @@ whose Vulkan entries are all `state_nop`. Invalidating such a state dirties repr
 which nothing reads. `d3d9tri` (fixed function only) drew correctly with the lines present.
 
 Earlier note kept for context: before this run nothing had run on a phone.
+
+### CSMT "Invalid opcode" hang with Crispy Doom (x64): root cause and fix (7f7c465, branch `winios/graphics2`)
+
+Report (main session, merged `winios/apps`, Crispy Doom 7.2 win64, SDL2-compat on SDL3, JIT,
+`build/doom1.log`, `build/doom-vulkan.log`, `build/doom-nocsmt.log`): ~300 frames fine, then
+`err:d3d:wined3d_cs_execute_next Invalid opcode 0x7018d4` (another run `0x185c1b60`), presents
+stop, the game thread spins at 100 % forever; with `csmt=0` the timedemo completes (112.6 fps).
+
+**Root cause: `ReadAcquire`/`WriteRelease` had no barriers in ARM64EC code.** `include/winnt.h`
+has two implementations: an MSVC one and a GCC/clang one (`#elif defined(__GNUC__)`), which is
+what llvm-mingw builds use. The GCC one picks the x86 variant with
+`#if defined(__x86_64__) || defined(__i386__)`: a plain load/store plus a compiler barrier,
+correct on x86 (strong ordering). clang's `arm64ec-w64-mingw32` target defines `__x86_64__`
+**and** `__arm64ec__` (checked: `arm64ec-w64-mingw32-clang -dM -E`), so ARM64EC code got the x86
+variant. Disassembly of `ReadAcquire`/`WriteRelease` built like Wine's ARM64EC code: `ldr`/`str`
+(before), `ldar`/`stlr` (after); `dlls/wined3d/arm64ec-windows/cs.o` contained no `ldar`/`stlr`
+at all. aarch64 code was correct (`__aarch64__` path).
+An x64 game runs Wine's DLLs through their ARM64EC views (ARM64X), including wined3d. wined3d's
+CSMT queue is a single-producer/single-consumer ring: the game thread writes a packet, then
+publishes it with `WriteRelease(&queue->head)`; the CS thread `ReadAcquire`s the head, then reads
+the packet. Without the barriers the ARM64 CPU may make the head visible before the packet's
+bytes, or the CS thread may load the packet before the head: it reads stale bytes as an opcode
+("Invalid opcode <garbage>"), `wined3d_cs_execute_next` returns false and **the CS thread exits**;
+the game thread then waits forever for queue space (the 100 % spin). Explains why: only x64
+programs (my aarch64 tests use the aarch64 view), only with CSMT, and after a while (needs a race
+on heavy traffic: SDL's per-frame texture upload + many small draws).
+**Fix:** `#if defined(__i386__) || (defined(__x86_64__) && !defined(__arm64ec__))` (the same test
+winnt.h already uses for `__fastfail`). This changes every ARM64EC user of these functions, not
+only wined3d: `ntdll` (`sync.c`, `heap.c`), `kernelbase`, `win32u` shared-memory reads, `combase`,
+`ws2_32`, `msvcp90`/`concrt140` (C++ concurrency runtime), WinRT weak references. So it matters
+for every x64 program; it needs the full Wine rebuild (all PE modules).
+The fallback (CSMT off on iOS) is not needed if the re-test passes; `-wine-env=WINE_D3D_CONFIG=csmt=0`
+turns CSMT off for one run without touching the bottle, to compare.
+
+Test without Doom: `tests/pe-gfx/texstream.c` (`texstream-x86_64.exe` is meant to reproduce it, the aarch64
+build is the control; **not run yet**, compiled only): SDL's pattern with D3D11 (Map WRITE_DISCARD / UpdateSubresource of a BGRA
+texture every frame, 64 small constant-buffer updates + draws) then D3D9 (LockRect DISCARD /
+UpdateTexture, 64 `DrawPrimitiveUP`), texture growing every 30 frames from 320x200 to 2560x1440
+(up to 14 MB per upload), present interval 0, CSMT on (default). A watchdog prints
+`[texstream] FAIL hang: no frame for 5 s (<api>, frame N, texture WxH)` and exits.
 At the end of this session (about 19:15) the shared app tree did not compile because of another
 workstream's unfinished edit (`App/Runtime/Runtime.swift:154`), not because of this one; free
 disk was 11 GB (the scratch staging check was deleted again).
@@ -167,6 +208,13 @@ Windows program (x64 via box64ec, or ARM64)
 | 70ae254 | `WINIOS: wined3d: Don't report missing state table entries of FFP render states with FFP through HLSL.` (`ffp_gl.c`) |
 | dc03cce | `WINIOS: wineuikit.drv: Name the GPU after the Vulkan device.` (`init.c`: GPU "Wine Adapter", win32u substitutes the Vulkan device name) |
 
+Branch **`winios/graphics2`** (from `winios/apps` 3be16cf, which already contains the commits above as
+8e6a5d3..cf972d3):
+
+| Commit | What |
+|---|---|
+| 7f7c465 | `WINIOS: include: Give ReadAcquire/WriteRelease their barriers on ARM64EC.` (`include/winnt.h`; the CSMT "Invalid opcode" hang, see section 1) |
+
 Merge notes: Input-System (`winios/input`) also edits `wineuikit.drv/init.c` (driver function
 table), `uikitdrv.h` and `Makefile.in` (adds `input.c` next to where this adds `vulkan.c`):
 expect small textual conflicts there, no logical ones. Merge `winios_display.h` together with
@@ -176,7 +224,9 @@ Build (paths absolute; the script changes directory first):
 ```
 WINE_SRC=$PWD/vendor/wine-graphics WINE_OUT=$PWD/build/wine-ios-graphics scripts/build-wine-ios.sh -j4
 ```
-`build/wine-ios-graphics` is an APFS clone of `build/wine-ios` (3.4 GB); it is fully built at dc03cce.
+`build/wine-ios-graphics` is an APFS clone of `build/wine-ios` (3.4 GB); it is now fully built from
+`winios/graphics2` at 7f7c465 (full rebuild, 21:05; `dlls/wined3d/arm64ec-windows/cs.o` now has
+`ldar`/`stlr` like the aarch64 one, before it had none). The worktree is checked out at `winios/graphics2`.
 
 ### App (main repository, not committed: rules)
 - `App/Runtime/wi_vulkan.h`, `wi_vulkan.m` (new), `App/Views/MetalLayerHost.swift` (new),
@@ -211,6 +261,9 @@ WINE_SRC=$PWD/vendor/wine-graphics WINE_OUT=$PWD/build/wine-ios-graphics scripts
   - `d3d11tri`: `D3D11CreateDeviceAndSwapChain` (FL 11_0 down to 9_1, `GFX_D3D11_FL=10_0` caps it;
     `GFX_EARLY=1` first creates and releases a D3D11 device with no window),
     logs feature level and adapter name, HLSL compiled at run time by `d3dcompiler_47`.
+  - `texstream` (x86_64 reproduces the ARM64EC CSMT bug, aarch64 is the control): SDL's streaming-
+    texture pattern in D3D11 then D3D9, texture growing to 2560x1440, watchdog; `GFX_API=d3d11|d3d9|both`,
+    `GFX_FRAMES` per API (default 600).
   - `d3d9tri`: fixed function only (FVF XYZ|DIFFUSE, world transform, no lighting): wined3d's
     Vulkan renderer emulates it with generated HLSL (`ffp_hlsl`). Logs adapter identifier and caps.
 - Staged into `wine/tests/` by `stage-wine-runtime.sh --gui/--apps`.
@@ -231,7 +284,7 @@ WINE_SRC=$PWD/vendor/wine-graphics WINE_OUT=$PWD/build/wine-ios-graphics scripts
 | `App/Runtime/wi_vulkan.h`, `App/Runtime/wi_vulkan.m` | new | Metal layer host core |
 | `App/Views/MetalLayerHost.swift` | new | UIKit part |
 | `tests/gfx-host/run.sh`, `tests/gfx-host/metal_host_test.m` | new | Mac test of the core |
-| `tests/pe-gfx/*` (`build.sh`, `gfxtest.h`, `vkinfo.c`, `vktri.c`, `d3d11tri.c`, `d3d9tri.c`, `shaders/*`) | new | Windows test programs |
+| `tests/pe-gfx/*` (`build.sh`, `gfxtest.h`, `vkinfo.c`, `vktri.c`, `d3d11tri.c`, `d3d9tri.c`, `texstream.c`, `shaders/*`) | new | Windows test programs |
 | `docs/m4/graphics.md`, `docs/m4/graphics-vkinfo-mac.txt` | new | this file, Mac `vkinfo` output |
 
 Not done: MoltenVK in `AcknowledgementsView.swift` (text: "MoltenVK, Copyright The Brenwill
@@ -240,6 +293,33 @@ Workshop Ltd. and contributors, Apache License 2.0; contains SPIRV-Cross and SPI
 text only inside the framework (`vendor/MoltenVK/LICENSE` is not copied).
 
 ## 5. Device test commands (main session)
+
+### Re-test of the CSMT fix (branch `winios/graphics2` = `winios/apps` + 7f7c465)
+```
+# build/wine-ios-graphics now builds vendor/wine-graphics at winios/graphics2 (full rebuild done)
+tests/pe-gfx/build.sh
+U=00008160-001529522180000A; B=dev.winios.app.46656N78RW
+# (to see the bug reproduced without Doom, stage build/wine-ios (merged winios/apps, before the fix)
+#  the same way once: texstream-x86_64 should end with "[texstream] FAIL hang: ...")
+P=(-wine-hello -wine-gui -wine-exe=texstream-x86_64.exe -wine-env=GFX_FRAMES=600 -wine-timeout=180)
+WINE_BUILD=$PWD/build/wine-ios-graphics scripts/stage-all.sh --x64 --apps
+scripts/device-build.sh $U 46656N78RW
+scripts/device-jit-test.sh $U $B "${P[@]}"                          # x64 + JIT
+scripts/device-jit-test.sh $U $B --no-debugger "${P[@]}"            # x64 interpreter (slow, longer timeout if needed)
+P=(-wine-hello -wine-gui -wine-exe=texstream-aarch64.exe -wine-env=GFX_FRAMES=600 -wine-timeout=120)
+scripts/device-jit-test.sh $U $B --no-debugger "${P[@]}"            # control: aarch64 view
+# CSMT cost/benefit, same program with CSMT off:
+P=(-wine-hello -wine-gui -wine-exe=texstream-x86_64.exe -wine-env=GFX_FRAMES=600 -wine-env=WINE_D3D_CONFIG=csmt=0 -wine-timeout=180)
+scripts/device-jit-test.sh $U $B "${P[@]}"
+# the game (CSMT on, as the bottle had it before the csmt=0 workaround: remove that registry value)
+P=(-run-bottle=games '-run-exe=Programs\doom\crispy-doom.exe' '-run-args=-iwad freedoom2.wad -timedemo demo1' -run-screen=fit-landscape)
+scripts/device-jit-test.sh $U $B "${P[@]}"
+```
+Expected for texstream: `d3d11: frame 0, texture 320x200 ...` up to `2560x1440`, the same for
+`d3d9`, `frame N, X fps` lines, no `err:d3d:wined3d_cs_execute_next Invalid opcode`, last line
+`[texstream] ok, 1200 frames, X fps`. Crispy Doom: the timed demo completes with CSMT on
+(compare with 112.6 fps with csmt=0). If it still fails with CSMT on, the fallback is a
+one-line default `cs_multithreaded = 0` under `__WINIOS__` in `wined3d_main.c` (not made).
 
 ### Re-test after fe44ed8 / 70ae254 / dc03cce (the "before any window" fix)
 ```

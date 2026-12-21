@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the graphics test programs (docs/m4/graphics.md) with vendor/llvm-mingw into build/:
-#   vkinfo, vktri, d3d11tri, d3d9tri  as  <name>-x86_64.exe (through box64ec on the device) and
+#   vkinfo, vktri, d3d11tri, d3d9tri, texstream  as  <name>-x86_64.exe (through box64ec on the device) and
 #   <name>-aarch64.exe (native; 64 KB section alignment like Wine's DLLs, so their code can be
 #   shipped as signed pages and runs with no debugger, docs/m3/signed-dlls.md).
 #   --mac: also build/vkinfo-mac, a native macOS vkinfo against MoltenVK for macOS
@@ -29,6 +29,8 @@ for arch in x86_64 aarch64; do
   "${TC}/${arch}-w64-mingw32-clang" "${CFLAGS[@]}" -mwindows ${EXTRA[@]+"${EXTRA[@]}"} -o "${OUT}/d3d11tri-${arch}.exe" "${HERE}/d3d11tri.c" \
     -ld3d11 -ldxgi -ld3dcompiler_47 -luuid
   "${TC}/${arch}-w64-mingw32-clang" "${CFLAGS[@]}" -mwindows ${EXTRA[@]+"${EXTRA[@]}"} -o "${OUT}/d3d9tri-${arch}.exe" "${HERE}/d3d9tri.c" -ld3d9
+  "${TC}/${arch}-w64-mingw32-clang" "${CFLAGS[@]}" -mwindows ${EXTRA[@]+"${EXTRA[@]}"} -o "${OUT}/texstream-${arch}.exe" "${HERE}/texstream.c" \
+    -ld3d11 -ldxgi -ld3d9 -ld3dcompiler_47 -luuid
 done
 if [[ "${1:-}" == --mac ]]; then
   [[ -f "${MVK}/macos/libMoltenVK.dylib" ]] || "${ROOT}/scripts/bootstrap-moltenvk.sh" --macos
