@@ -1,0 +1,154 @@
+From acfd6211cbee3e55b8e893d865ba8bb4c8b39003 Mon Sep 17 00:00:00 2001
+From: winios <winios@localhost>
+Date: Tue, 22 Dec 2026 00:34:21 +1100
+Subject: [PATCH 2/6] ntdll: Add __wine_main_inproc() taking the server socket
+ and Mach port as arguments (Mac only).
+
+Several Windows processes in one unix process share its environment: a process starting
+while another one initializes read and unset the other's WINESERVERMACHPORT. With the new
+entry point the host passes the connection directly and nothing is read from or written to
+the environment.
+---
+ dlls/ntdll/unix/loader.c       | 21 +++++++++++++++-
+ dlls/ntdll/unix/server.c       | 44 +++++++++++++++++++++++++++-------
+ dlls/ntdll/unix/unix_private.h |  1 +
+ 3 files changed, 57 insertions(+), 9 deletions(-)
+
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 7984154..1724a5f 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -2114,7 +2114,7 @@ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
+         if (argc <= 1) fatal_error( "in-process server mode: no program to run\n" );
+     }
+     else if (!getenv( "WINELOADERNOEXEC" ) || argc <= 1) check_command_line( argc, argv );
+-    unsetenv( "WINELOADERNOEXEC" );
++    if (!is_inproc_server()) unsetenv( "WINELOADERNOEXEC" );
+ 
+ #ifdef RLIMIT_NOFILE
+     set_max_limit( RLIMIT_NOFILE );
+@@ -2134,3 +2134,22 @@ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
+ #endif
+     start_main_thread();
+ }
++
++
++/***********************************************************************
++ *           __wine_main_inproc
++ *
++ * Entry point for a host application that runs the wineserver as a thread of its own
++ * process (server/wineserver_inproc.h) and possibly several Windows processes, each in
++ * its own copy of the unix libraries. The server connection (socket fd from
++ * wineserver_thread_start/wineserver_inproc_new_client or from the parent's
++ * NtCreateUserProcess, and wineserver_inproc_mach_port()) is passed as arguments instead
++ * of the WINESERVERSOCKET/WINESERVERMACHPORT environment variables: the environment is
++ * shared by every thread of the unix process, so a process starting while another one
++ * initializes would read or unset the other's values.
++ */
++DECLSPEC_EXPORT void __wine_main_inproc( int argc, char *argv[], int server_fd, unsigned int server_port )
++{
++    set_inproc_server_args( server_fd, server_port );
++    __wine_main( argc, argv );
++}
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index aa3eb3f..be9bee9 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1372,10 +1372,26 @@ static int setup_config_dir(void)
+  * elsewhere with WINEINPROCSERVER=1. The host passes the client socket in
+  * WINESERVERSOCKET and the server Mach port in WINESERVERMACHPORT.
+  */
+-BOOL is_inproc_server(void)
++static int inproc = -1;
++static int inproc_arg_fd = -1;           /* server socket passed by the host (__wine_main_inproc) */
++static unsigned int inproc_arg_port;     /* server Mach port passed by the host */
++
++/***********************************************************************
++ *           set_inproc_server_args
++ *
++ * Called by __wine_main_inproc: the host passes the server connection as arguments.
++ * Nothing is read from or written to the environment, which is shared by every
++ * Windows process of the unix process (several copies of ntdll.so can run at once).
++ */
++void set_inproc_server_args( int fd, unsigned int port )
+ {
+-    static int inproc = -1;
++    inproc = 1;
++    inproc_arg_fd = fd;
++    inproc_arg_port = port;
++}
+ 
++BOOL is_inproc_server(void)
++{
+     if (inproc == -1)
+     {
+ #if defined(__APPLE__) && TARGET_OS_IPHONE
+@@ -1560,12 +1576,18 @@ static void init_wineserver_port(void)
+     if (is_inproc_server())
+     {
+         /* same task as the server: use its receive port name directly */
+-        const char *env = getenv( "WINESERVERMACHPORT" );
++        const char *env;
+ 
++        if (inproc_arg_fd != -1)  /* passed as an argument: never touch the environment */
++        {
++            if (!(wineserver_port = inproc_arg_port))
++                fatal_error( "in-process server: no server Mach port passed\n" );
++            goto send_ports;
++        }
++        env = getenv( "WINESERVERMACHPORT" );
+         if (!env || !(wineserver_port = strtoul( env, NULL, 10 )))
+             fatal_error( "in-process server: WINESERVERMACHPORT is not set\n" );
+-        /* MP prototype: keep it, every Windows process of this unix process needs it
+-         * (the environment is shared by all of them) */
++        unsetenv( "WINESERVERMACHPORT" );
+         goto send_ports;
+     }
+ 
+@@ -1754,7 +1776,7 @@ void process_exit_wrapper( int status )
+ void server_init_process( struct thread_data *data )
+ {
+     const char *arch = getenv( "WINEARCH" );
+-    const char *env_socket = getenv( "WINESERVERSOCKET" );
++    const char *env_socket = inproc_arg_fd != -1 ? NULL : getenv( "WINESERVERSOCKET" );
+     obj_handle_t version;
+     unsigned int i;
+     int ret, reply_pipe;
+@@ -1765,14 +1787,20 @@ void server_init_process( struct thread_data *data )
+     {
+         /* the server runs as a thread of this process and was started by the host app,
+          * which must have passed us a connected socket; never try to spawn one */
+-        if (!env_socket)
++        if (!env_socket && inproc_arg_fd == -1)
+             fatal_error( "in-process server mode, but WINESERVERSOCKET is not set; "
+                          "the host must call wineserver_thread_start() first\n" );
+         /* set up the prefix as server_connect() would, then return to the initial dir */
+         initial_cwd = setup_config_dir();
+         if (fchdir( initial_cwd ) == -1) fatal_perror( "fchdir to initial directory" );
+     }
+-    if (env_socket)
++    if (inproc_arg_fd != -1)
++    {
++        fd_socket = inproc_arg_fd;
++        if (fcntl( fd_socket, F_SETFD, FD_CLOEXEC ) == -1)
++            fatal_perror( "Bad server socket %d", fd_socket );
++    }
++    else if (env_socket)
+     {
+         fd_socket = atoi( env_socket );
+         if (fcntl( fd_socket, F_SETFD, FD_CLOEXEC ) == -1)
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 1b6e3d2..cfbfd84 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -252,6 +252,7 @@ extern NTSTATUS load_start_exe( UNICODE_STRING *nt_name );
+ extern ULONG_PTR redirect_arm64ec_rva( void *module, ULONG_PTR rva, const IMAGE_ARM64EC_METADATA *metadata );
+ extern void start_server( BOOL debug );
+ extern BOOL is_inproc_server(void);
++extern void set_inproc_server_args( int fd, unsigned int port );
+ extern DECLSPEC_NORETURN void mp_exit_current_thread( int status );
+ extern void mp_thread_init(void);
+ 
+-- 
+2.54.0 (Apple Git-157)
+

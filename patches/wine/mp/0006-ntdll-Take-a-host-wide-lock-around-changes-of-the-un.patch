@@ -1,0 +1,89 @@
+From f97416831beb3d5790601594d6355383e11cd2d7 Mon Sep 17 00:00:00 2001
+From: winios <winios@localhost>
+Date: Tue, 22 Dec 2026 01:29:17 +1100
+Subject: [PATCH 6/6] ntdll: Take a host-wide lock around changes of the unix
+ current directory (Mac only).
+
+The unix cwd is shared by every Windows process of the unix process, but each copy of
+ntdll.so has its own dir_mutex: NtQueryDirectoryFile in one process listed another process's
+directory (Mac harness: 60 to 90% of listings wrong with 6 processes listing at once). The
+host provides winios_mp_cwd_lock(); it is taken in NtQueryDirectoryFile and around the
+config dir setup at process start.
+---
+ dlls/ntdll/unix/file.c         |  2 ++
+ dlls/ntdll/unix/server.c       | 17 +++++++++++++++++
+ dlls/ntdll/unix/unix_private.h |  1 +
+ 3 files changed, 20 insertions(+)
+
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 5cd675c..44159f7 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -2627,6 +2627,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
+     if (mask && mask->Length == 0) mask = NULL;
+ 
+     mutex_lock( &dir_mutex );
++    mp_cwd_lock( TRUE );
+ 
+     cwd = open( ".", O_RDONLY );
+     if (fchdir( fd ) != -1)
+@@ -2651,6 +2652,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
+ 
+     if (status != STATUS_NO_SUCH_FILE) io->Status = status;
+ 
++    mp_cwd_lock( FALSE );
+     mutex_unlock( &dir_mutex );
+ 
+     if (needs_close) close( fd );
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index ccdec4c..6902ba8 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1391,6 +1391,21 @@ void set_inproc_server_args( int fd, unsigned int port )
+     inproc_arg_port = port;
+ }
+ 
++/***********************************************************************
++ *           mp_cwd_lock
++ *
++ * The unix current directory is shared by every Windows process of the unix process (each
++ * in its own copy of ntdll.so, with its own dir_mutex): take the host's lock around code
++ * that changes it for a moment.
++ */
++void mp_cwd_lock( BOOL lock )
++{
++    static void (*hook)( int ) = (void *)-1;
++
++    if (hook == (void *)-1) hook = is_inproc_server() ? dlsym( RTLD_DEFAULT, "winios_mp_cwd_lock" ) : NULL;
++    if (hook) hook( lock );
++}
++
+ BOOL is_inproc_server(void)
+ {
+     if (inproc == -1)
+@@ -1829,8 +1844,10 @@ void server_init_process( struct thread_data *data )
+             fatal_error( "in-process server mode, but WINESERVERSOCKET is not set; "
+                          "the host must call wineserver_thread_start() first\n" );
+         /* set up the prefix as server_connect() would, then return to the initial dir */
++        mp_cwd_lock( TRUE );
+         initial_cwd = setup_config_dir();
+         if (fchdir( initial_cwd ) == -1) fatal_perror( "fchdir to initial directory" );
++        mp_cwd_lock( FALSE );
+     }
+     if (inproc_arg_fd != -1)
+     {
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index c749300..281f1a4 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -254,6 +254,7 @@ extern void start_server( BOOL debug );
+ extern BOOL is_inproc_server(void);
+ extern void set_inproc_server_args( int fd, unsigned int port );
+ extern BOOL process_ended;
++extern void mp_cwd_lock( BOOL lock );
+ struct mp_teardown_info
+ {
+     unsigned int views;       /* views unmapped */
+-- 
+2.54.0 (Apple Git-157)
+

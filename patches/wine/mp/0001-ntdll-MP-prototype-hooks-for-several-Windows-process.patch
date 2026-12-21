@@ -1,0 +1,241 @@
+From a80514d0adc3d15f69a846308be6d93487c1aa9b Mon Sep 17 00:00:00 2001
+From: winios <winios@localhost>
+Date: Tue, 22 Dec 2026 00:31:03 +1100
+Subject: [PATCH 1/6] ntdll: MP prototype hooks for several Windows processes
+ in one unix process (Mac only).
+
+
+Unchanged from tests/mp-proto/ntdll-mp-proto.diff (Multi-process-design agent, 2026-12-21):
+spawn through the host (winios_mp_spawn), exit through the host (winios_mp_process_exit),
+per-copy signal registration (winios_mp_sigaction, winios_mp_thread_init), KUSER_SHARED_DATA
+taken over from a sibling, WINIOS_MP_NO_WINEBOOT. Experimental, not part of the app's series.
+---
+ dlls/ntdll/unix/env.c          |  2 +-
+ dlls/ntdll/unix/process.c      | 22 +++++++++++++++++++++-
+ dlls/ntdll/unix/server.c       | 16 +++++++++++++++-
+ dlls/ntdll/unix/signal_arm64.c | 24 ++++++++++++++++++++++++
+ dlls/ntdll/unix/thread.c       |  8 ++++++++
+ dlls/ntdll/unix/unix_private.h |  2 ++
+ dlls/ntdll/unix/virtual.c      |  9 +++++++++
+ 7 files changed, 80 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+index 78de98f..b5b5a67 100644
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -1950,7 +1950,7 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
+     set_env_var( &env, &env_pos, &env_size, bootstrapW, ARRAY_SIZE(bootstrapW), valueW );
+     is_prefix_bootstrap = TRUE;
+     env[env_pos] = 0;
+-    run_wineboot( env, env_pos );
++    if (!getenv( "WINIOS_MP_NO_WINEBOOT" )) run_wineboot( env, env_pos );
+ 
+     /* reload environment now that wineboot has run */
+     set_env_var( &env, &env_pos, &env_size, pathW, 4, path );  /* reset PATH */
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index a1e129d..a386aff 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -26,6 +26,7 @@
+ #include "config.h"
+ 
+ #include <errno.h>
++#include <dlfcn.h>
+ #include <fcntl.h>
+ #include <signal.h>
+ #include <stdarg.h>
+@@ -407,6 +408,25 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
+     pid_t pid;
+     char **argv;
+ 
++    if (is_inproc_server())
++    {
++        /* MP prototype: the host starts the new process in another copy of the unix
++         * libraries, on a thread of this unix process, with the server socket fd. */
++        int (*spawn)( int, char ** ) = dlsym( RTLD_DEFAULT, "winios_mp_spawn" );
++        int fd;
++
++        if (!spawn || !(argv = build_argv( &params->CommandLine, 1 ))) return STATUS_NOT_SUPPORTED;
++        argv[0] = (char *)"wine";
++        fd = dup( socketfd );
++        if (spawn( fd, argv ))
++        {
++            close( fd );
++            free( argv );
++            return STATUS_NOT_SUPPORTED;
++        }
++        return STATUS_SUCCESS;  /* argv now belongs to the new process */
++    }
++
+     if (wine_server_handle_to_fd( params->hStdInput, FILE_READ_DATA, &stdin_fd, NULL ) &&
+         isatty(0) && is_unix_console_handle( params->hStdInput ))
+         stdin_fd = 0;
+@@ -714,7 +734,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
+     data_size_t handles_size, jobs_size;
+     obj_handle_t *handles, *jobs;
+ 
+-    if (is_inproc_server())
++    if (is_inproc_server() && !dlsym( RTLD_DEFAULT, "winios_mp_spawn" ))
+     {
+         /* a new process would need its own address space (or ntdll re-initialization):
+          * not supported yet with the in-process server */
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 7d3a12a..aa3eb3f 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -27,6 +27,7 @@
+ #include <assert.h>
+ #include <ctype.h>
+ #include <errno.h>
++#include <dlfcn.h>
+ #include <fcntl.h>
+ #ifdef HAVE_LWP_H
+ #include <lwp.h>
+@@ -1563,7 +1564,8 @@ static void init_wineserver_port(void)
+ 
+         if (!env || !(wineserver_port = strtoul( env, NULL, 10 )))
+             fatal_error( "in-process server: WINESERVERMACHPORT is not set\n" );
+-        unsetenv( "WINESERVERMACHPORT" );
++        /* MP prototype: keep it, every Windows process of this unix process needs it
++         * (the environment is shared by all of them) */
+         goto send_ports;
+     }
+ 
+@@ -1729,6 +1731,17 @@ static void init_teb_data( struct thread_data *data )
+ void process_exit_wrapper( int status )
+ {
+     close( fd_socket );
++    if (is_inproc_server())
++    {
++        /* MP prototype: several Windows processes share this unix process. The host
++         * decides whether this was the last one; if not, only this thread ends. */
++        void (*hook)( int ) = dlsym( RTLD_DEFAULT, "winios_mp_process_exit" );
++        if (hook)
++        {
++            hook( status );
++            mp_exit_current_thread( status );
++        }
++    }
+     exit( status );
+ }
+ 
+@@ -1929,6 +1942,7 @@ void server_init_thread( struct thread_data *data )
+ 
+     data->pthread_id = pthread_self();
+     pthread_setspecific( thread_data_key, data );
++    mp_thread_init();
+ 
+     reply_pipe = init_thread_pipe( data );
+     close( reply_pipe );
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index 7d869c9..60aa82d 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -30,6 +30,7 @@
+ #include <errno.h>
+ #include <pthread.h>
+ #include <signal.h>
++#include <dlfcn.h>
+ #include <stdlib.h>
+ #include <stdarg.h>
+ #include <stdio.h>
+@@ -1747,9 +1748,31 @@ void signal_free_thread( TEB *teb )
+ /**********************************************************************
+  *		signal_init_process
+  */
++/* MP prototype: several copies of ntdll.so share the process-wide signal handlers;
++ * the host keeps one handler table per copy and routes by the current thread. */
++static int mp_sigaction( int sig, const struct sigaction *act, struct sigaction *old )
++{
++    int (*hook)( void *, int, const struct sigaction * );
++
++    if (is_inproc_server() && (hook = dlsym( RTLD_DEFAULT, "winios_mp_sigaction" )))
++        return hook( (void *)signal_init_process, sig, act );
++    return sigaction( sig, act, old );
++}
++
++void mp_thread_init(void)
++{
++    void (*hook)( void * );
++
++    if (is_inproc_server() && (hook = dlsym( RTLD_DEFAULT, "winios_mp_thread_init" )))
++        hook( (void *)signal_init_process );
++}
++
+ void signal_init_process( TEB *teb )
+ {
+     struct sigaction sig_act;
++#define sigaction(sig,act,old) mp_sigaction(sig,act,old)
++
++    mp_thread_init();
+ 
+     alloc_syscall_frame( sizeof(struct syscall_frame) );
+     signal_alloc_thread( teb );
+@@ -1786,6 +1809,7 @@ void signal_init_process( TEB *teb )
+     perror("sigaction");
+     exit(1);
+ }
++#undef sigaction
+ 
+ 
+ /***********************************************************************
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index 7a53e9b..3d7e54a 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1541,11 +1541,19 @@ void abort_thread( int status )
+ }
+ 
+ 
++/* MP prototype: end the calling thread after its process was ended (server.c) */
++void mp_exit_current_thread( int status )
++{
++    pthread_exit_wrapper( status );
++}
++
++
+ /***********************************************************************
+  *           abort_process
+  */
+ void abort_process( int status )
+ {
++    if (is_inproc_server()) process_exit_wrapper( get_unix_exit_code( status ));
+     _exit( get_unix_exit_code( status ));
+ }
+ 
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index d45dc17..1b6e3d2 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -252,6 +252,8 @@ extern NTSTATUS load_start_exe( UNICODE_STRING *nt_name );
+ extern ULONG_PTR redirect_arm64ec_rva( void *module, ULONG_PTR rva, const IMAGE_ARM64EC_METADATA *metadata );
+ extern void start_server( BOOL debug );
+ extern BOOL is_inproc_server(void);
++extern DECLSPEC_NORETURN void mp_exit_current_thread( int status );
++extern void mp_thread_init(void);
+ 
+ extern unsigned int server_call_unlocked( void *req_ptr );
+ extern void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 98a3cc6..ee8a5b2 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3994,6 +3994,15 @@ struct thread_data *virtual_alloc_first_thread_data(void)
+ 
+     /* reserve space for shared user data */
+     status = map_view( &view, user_shared_data, page_size, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
++    if (status == STATUS_CONFLICTING_ADDRESSES && is_inproc_server())
++    {
++        /* MP prototype: another Windows process in this unix process mapped the shared
++         * data already; take the range over (it is remapped from the server's section
++         * in virtual_map_user_shared_data, same contents for every process). */
++        WARN( "KUSER_SHARED_DATA already mapped by a sibling process\n" );
++        set_mem_area_state( user_shared_data, granularity_mask + 1, AREA_RESERVED );
++        status = map_view( &view, user_shared_data, page_size, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );
++    }
+     if (status)
+     {
+         ERR( "wine: failed to map the shared user data: %08x\n", status );
+-- 
+2.54.0 (Apple Git-157)
+

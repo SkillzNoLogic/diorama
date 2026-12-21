@@ -1,0 +1,55 @@
+From f8292e06149a53b1d668b539c2938ec282af6ad3 Mon Sep 17 00:00:00 2001
+From: winios <winios@localhost>
+Date: Tue, 22 Dec 2026 01:20:14 +1100
+Subject: [PATCH 5/6] ntdll, win32u: Let unix libraries release per-process
+ state at MP teardown; win32u deletes its pthread key (Mac only).
+
+__wine_mp_teardown calls an optional __wine_unix_lib_mp_teardown export of each unix library
+before closing it. win32u deletes user_thread_info_key: every GUI process would otherwise
+leave one pthread key allocated, and the unix process has only PTHREAD_KEYS_MAX (512).
+---
+ dlls/ntdll/unix/virtual.c | 8 +++++++-
+ dlls/win32u/syscall.c     | 8 ++++++++
+ 2 files changed, 15 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 48cb607..e69fc67 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3575,7 +3575,13 @@ void virtual_mp_teardown( struct mp_teardown_info *info )
+      * copy of ntdll.so and keep it loaded until they are closed */
+     LIST_FOR_EACH_ENTRY_SAFE( builtin, next_builtin, &builtin_modules, struct builtin_module, entry )
+     {
+-        if (builtin->unix_handle && !dlclose( builtin->unix_handle )) info->unix_libs++;
++        if (builtin->unix_handle)
++        {
++            /* optional per-library cleanup of process state kept outside our views */
++            void (*lib_teardown)(void) = dlsym( builtin->unix_handle, "__wine_unix_lib_mp_teardown" );
++            if (lib_teardown) lib_teardown();
++            if (!dlclose( builtin->unix_handle )) info->unix_libs++;
++        }
+         if (builtin->handle) dlclose( builtin->handle );
+         list_remove( &builtin->entry );
+         free( builtin->unix_path );
+diff --git a/dlls/win32u/syscall.c b/dlls/win32u/syscall.c
+index ca1be72..f6c2c22 100644
+--- a/dlls/win32u/syscall.c
++++ b/dlls/win32u/syscall.c
+@@ -187,6 +187,14 @@ NTSTATUS __wine_unix_lib_init(void)
+     return STATUS_SUCCESS;
+ }
+ 
++/* several Windows processes in one unix process: called by ntdll's __wine_mp_teardown
++ * before this copy of win32u.so is closed (the key would stay allocated otherwise, and
++ * there are only PTHREAD_KEYS_MAX of them in the unix process) */
++DECLSPEC_EXPORT void __wine_unix_lib_mp_teardown(void)
++{
++    pthread_key_delete( user_thread_info_key );
++}
++
+ struct user_thread_info *get_user_thread_info(void)
+ {
+     struct user_thread_info *info = pthread_getspecific( user_thread_info_key );
+-- 
+2.54.0 (Apple Git-157)
+

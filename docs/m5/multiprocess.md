@@ -598,3 +598,87 @@ What can be tested where:
   shared 64 GB window.
 - **Extension processes (LiveContainer's LiveProcess trick)** as a spike: real processes with their own
   address space, memory limit and crash isolation; phone only.
+
+---
+
+## MP-0 status (2026-12-22)
+
+Author: MP-0-harness. **Everything here is Mac only** (macOS 27.3, arm64, host Wine build); nothing ran
+on the phone. MP-0 is done; MP-1's Mac part (end a program, tear its slot down, start the next one in
+the same run, no leaks) works; MP-1 on the phone is not started.
+
+**Harness:** `tests/mp0/run.sh` (launcher `tests/mp0/mp0_launch.c`, test programs `tests/mp0/pe/`,
+per-slot malloc zone `tests/mp0/mp_slot_zone.c`). It builds everything it needs (worktree
+`build/mp0-wine-src` from `winios/prefix-host` + the 7 in-process server commits +
+`patches/wine/mp/*.patch`; unix libs in `build/mp0-wine-host`; slots, prefix, logs in `build/mp0-run`),
+prints PASS/FAIL per test and exits non-zero on any failure. Last run: **16 passed, 0 failed** (14 slots;
+about 5 minutes with slot building).
+
+| Test | What it shows |
+|---|---|
+| parent, fault, fault-norouting, gui, reuse, boot | the prototype's proofs (§6), now with PASS/FAIL checks |
+| kill | `TerminateProcess` of a child with 4 threads: SIGQUIT per thread handled by the child's copy, slot unloaded |
+| dirs, dirs-nolock | 6 processes list directories while 6 more start: all 6 × 300 listings right with the host-wide cwd lock; **without it 60 to 90 % of listings returned another process's directory** (control) |
+| burst | 6 children started at once, twice: concurrent init (the old environment race), concurrent teardown, slot reuse |
+| sequence | **MP-1:** 6 top-level programs one after the other in one run (3 × child, 3 × hello), each slot torn down before the next starts |
+| threads | a process that ends with 3 more threads running, 3 times |
+| window | MP-1 with a GUI program, 5 runs; `explorer.exe` (desktop) stays in its own slot |
+| leak / leak-gui | 30 console / 20 GUI start-exit cycles: footprint **1 to 5 KB per cycle** over the second half of the run (first cycles warm up shared caches), VM regions, fds and pthread keys flat |
+| leak-noteardown | reference without teardown: **about 1.4 MB per cycle**, +87 VM regions, +4 fds, +1 pthread key per cycle |
+
+**Fixes from §2.2 / §6 done** (Wine side: `patches/wine/mp/0001-0006`, experimental, not in the app series;
+0001 is the prototype diff unchanged; 0002-0006 add 279 lines to ntdll and win32u):
+- **Server connection as arguments** (0002): new export `__wine_main_inproc(argc, argv, server_fd,
+  mach_port)`; ntdll then reads and writes no `WINESERVER*`/`WINEINPROCSERVER`/`WINELOADERNOEXEC`
+  variables (checked by `parent`; `burst` starts 6 processes at once).
+- **Signal routing per slot** (launcher): as in the prototype, plus: signals on threads of no Windows
+  process are chained to the handler installed before Wine (checked); copies are tracked even with
+  routing off; host threads created from inside a Wine hook (a child's first thread, the reaper) start
+  with an empty signal mask (they inherited Wine's blocked server signals: found by the chaining test).
+- **Own install names + `-headerpad_max_install_names`**: the unix libs are linked with
+  `LDFLAGS=-Wl,-headerpad_max_install_names`; each slot's copies get `@rpath/slot<k>/dlls/<dir>/<lib>.so`
+  (real paths, no same-length name tricks), dependencies renamed to the same slot, one rpath (the slots
+  root). 6.9 MB of unix libs per slot on the Mac.
+- **Teardown** (0003, 0005): `__wine_mp_teardown()` in ntdll, called by the host once every thread
+  of the ended process is gone (the launcher keeps a Mach thread port per thread of each copy and
+  waits until all are terminated): closes the unix libs the process loaded (calling an optional
+  `__wine_unix_lib_mp_teardown` in each; win32u deletes its pthread key), unmaps every view and reserved
+  area except KUSER_SHARED_DATA, frees the view/vprot/area bookkeeping, closes cached handle fds, the
+  server socket and the Mach message port, deletes `thread_data_key`, frees the NLS tables. Then one
+  `dlclose` unloads the whole slot, GUI processes included (§6.6's "STILL LOADED" is gone).
+- **New leak found and fixed** (0004): on macOS (and iOS: same `#ifdef __APPLE__`) every process
+  creates a system thread for the app's main thread (`apple_spawn_main_thread`, run from the main run
+  loop). With several processes the app's main thread would be claimed by each of them in turn; in the
+  launcher (no run loop) the unstarted thread leaked its request pipe, 1 fd per process. Skipped when
+  started through `__wine_main_inproc`.
+- **One unix cwd for all processes** (0006): shown to be a real bug (dirs-nolock). ntdll takes the
+  host's `winios_mp_cwd_lock()` in `NtQueryDirectoryFile` (it `fchdir`s into the directory) and around the
+  config-dir `chdir` at process start.
+- **Per-slot malloc zone** (harness, `mp_slot_zone.c`): each slot's unix libs load `slot<k>/mpzone.dylib`
+  instead of libSystem (it re-exports libSystem and overrides malloc/calloc/realloc/free/strdup/
+  asprintf...); the zone is destroyed when the slot unloads. A GUI process leaves **~3.1 MB** on the
+  unix heap (win32u's window surface and per-process state; a console process ~4 KB of startup
+  strings): without the zone that is +3 MB malloc and +1 VM region per GUI cycle (`MP0_ZONE=0`:
+  leak-gui fails). The launcher copies the argv a parent passes to a child, since the parent's zone
+  can go first.
+
+**Not done / known gaps** (next steps, in order):
+1. MP-1 on the phone (MP-2 integration): `wi_wine.c` slot table, router, spawn/exit hooks and reaper as
+   in `mp0_launch.c`; `stage-wine-runtime.sh` slots with headerpad, per-slot install names and
+   `mpzone.dylib` (re-signed); then "run Notepad++ twice in one app run" with footprint and JIT pool reuse.
+   iOS teardown also needs: `winios.c` code ranges dropped, fault-port thread stopped, JIT blocks returned
+   to `wi_jit` (not unmapped), signed-code remaps (they are views: covered).
+2. Process-wide side effects left: `setlocale` in every process start, KUSER_SHARED_DATA "take-over"
+   remaps the shared page for a moment; ~20 `exit()`/`fatal_error` sites still end the whole app; the
+   cwd lock is a lock (an `openat`/`fdopendir` listing without `fchdir` would remove it).
+3. A process whose threads don't end within 5 s leaves its slot marked broken (no watchdog/kill yet).
+4. System processes (`explorer.exe`, `services.exe`, `winedevice.exe`) never end; the launcher simply
+   exits when its program queue is done. The app needs the permanent system slot 0 (§4.8).
+5. Not tested: x64 (box64ec) processes, a real display driver in several copies, more than 8 slots.
+
+**Ideas for `docs/IDEAS.md`** (proposed; the file was not edited): per-slot malloc zone through a
+libSystem re-export shim (frees everything an ended process left on the unix heap, no Wine changes);
+the `__wine_unix_lib_mp_teardown` convention for unix libraries with process state; the harness as a
+CI gate (`tests/mp0/run.sh` exits non-zero); symbolizing leaks in unloaded copies (`leaks` on a
+get-task-allow-signed launcher + `MP_IMAGES=1` slot addresses); MP-1 alone already lets the app go back
+to the bottle list instead of the end screen and start the next program without a restart.

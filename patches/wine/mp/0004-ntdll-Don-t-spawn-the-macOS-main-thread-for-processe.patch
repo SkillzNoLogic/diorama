@@ -1,0 +1,122 @@
+From f51c3fb11342ff92a3a29547978772aae46cf58e Mon Sep 17 00:00:00 2001
+From: winios <winios@localhost>
+Date: Tue, 22 Dec 2026 01:02:06 +1100
+Subject: [PATCH 4/6] ntdll: Don't spawn the macOS main thread for processes
+ started by an in-process host; free the NLS tables at teardown (Mac only).
+
+The app's main thread belongs to none of the Windows processes of the unix process; the
+unstarted system thread also leaked its request pipe (one fd per process). The NLS tables
+read at startup (~70 KB) are freed in __wine_mp_teardown.
+---
+ dlls/ntdll/unix/env.c          | 29 ++++++++++++++++++++++++++++-
+ dlls/ntdll/unix/loader.c       |  1 +
+ dlls/ntdll/unix/server.c       |  7 ++++++-
+ dlls/ntdll/unix/unix_private.h |  1 +
+ 4 files changed, 36 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+index b5b5a67..484fdf2 100644
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -91,6 +91,8 @@ const WCHAR system_dir[] = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','
+                             's','y','s','t','e','m','3','2','\\',0};
+ 
+ static CPTABLEINFO unix_cp = { CP_UTF8, 4, '?', 0xfffd, '?', '?' };
++static void *unix_cp_data;     /* malloced tables, freed by env_mp_teardown */
++static USHORT *case_table_data;
+ 
+ static char *get_nls_file_path( UINT type, UINT id )
+ {
+@@ -309,7 +311,11 @@ static void init_unix_codepage(void)
+                 void *data;
+ 
+                 snprintf( buffer, sizeof(buffer), "c_%03u.nls", charset_names[pos].cp );
+-                if ((data = read_nls_file( buffer ))) init_codepage_table( data, &unix_cp );
++                if ((data = read_nls_file( buffer )))
++                {
++                    init_codepage_table( data, &unix_cp );
++                    unix_cp_data = data;
++                }
+             }
+             return;
+         }
+@@ -821,6 +827,26 @@ static void init_locale(void)
+ }
+ 
+ 
++/***********************************************************************
++ *              env_mp_teardown
++ *
++ * See virtual_mp_teardown: free the NLS tables read at startup (about 70 KB that would
++ * otherwise stay allocated after the copy is unloaded). Smaller startup strings (paths,
++ * argv, ~4 KB) are still left behind.
++ */
++void env_mp_teardown(void)
++{
++    free( case_table_data );
++    free( unix_cp_data );
++#ifdef __APPLE__
++    free( nfc_table );
++    nfc_table = NULL;
++#endif
++    case_table_data = NULL;
++    unix_cp_data = NULL;
++}
++
++
+ /***********************************************************************
+  *              init_environment
+  */
+@@ -833,6 +859,7 @@ void init_environment(void)
+ 
+     if ((case_table = read_nls_file( "l_intl.nls" )))
+     {
++        case_table_data = case_table;
+         uctable = case_table + 2;
+         lctable = case_table + case_table[1] + 2;
+     }
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 7022672..f64c096 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -2172,6 +2172,7 @@ DECLSPEC_EXPORT int __wine_mp_teardown( char *report, size_t size )
+     if (!is_inproc_server() || !process_ended) return -1;
+     server_mp_teardown( &info );
+     virtual_mp_teardown( &info );
++    env_mp_teardown();
+     if (report)
+         snprintf( report, size, "%u views (%zu KB), %u reserved areas (%zu MB), %u unix libs closed, %u fds closed",
+                   info.views, (size_t)(info.view_bytes >> 10), info.areas, (size_t)(info.area_bytes >> 20),
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index cffb887..ccdec4c 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1971,7 +1971,12 @@ void server_init_process_done(void)
+ 
+ #ifdef __APPLE__
+     init_wineserver_port();
+-    if ((status = apple_spawn_main_thread()))
++    /* With several Windows processes in the unix process (started by the host through
++     * __wine_main_inproc), the app's main thread belongs to none of them: don't make it a
++     * system thread of this process (it would be claimed by every process in turn, and
++     * the unstarted thread's request pipe leaked when no run loop picks it up) */
++    if (inproc_arg_fd != -1) TRACE( "in-process host: not spawning the main thread\n" );
++    else if ((status = apple_spawn_main_thread()))
+         ERR("Failed to spawn main thread, status %x\n", status);
+ #endif
+ 
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 6ff7a99..c749300 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -265,6 +265,7 @@ struct mp_teardown_info
+ };
+ extern void virtual_mp_teardown( struct mp_teardown_info *info );
+ extern void server_mp_teardown( struct mp_teardown_info *info );
++extern void env_mp_teardown(void);
+ extern DECLSPEC_NORETURN void mp_exit_current_thread( int status );
+ extern void mp_thread_init(void);
+ 
+-- 
+2.54.0 (Apple Git-157)
+
