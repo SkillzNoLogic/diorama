@@ -306,11 +306,19 @@ static void test_suspend_context(void)
     CHECK(samples > 0, "no samples");
 }
 
+/* 10. not a check: a CPU-bound x64 loop, to tell the dynarec from the interpreter (BOX64_DYNAREC=0) */
+static void test_spin(void)
+{
+    volatile unsigned long long x = 1;
+    for (int i = 0; i < 50000000; i++) x = x * 6364136223846793005ULL + i;
+    printf("  spin result %llx\n", (unsigned long long)x);
+}
+
 static const struct { const char *name; void (*fn)(void); } tests[] = {
     { "veh_continue", test_veh_continue }, { "guard_page", test_guard_page }, { "cxx", test_cxx },
     { "nested", test_nested }, { "stack_growth", test_stack_growth },
     { "continue_handler", test_continue_handler }, { "system_fonts", test_system_fonts }, { "tcp_owner", test_tcp_owner },
-    { "suspend_context", test_suspend_context },
+    { "suspend_context", test_suspend_context }, { "spin", test_spin },
 };
 
 int main(int argc, char **argv)

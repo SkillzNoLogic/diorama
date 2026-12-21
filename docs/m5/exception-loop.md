@@ -336,3 +336,93 @@ overrides via `OVR=`), waits, then runs `wineserver -k`. Do not log in.
 Note: the first `ninja` in the `el-box64-host` clone (before all paths were rewritten) made cmake
 regenerate `build/ma-box64-host/arm64ec/build.ninja` (new timestamp, same content, still its own
 paths). Nothing else of another agent's directories was written.
+
+## 11. Restarts (round 2), 01:43-02:20
+
+Setup as in section 4a: fonts, the Vulkan override, nsiproxy, box64ec with 0033, `+pid,+seh,+process`,
+200 s per run (fix2 150 s). "Starts" counts `steamwebhelper_real.exe` starts, so restarts = starts − 1.
+Per-process Box64 options: `build/el-steam/webwrap/webwrap-env.c`, installed as `steamwebhelper.exe`
+(the original wrapper is saved as `webwrap/steamwebhelper-orig.exe`). It is the scout's wrapper plus
+`webwrap_env.txt`: `NAME=VALUE` lines, set only in the real web helper's environment.
+
+**Which crash comes first:** every web helper dies of exactly **one** event, and it is always on the
+same thread: the one that creates the browser windows and reads `STEAMDISABLEBACKGROUNDTHROTTLING`.
+In single-process mode that is the renderer main thread, which runs V8 and Blink. No other exception
+comes before it (dynarec runs). The event is one of:
+- a failed `CHECK` (`int3; ud2`) at `libcef+02e28c00`, `+02e2e12f`, `+02ed8af4` or `+06d9efab`. The
+  `02e28c00` check is a `std::map` lookup by address followed by `CHECK(offset < size)`;
+- a V8 heap access through a garbage compressed pointer:
+  - writes at `cage+0x70` and `cage+0x731` (read-only roots space);
+  - reads at `cage+0x1d37f14`;
+  - code at `libcef+032f6544`, `+032f62e1`, `+0334a310`, `+032f6ab8`, `+033e7ad2`;
+  - `r14` = cage base; the values 0x69 and 0x725 are read-only roots where a heap object was expected.
+
+Which one appears varies from run to run. The `CHECK`s and the V8 faults look like two symptoms of
+one heap corruption.
+
+| Run | web helper Box64 options | starts in 200 s | crashes | log |
+|---|---|---|---|---|
+| fix3 | none (dynarec) | 7 | 6 `CHECK` | `logs/fix3.log` |
+| safe1 | `STRONGMEM=1 FASTROUND=0 SAFEFLAGS=2 FASTNAN=0` (env, **all** processes) | 4 | 1 `CHECK`, 2 V8 | `logs/safe1.log` |
+| interp1 | `.box64rc` `[steamwebhelper_real.exe] BOX64_DYNAREC=0` | 3 | 0 `CHECK`, 2 handled faults in JIT code | `logs/interp1.log` |
+| **interp2** | **`BOX64_DYNAREC=0`** (wrapper env) | **1 (no restart)** | **none**; login painted at +58 s | `logs/interp2-excerpt.log` |
+| callret0 | `BOX64_DYNAREC_CALLRET=0` | 7 | 3 `CHECK`, 3 V8 | `logs/callret0.log` |
+| strong3 | `BOX64_DYNAREC_STRONGMEM=3` | 5 | 1 `CHECK`, 1 V8, 2 faults in JIT code | `logs/strong3.log` |
+| **interp3** (repeat of interp2) | `BOX64_DYNAREC=0` (wrapper env) | **3** | 2 unhandled **null reads**: `kernel32+0x551cc`, and `ntdll+0xd2d54` in `RtlTryAcquireSRWLockExclusive` (lock pointer 0); login not painted in 200 s | `logs/interp3-excerpt.log` |
+
+- **`.box64rc` does not work for this:** box64ec reads `%USERPROFILE%\.box64rc`, and the
+  `[steamwebhelper_real.exe]` section is applied (its `BOX64_LOG=1` shows up). But `BOX64_DYNAREC=0`
+  from the rc file has no effect. Checked with `exceptions-x86_64.exe spin` (new, a CPU-bound loop):
+  72 ms with the rc section, 72 ms without, 2.8 s with the environment variable. So interp1 actually
+  ran the dynarec. The per-process wrapper is the working way.
+- **Interpreter for the web helper only: inconclusive.**
+  - interp2: no restart, no crash, login painted at +58 s.
+  - interp3, the same setup: 2 crashes of a **different** kind (null pointers in Wine code: an SRW
+    lock pointer, and `kernel32+0x551cc`).
+
+  So the interpreter does not make the web helper stable. The V8 `CHECK` / garbage-pointer crashes
+  are dynarec-only so far, but both modes corrupt data. The common suspect is something both modes
+  share, not one dynarec translation:
+  - **misaligned `lock` operations crossing 16 bytes**, which Box64 still does not make atomic in
+    either mode (`docs/m5/misaligned-atomics.md` section 5, "Not fixed in Box64"). Chromium and V8
+    use atomics everywhere, and the web helper runs about 70 threads;
+  - box64ec state shared between threads.
+- `CALLRET=0` (7 starts) and `STRONGMEM=3` (5 starts) change nothing: neither the return-address
+  shortcut nor memory ordering explains it.
+- **Many handled faults in `RtlIsEcCode` during `RtlWalkFrameChain`** (interp3: 195, at
+  `ntdll+0xcc86c`, reading `0x201137d6b0000`). Wine's ARM64EC `RtlIsEcCode` indexes the EC bitmap
+  with a garbage frame address without a range check. They are handled (the stack walk guards
+  them), but each one is a full exception round trip. A range check in `RtlIsEcCode` (address
+  < 128 TB) would remove them: a small Wine patch, not done.
+- `CALLRET=0` changes nothing (7 starts).
+- **Thread-start fault at `ntdll+0x682e8`: explained, harmless.** `+0x682e8` is ARM64EC
+  `RtlUserThreadStart`, and the thread's start argument is `ntdll+0x68320` = `DbgUiRemoteBreakin`. It
+  is the break-in thread that `winedbg --auto` creates after an unhandled crash. Counts: run4 3 faults
+  / 3 debugger starts, pid1 1/1, fix1 1/1; after 0033 (no unhandled crashes) 0. The break-in thread
+  itself faults reading 0x41 (a Wine ARM64EC detail of remote break-in threads, not Steam's problem).
+
+Next steps:
+1. Log misaligned `lock` operations crossing 16 bytes in the web helper (a counter in the
+   `MARK3`-style misaligned branches, `docs/m5/misaligned-atomics.md` section 9 idea 1). If there are
+   any, implement the shared crossing-16 CAS from that idea first.
+2. Then bisect the dynarec with options that change translation more than
+   CALLRET/STRONGMEM: `BOX64_DYNAREC_BIGBLOCK=0`, `BOX64_DYNAREC_NATIVEFLAGS=0`,
+   `BOX64_DYNAREC_FORWARD=0`, `BOX64_DYNAREC_X87DOUBLE=1`, `BOX64_DYNAREC_DF=0`.
+3. Then narrow by address: `BOX64_NODYNAREC=<start>-<end>` for V8's builtins (embedded blob in
+   `libcef .text`) versus JIT code (outside modules).
+4. The WiniOS-only fast native-call paths (patches 0011-0014) can't be switched off by an option, so
+   a box64ec build with them disabled (always `arm64_ec_native_exit_direct`) is the other half of the
+   bisection.
+
+State left behind:
+- `el-steam/prefix-ec` has `webwrap-env.exe` installed as `steamwebhelper.exe`, with an empty
+  `webwrap_env.txt` (comment only), so the default is the dynarec;
+- no `.box64rc`;
+- box64ec with 0033 in `system32`.
+
+`tests/pe-exceptions` gained a `spin` test after the first commit: a CPU-bound loop, used to tell
+the interpreter from the dynarec; it is not a check.
+
+The interpreter runs wrote about 1 GB of log each (box64ec output). Only excerpts are kept
+(`logs/interp2-excerpt.log`, `logs/interp3-excerpt.log`: exceptions, process starts, unhandled
+faults). Don't set `BOX64_LOG` for interpreter runs while disk space is low.
