@@ -8,10 +8,12 @@
  * then faulted copying the stack).
  * suspend_state, suspend_set: the registers of a suspended thread survive, and SetThreadContext
  * redirects it (docs/m5/suspend-context.md).
+ * suspend_hang: a suspended thread always delivers its context, whatever it was doing (docs/m5/suspend-hang.md).
  * Usage: exceptions-x86_64.exe [test]   (no argument: all tests; exit code = number of failures).
  * EXC_DELAY=<ms>: wait first, to attach a debugger
  * EXC_ROUNDS=<n>: suspends in suspend_context and suspend_state (default 10000; about 25 ms each on
- * the phone with lldb attached, every suspend is a signal that goes through the debugger) */
+ * the phone with lldb attached, every suspend is a signal that goes through the debugger)
+ * HANG_ROUNDS=<n>, HANG_MODE=<bits>, HANG_WAIT=1: see suspend_hang */
 #include <winsock2.h>
 #include <windows.h>
 #include <iphlpapi.h>
@@ -416,6 +418,162 @@ static void test_suspend_set(void)
 }
 #endif
 
+#if defined(__x86_64__) && !defined(__arm64ec__)
+/* 9d. a suspended thread must always deliver its context, and must not hold a lock that the suspending
+ * thread needs. The target blocks for short times, loads and frees DLLs and runs fresh code (which
+ * box64ec must translate, under its lock); three more threads run fresh code too, so that the lock is
+ * contended; the sampler itself runs fresh code while the target is suspended, as a real one does the
+ * first times. The watchdog (the main thread) reports what every thread was doing when nothing moved
+ * for 10 s and ends the process. HANG_MODE: bits of what the target does (1 waits, 2 DLLs, 4 fresh code,
+ * 8 VirtualAlloc/VirtualProtect, 16 exceptions, 128 file names), 32 no other threads, 64 no fresh code in the
+ * sampler, 256 the sampler looks up a file name while the target is suspended (Windows has no lock there
+ * that a suspended thread can hold; Wine's unix code has some). Default 415: all but 32 and 64.
+ * HANG_WAIT=1: stay in the hang, to look at it with a debugger. */
+static int hang_mode = 415, hang_rounds = 20000;
+static volatile LONG hang_stop, hang_step[5], hang_loops[5], hang_samples;
+enum { S_IDLE, S_WAIT, S_LOAD, S_FREE, S_FRESH, S_VM, S_EXC, S_FILE, S_SUSPEND, S_GET, S_RESUME, S_COUNT };
+static const char *const hang_names[S_COUNT] = { "x64 code", "WaitForSingleObject", "LoadLibrary", "FreeLibrary",
+    "fresh code", "VirtualAlloc", "exception", "NtQueryAttributesFile", "SuspendThread", "GetThreadContext", "ResumeThread" };
+
+/* the system call alone: the Win32 functions take the PEB lock, which a suspended thread can hold on Windows too */
+struct ustr_t { USHORT len, max; const WCHAR *buf; };
+struct objattr_t { ULONG len; HANDLE root; ustr_t *name; ULONG attr; void *sd, *qos; };
+static LONG (WINAPI *query_attributes)(objattr_t *, void *);
+static void look_up_file(void)
+{
+    static const WCHAR path[] = L"\\??\\C:\\windows\\system32\\no such file.txt";
+    ustr_t name = { sizeof(path) - 2, sizeof(path), path };
+    objattr_t attr = { sizeof(attr), NULL, &name, 0x40, NULL, NULL };
+    LONGLONG info[8];
+    query_attributes(&attr, info);
+}
+
+/* new code each time: mov eax,n; add eax,1 ... ; ret, in blocks joined by jumps */
+static int run_fresh(unsigned char *page, unsigned *pos, int n)
+{
+    if (*pos + 256 > 65536) { *pos = 0; }
+    unsigned char *c = page + *pos, *p = c;
+    *p++ = 0xb8; memcpy(p, &n, 4); p += 4;
+    for (int i = 0; i < 12; i++) { *p++ = 0x83; *p++ = 0xc0; *p++ = 0x01; *p++ = 0xeb; *p++ = 0x01; *p++ = 0xcc; }
+    *p++ = 0xc3;
+    *pos += 256;
+    FlushInstructionCache(GetCurrentProcess(), c, 256);
+    return ((int (*)(void))c)();
+}
+static DWORD WINAPI hang_fresh_thread(void *arg)
+{
+    int id = (int)(INT_PTR)arg, n = 0; unsigned pos = 0;
+    unsigned char *page = (unsigned char *)VirtualAlloc(NULL, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    hang_step[id] = S_FRESH;
+    while (!hang_stop)
+    {
+        if (run_fresh(page, &pos, n) != n + 12) { InterlockedIncrement((LONG *)&failures); break; }
+        n++; hang_loops[id]++;
+        if (!(n % 64)) Sleep(1);
+    }
+    hang_step[id] = S_IDLE;
+    return 0;
+}
+static DWORD WINAPI hang_target(void *arg)
+{
+    static const WCHAR *const dlls[] = { L"version.dll", L"dbghelp.dll", L"winmm.dll", L"dnsapi.dll" };
+    HANDLE ev = CreateEventW(NULL, FALSE, FALSE, NULL);
+    unsigned char *page = (unsigned char *)VirtualAlloc(NULL, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    unsigned pos = 0;
+    volatile unsigned long x = 0;
+    for (int n = 0; !hang_stop; n++)
+    {
+        hang_step[0] = S_IDLE;
+        for (int i = 0; i < 500; i++) x += i;
+        if (hang_mode & 1)
+        {
+            hang_step[0] = S_WAIT;
+            for (int i = 0; i < 20; i++) { SetEvent(ev); WaitForSingleObject(ev, INFINITE); }
+            WaitForSingleObject(ev, n & 1);
+        }
+        if ((hang_mode & 2) && !(n % 4))
+        {
+            hang_step[0] = S_LOAD; HMODULE m = LoadLibraryW(dlls[n / 4 % 4]);
+            hang_step[0] = S_FREE; if (m) FreeLibrary(m);
+        }
+        if (hang_mode & 4)
+        {
+            hang_step[0] = S_FRESH;
+            for (int i = 0; i < 8; i++)
+                if (run_fresh(page, &pos, n) != n + 12) InterlockedIncrement((LONG *)&failures);
+        }
+        if (hang_mode & 8)
+        {
+            DWORD old;
+            hang_step[0] = S_VM;
+            void *p = VirtualAlloc(NULL, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_READWRITE);
+            VirtualProtect(p, 4096, PAGE_READONLY, &old); VirtualFree(p, 0, MEM_RELEASE);
+        }
+        if (hang_mode & 16) { hang_step[0] = S_EXC; if (fault_read() != 42) InterlockedIncrement((LONG *)&failures); }
+        if (hang_mode & 128) { hang_step[0] = S_FILE; for (int i = 0; i < 30; i++) look_up_file(); }
+        hang_loops[0]++;
+    }
+    CloseHandle(ev);
+    return 0;
+}
+static DWORD WINAPI hang_sampler(void *arg)
+{
+    HANDLE t = arg;
+    unsigned char *page = (unsigned char *)VirtualAlloc(NULL, 65536, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+    unsigned pos = 0;
+    for (int i = 0; i < hang_rounds && !hang_stop; i++)
+    {
+        CONTEXT ctx = {}; ctx.ContextFlags = CONTEXT_FULL;
+        hang_step[4] = S_SUSPEND; SuspendThread(t);
+        hang_step[4] = S_GET; if (!GetThreadContext(t, &ctx)) InterlockedIncrement((LONG *)&failures);
+        if (!(hang_mode & 64)) { hang_step[4] = S_FRESH; run_fresh(page, &pos, i); }
+        if (hang_mode & 256) { hang_step[4] = S_FILE; look_up_file(); }
+        hang_step[4] = S_RESUME; ResumeThread(t);
+        hang_step[4] = S_IDLE; hang_samples = i + 1;
+        if (!(i % 4)) Sleep(1);                              /* and 0 to about 200 us, so that the target gets on */
+        else { LARGE_INTEGER a, b, f; QueryPerformanceFrequency(&f); QueryPerformanceCounter(&a); LONGLONG d = f.QuadPart * ((i * 37) % 200) / 1000000;
+               do QueryPerformanceCounter(&b); while (b.QuadPart - a.QuadPart < d); }
+    }
+    return 0;
+}
+static void hang_report(int hung)
+{
+    char buf[512]; DWORD n; int len = 0;
+    len = snprintf(buf, sizeof(buf), "  %s after %ld samples: sampler in %s, target in %s (%ld loops), other threads %ld %ld %ld loops\n",
+                   hung ? "HANG" : "start", hang_samples, hang_names[hang_step[4]], hang_names[hang_step[0]],
+                   hang_loops[0], hang_loops[1], hang_loops[2], hang_loops[3]);
+    WriteFile(GetStdHandle(STD_OUTPUT_HANDLE), buf, len, &n, NULL);
+}
+static void test_suspend_hang(void)
+{
+    if (getenv("HANG_MODE")) hang_mode = atoi(getenv("HANG_MODE"));
+    if (getenv("HANG_ROUNDS")) hang_rounds = atoi(getenv("HANG_ROUNDS"));
+    int stay = getenv("HANG_WAIT") != NULL;
+    query_attributes = (LONG (WINAPI *)(objattr_t *, void *))GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryAttributesFile");
+    void *veh = AddVectoredExceptionHandler(1, veh_skip);
+    HANDLE o[3] = {}, t, s;
+    hang_report(0);                                         /* translated now, not when the lock is stuck */
+    t = CreateThread(NULL, 0, hang_target, NULL, 0, NULL);
+    for (int i = 0; i < 3 && !(hang_mode & 32); i++) o[i] = CreateThread(NULL, 0, hang_fresh_thread, (void *)(INT_PTR)(i + 1), 0, NULL);
+    s = CreateThread(NULL, 0, hang_sampler, t, 0, NULL);
+    LONG last = -1; int still = 0;
+    while (WaitForSingleObject(s, 1000) == WAIT_TIMEOUT)
+    {
+        still = hang_samples == last ? still + 1 : 0;
+        last = hang_samples;
+        if (still < 10) continue;
+        hang_report(1);
+        if (stay) Sleep(INFINITE);
+        TerminateProcess(GetCurrentProcess(), 99);
+    }
+    hang_stop = 1;
+    CHECK(!WaitForSingleObject(t, 10000), "the target did not end (in %s)", hang_names[hang_step[0]]);
+    for (int i = 0; i < 3; i++) if (o[i]) CHECK(!WaitForSingleObject(o[i], 10000), "thread %d did not end", i + 1);
+    RemoveVectoredExceptionHandler(veh);
+    printf("  %ld samples, %ld target loops, no hang\n", hang_samples, hang_loops[0]);
+}
+#endif
+
 /* 10. not a check: a CPU-bound x64 loop, to tell the dynarec from the interpreter (BOX64_DYNAREC=0) */
 static void test_spin(void)
 {
@@ -430,7 +588,7 @@ static const struct { const char *name; void (*fn)(void); } tests[] = {
     { "continue_handler", test_continue_handler }, { "system_fonts", test_system_fonts }, { "tcp_owner", test_tcp_owner },
     { "suspend_context", test_suspend_context }, { "suspend_state", test_suspend_state },
 #if defined(__x86_64__) && !defined(__arm64ec__)
-    { "suspend_set", test_suspend_set },
+    { "suspend_set", test_suspend_set }, { "suspend_hang", test_suspend_hang },
 #endif
     { "spin", test_spin },
 };

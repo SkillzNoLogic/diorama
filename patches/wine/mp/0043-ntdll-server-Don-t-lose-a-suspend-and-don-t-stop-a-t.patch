@@ -1,0 +1,538 @@
+From 40208ee27ba70daef192dcb630f3ebb6cd142d63 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 18:58:04 +1100
+Subject: [PATCH] ntdll, server: Don't lose a suspend, and don't stop a thread
+ that holds a unix lock
+
+A suspended thread could fail to deliver its context forever:
+
+- With a debugger attached the kernel keeps the signal that it shows to the
+  debugger in one place per process. If two threads get a signal at once, one
+  signal is lost or goes to the other thread. The server now sends SIGUSR1
+  again until the thread has reacted, and wakes the thread if it sleeps in a
+  server wait. SIGUSR2 is raised until it arrives, and ignored if it wasn't
+  raised by that thread. A SIGSEGV, SIGBUS or SIGILL whose last exception was
+  a system call is ignored: the thread that faulted faults again.
+- usr1_handler stopped a thread at any point of unix code, also while it held
+  a lock of ours, malloc's or dyld's. If the thread that suspended it needs
+  that lock before ResumeThread, both hang. The suspend is now put off to the
+  end of the system call, as on Windows. Waits without a lock still stop at
+  once, and so does a thread that is still inside at the third signal.
+
+Also don't take the cookie of an earlier suspend for the current one.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/server.c       |   7 ++
+ dlls/ntdll/unix/signal_arm64.c | 179 +++++++++++++++++++++++++++++++--
+ dlls/ntdll/unix/sync.c         |  12 ++-
+ dlls/ntdll/unix/unix_private.h |  10 ++
+ server/thread.c                |  57 +++++++++--
+ server/thread.h                |   2 +
+ 6 files changed, 249 insertions(+), 18 deletions(-)
+
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index ad8d099..f2ffe6f 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -360,6 +360,11 @@ static int wait_select_reply( int wait_fd[2], void *cookie )
+         if (ret == sizeof(reply))
+         {
+             if (!reply.cookie) abort_thread( reply.signaled );  /* thread got killed */
++            if (reply.cookie == WAKE_UP_RAISE_SIGNAL)
++            {
++                raise( SIGUSR1 );  /* the one from the server didn't arrive */
++                continue;
++            }
+             if (wine_server_get_ptr(reply.cookie) == cookie) return reply.signaled;
+             /* we stole another reply, wait for the real one */
+             signaled = wait_select_reply( wait_fd, cookie );
+@@ -776,7 +781,9 @@ unsigned int server_select( const union select_op *select_op, data_size_t size,
+         pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+         if (signaled) break;
+ 
++        enter_blocking_wait();
+         ret = wait_select_reply( data->wait_fd, &cookie );
++        leave_blocking_wait();
+     }
+     while (ret == STATUS_USER_APC || ret == STATUS_KERNEL_APC);
+ 
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index a881c0f..abddff8 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -78,7 +78,10 @@ WINE_DEFAULT_DEBUG_CHANNEL(seh);
+ 
+ struct arm64_thread_data
+ {
+-    BOOL suspend_pending;
++    BOOL suspend_pending;   /* cooperative suspend: waiting for the doorbell to be seen */
++    LONG suspend_deferred;  /* signals since a suspend was put off to the end of the system call */
++    LONG return_pending;    /* SIGUSR2 raised to leave the system call */
++    LONG blocking_wait;     /* in a wait where no unix lock is held, the thread can stop right there */
+ };
+ 
+ C_ASSERT( sizeof(struct arm64_thread_data) <= sizeof(((struct teb_data *)0)->cpu_data) );
+@@ -195,6 +198,7 @@ C_ASSERT( offsetof(struct callback_stack_layout, sp) == 0x20 );
+ C_ASSERT( sizeof(struct callback_stack_layout) == 0x30 );
+ 
+ #define RESTORE_FLAGS_EMULATION  0x00010000
++#define RESTORE_FLAGS_SUSPEND    0x00020000
+ 
+ struct syscall_frame
+ {
+@@ -482,6 +486,7 @@ NTSTATUS signal_set_full_context( CONTEXT *context )
+         pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
+         *cpu_area->SuspendDoorbell = 0;
+         arm64_data->suspend_pending = FALSE;
++        arm64_data->suspend_deferred = 0;
+         wait_suspend( context );
+         status = NtSetContextThread( GetCurrentThread(), context );
+         pthread_sigmask( SIG_SETMASK, &old_set, NULL );
+@@ -1202,6 +1207,7 @@ NTSTATUS KeUserModeCallback( ULONG id, const void *args, ULONG len, void **ret_p
+ 
+     if ((char *)get_kernel_stack( data ) + min_kernel_stack > (char *)&frame) return STATUS_STACK_OVERFLOW;
+ 
++    check_deferred_suspend();
+     stack->args = stack->args_data;
+     stack->len  = len;
+     stack->id   = id;
+@@ -1292,6 +1298,23 @@ static BOOL handle_syscall_fault( struct thread_data *data, ucontext_t *context,
+ 
+ 
+ 
++/**********************************************************************
++ *		is_misdelivered_signal
++ *
++ * With a debugger attached macOS and iOS keep the signal that they show to it in one place for the
++ * whole process. If two threads get a signal at once, one of them can get the other's: a SIGBUS
++ * comes to a thread that made a system call. The one that faulted just faults again.
++ */
++static BOOL is_misdelivered_signal( ucontext_t *sigcontext )
++{
++#ifdef __APPLE__
++    return ESR_ELx_EC( sigcontext->uc_mcontext->__es.__esr ) == 0x15;  /* svc */
++#else
++    return FALSE;
++#endif
++}
++
++
+ /**********************************************************************
+  *		segv_handler
+  *
+@@ -1305,6 +1328,12 @@ static void segv_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+     EXCEPTION_RECORD rec = { .ExceptionAddress = (void *)PC_sig(sigcontext) };
+     DWORD64 esr = get_fault_esr( sigcontext );
+ 
++    if (is_misdelivered_signal( sigcontext ))
++    {
++        leave_handler( data, sigcontext );
++        return;
++    }
++
+     switch (ESR_ELx_EC(esr))
+     {
+     case ESR_ELx_EC_IABT_LOW:
+@@ -1379,6 +1408,12 @@ static void ill_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+     EXCEPTION_RECORD rec = { .ExceptionCode = EXCEPTION_ILLEGAL_INSTRUCTION,
+                              .ExceptionAddress = (void *)PC_sig(sigcontext) };
+ 
++    if (is_misdelivered_signal( sigcontext ))
++    {
++        leave_handler( data, sigcontext );
++        return;
++    }
++
+     if (!(PSTATE_sig( sigcontext ) & 0x10) && /* AArch64 (not WoW) */
+         !(PC_sig( sigcontext ) & 3))
+     {
+@@ -1607,6 +1642,106 @@ static void save_syscall_entry_frame( ucontext_t *sigcontext )
+ }
+ 
+ 
++/**********************************************************************
++ *		suspend_in_syscall
++ *
++ * Wait until the thread is resumed, with the context that it had when it entered the system call.
++ * Signals are blocked.
++ */
++static void suspend_in_syscall( struct thread_data *data )
++{
++    CONTEXT context;
++
++    arm64_thread_data( data )->suspend_deferred = 0;
++    context.ContextFlags = CONTEXT_FULL | CONTEXT_ARM64_X18 | CONTEXT_EXCEPTION_REQUEST;
++    NtGetContextThread( GetCurrentThread(), &context );
++    wait_suspend( &context );
++    NtSetContextThread( GetCurrentThread(), &context );
++}
++
++
++/**********************************************************************
++ *		in_simulation
++ *
++ * Check if the thread has to be suspended through the doorbell of the emulator.
++ */
++static BOOL in_simulation( struct thread_data *data )
++{
++    CHPE_V2_CPU_AREA_INFO *chpe = data->teb->ChpeV2CpuAreaInfo;
++
++    return chpe && chpe->SuspendDoorbell && (chpe->InSimulation || chpe->InSyscallCallback);
++}
++
++
++/**********************************************************************
++ *		check_deferred_suspend
++ *
++ * Do a suspend that usr1_handler put off. Called where the thread holds no unix lock.
++ */
++void check_deferred_suspend(void)
++{
++    struct thread_data *data = get_thread_data();
++    sigset_t old_set;
++
++    if (!data->teb || !arm64_thread_data( data )->suspend_deferred) return;
++    pthread_sigmask( SIG_BLOCK, &server_block_set, &old_set );
++    if (!arm64_thread_data( data )->suspend_deferred) /* nothing */;
++    else if (!in_simulation( data )) suspend_in_syscall( data );
++    else
++    {
++        /* it went on into the emulator, which can hold a lock of its own here */
++        arm64_thread_data( data )->suspend_deferred = 0;
++        arm64_thread_data( data )->suspend_pending = TRUE;
++        *data->teb->ChpeV2CpuAreaInfo->SuspendDoorbell = -1;
++    }
++    pthread_sigmask( SIG_SETMASK, &old_set, NULL );
++}
++
++
++/**********************************************************************
++ *		enter_blocking_wait
++ *
++ * Until leave_blocking_wait() the thread only waits, without a unix lock.
++ */
++void enter_blocking_wait(void)
++{
++    struct thread_data *data = get_thread_data();
++
++    if (!data->teb) return;
++    arm64_thread_data( data )->blocking_wait++;
++    __asm__ volatile( "" ::: "memory" );  /* a signal from here on stops the thread at once */
++    check_deferred_suspend();
++}
++
++
++/**********************************************************************
++ *		leave_blocking_wait
++ */
++void leave_blocking_wait(void)
++{
++    struct thread_data *data = get_thread_data();
++
++    if (data->teb) arm64_thread_data( data )->blocking_wait--;
++}
++
++
++/**********************************************************************
++ *		can_stop_in_syscall
++ *
++ * A thread that is stopped in the middle of unix code can hold a lock of malloc, dyld or our own that
++ * the thread which wants its context needs next. On Windows a thread in the kernel doesn't stop before
++ * it leaves it. If the server signals again and again the thread is blocked somewhere, stop it then.
++ */
++static BOOL can_stop_in_syscall( struct thread_data *data, ULONG_PTR pc )
++{
++    extern const ULONG_PTR __wine_unix_call_dispatcher_user_stack;
++
++    if (arm64_thread_data( data )->blocking_wait) return TRUE;
++    if (pc >= (ULONG_PTR)__wine_syscall_dispatcher && pc <= __wine_unix_call_dispatcher_user_stack) return TRUE;
++    return arm64_thread_data( data )->suspend_deferred >= 2;
++}
++
++
+ /**********************************************************************
+  *		usr1_handler
+  *
+@@ -1667,13 +1802,17 @@ static void usr1_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+     }
+     else if (is_inside_syscall( data, SP_sig(sigcontext) ))
+     {
+-        context.ContextFlags = CONTEXT_FULL | CONTEXT_ARM64_X18 | CONTEXT_EXCEPTION_REQUEST;
+-        NtGetContextThread( GetCurrentThread(), &context );
+-        wait_suspend( &context );
+-        NtSetContextThread( GetCurrentThread(), &context );
++        if (can_stop_in_syscall( data, PC_sig(sigcontext) )) suspend_in_syscall( data );
++        else if (server_select( NULL, 0, SELECT_INTERRUPTIBLE | SELECT_COOPERATIVE_SUSPEND,
++                                0, NULL, NULL ) == STATUS_THREAD_WAS_SUSPENDED)
++        {
++            arm64_thread_data( data )->suspend_deferred++;
++            get_syscall_frame( data )->restore_flags |= RESTORE_FLAGS_SUSPEND;
++        }
+     }
+     else
+     {
++        arm64_thread_data( data )->suspend_deferred = 0;
+         save_context( &context, sigcontext );
+         context.ContextFlags |= CONTEXT_EXCEPTION_REPORTING;
+         wait_suspend( &context );
+@@ -1697,12 +1836,13 @@ static void usr2_handler( int signal, siginfo_t *siginfo, void *_sigcontext )
+     DWORD i;
+ 
+     if (!is_inside_syscall( data, SP_sig(sigcontext) ) ||
+-        !frame)
++        !frame || !arm64_thread_data( data )->return_pending)  /* a debugger can also deliver one late */
+     {
+         leave_handler( data, sigcontext );
+         return;
+     }
+ 
++    arm64_thread_data( data )->return_pending = 0;
+     if (is_emulated_code( frame->pc ))
+     {
+         CONTEXT *user_context = (CONTEXT *)((frame->sp - sizeof(CONTEXT)) & ~15);
+@@ -1843,7 +1983,25 @@ void syscall_dispatcher_return_slowpath(void)
+ #ifdef USE_CUSTOM_X18_ABI
+     os_set_custom_x18_abi_enabled( false );
+ #endif
+-    raise( SIGUSR2 );
++    /* the handler doesn't return here, but a debugger can lose the signal */
++    arm64_thread_data( get_thread_data() )->return_pending = 1;
++    for (;;) raise( SIGUSR2 );
++}
++
++/***********************************************************************
++ *           syscall_dispatcher_return_suspend
++ *
++ * A signal asked the thread to stop while it was in unix code.
++ */
++void syscall_dispatcher_return_suspend(void)
++{
++    struct thread_data *data = get_thread_data();
++
++    InterlockedAnd( (LONG *)&get_syscall_frame( data )->restore_flags, ~RESTORE_FLAGS_SUSPEND );
++#ifdef USE_CUSTOM_X18_ABI
++    os_set_custom_x18_abi_enabled( false );
++#endif
++    check_deferred_suspend();
+ }
+ 
+ /***********************************************************************
+@@ -2065,7 +2223,12 @@ __ASM_GLOBAL_FUNC( __wine_syscall_dispatcher,
+                    "mov x0, x21\n\t"
+ #endif
+                    "ldr w16, [sp, #0x10c]\n\t"  /* frame->restore_flags */
+-                   "tbz x16, #16, 1f\n\t"       /* RESTORE_FLAGS_EMULATION */
++                   "tbz x16, #17, 1f\n\t"       /* RESTORE_FLAGS_SUSPEND */
++                   "mov x21, x0\n\t"
++                   "bl " __ASM_NAME("syscall_dispatcher_return_suspend") "\n\t"
++                   "mov x0, x21\n\t"
++                   "b " __ASM_LOCAL_LABEL("__wine_syscall_dispatcher_return") "\n"
++                   "1:\ttbz x16, #16, 1f\n\t"   /* RESTORE_FLAGS_EMULATION */
+                    "bl " __ASM_NAME("syscall_dispatcher_return_slowpath") "\n"
+                    "1:\ttbz x16, #1, 2f\n"      /* CONTEXT_INTEGER */
+                    "ldp x12, x13, [sp, #0x80]\n\t" /* frame->x[16..17] */
+diff --git a/dlls/ntdll/unix/sync.c b/dlls/ntdll/unix/sync.c
+index 269990c..ddecae9 100644
+--- a/dlls/ntdll/unix/sync.c
++++ b/dlls/ntdll/unix/sync.c
+@@ -2438,6 +2438,7 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
+ 
+     if (!timeout || timeout->QuadPart == TIMEOUT_INFINITE)  /* sleep forever */
+     {
++        enter_blocking_wait();
+         for (;;) select( 0, NULL, NULL, NULL, NULL );
+     }
+     else if (!timeout->QuadPart)
+@@ -2451,8 +2452,10 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
+ 
+         ts.tv_sec  = diff / TICKSPERSEC;
+         ts.tv_nsec = (diff % TICKSPERSEC) * 100;
++        enter_blocking_wait();
+         while (nanosleep( &ts, &rem ) == -1 && errno == EINTR)
+             ts = rem;
++        leave_blocking_wait();
+     }
+     else
+     {
+@@ -2462,12 +2465,17 @@ NTSTATUS WINAPI NtDelayExecution( BOOLEAN alertable, const LARGE_INTEGER *timeou
+         for (;;)
+         {
+             struct timespec ts;
++            int ret;
++
+             NtQuerySystemTime( &now );
+             diff = when - now.QuadPart;
+             if (diff <= 0) break;
+             ts.tv_sec  = diff / TICKSPERSEC;
+             ts.tv_nsec = (diff % TICKSPERSEC) * 100;
+-            if (nanosleep( &ts, NULL ) != -1 || errno != EINTR) break;
++            enter_blocking_wait();
++            ret = nanosleep( &ts, NULL );
++            leave_blocking_wait();
++            if (ret != -1 || errno != EINTR) break;
+         }
+     }
+     return STATUS_SUCCESS;
+@@ -3614,6 +3622,7 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
+ 
+         while (!InterlockedExchange( futex, 0 ))
+         {
++            enter_blocking_wait();
+             if (timeout)
+             {
+                 LONGLONG timeleft = update_timeout( end );
+@@ -3625,6 +3634,7 @@ NTSTATUS WINAPI NtWaitForAlertByThreadId( const void *address, const LARGE_INTEG
+             }
+             else
+                 ret = futex_wait( futex, 0, NULL );
++            leave_blocking_wait();
+ 
+             if (ret == -1 && errno == ETIMEDOUT) return STATUS_TIMEOUT;
+         }
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index ed32a31..7929ecf 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -319,6 +319,16 @@ extern NTSTATUS init_thread_stack( TEB *teb, ULONG_PTR limit, SIZE_T reserve_siz
+ extern void DECLSPEC_NORETURN abort_thread( int status );
+ extern void DECLSPEC_NORETURN abort_process( int status );
+ extern void DECLSPEC_NORETURN exit_process( int status );
++#define WAKE_UP_RAISE_SIGNAL (~(client_ptr_t)0)  /* wake up cookie, also in server/thread.c */
++
++#ifdef __aarch64__
++extern void check_deferred_suspend(void);
++extern void enter_blocking_wait(void);
++extern void leave_blocking_wait(void);
++#else
++static inline void enter_blocking_wait(void) {}
++static inline void leave_blocking_wait(void) {}
++#endif
+ extern void wait_suspend( CONTEXT *context );
+ extern NTSTATUS send_debug_event( struct thread_data *data, EXCEPTION_RECORD *rec,
+                                   CONTEXT *context, BOOL first_chance );
+diff --git a/server/thread.c b/server/thread.c
+index e801066..1e9e971 100644
+--- a/server/thread.c
++++ b/server/thread.c
+@@ -345,6 +345,9 @@ static inline void init_thread_structure( struct thread *thread )
+     thread->unix_pid        = -1;  /* not known yet */
+     thread->unix_tid        = -1;  /* not known yet */
+     thread->context         = NULL;
++    thread->suspend_cookie  = 0;
++    thread->signal_timer    = NULL;
++    thread->signal_delay    = 0;
+     thread->teb             = 0;
+     thread->entry_point     = 0;
+     thread->system_regs     = 0;
+@@ -556,6 +559,8 @@ static void cleanup_thread( struct thread *thread )
+     int i;
+ 
+     cleanup_thread_completion( thread );
++    if (thread->signal_timer) remove_timeout_user( thread->signal_timer );
++    thread->signal_timer = NULL;
+     if (thread->context)
+     {
+         thread->context->status = STATUS_ACCESS_DENIED;
+@@ -912,13 +917,53 @@ static void set_thread_info( struct thread *thread,
+     }
+ }
+ 
++/* check if thread is currently waiting for a (system) apc */
++static inline int is_in_apc_wait( struct thread *thread )
++{
++    return (is_thread_suspended( thread ) || (thread->wait && (thread->wait->flags & SELECT_INTERRUPTIBLE)));
++}
++
++/* the thread has not reacted to SIGUSR1: a debugger can lose a signal, and a client that is inside
++ * unix code puts the suspension off until a signal comes again */
++#define WAKE_UP_RAISE_SIGNAL (~(client_ptr_t)0)  /* wake up cookie, also in ntdll's unix_private.h */
++
++static void signal_thread_timeout( void *arg )
++{
++    struct thread *thread = arg;
++
++    thread->signal_timer = NULL;
++    if (thread->state == TERMINATED) return;
++    if (!(thread->context && thread->context->status == STATUS_PENDING) &&
++        (list_empty( &thread->system_apc ) || is_in_apc_wait( thread ))) return;
++    if (!send_thread_signal( thread, SIGUSR1 )) return;
++    if (thread->wait && thread->wait->cookie)
++    {
++        /* most signals get lost while the thread sleeps: wake it up, it then raises the signal itself */
++        struct wake_up_reply reply = { .cookie = WAKE_UP_RAISE_SIGNAL };
++        write( get_unix_fd( thread->wait_fd ), &reply, sizeof(reply) );
++    }
++    thread->signal_delay = min( thread->signal_delay * 2, TICKS_PER_SEC / 5 );
++    thread->signal_timer = add_timeout_user( -thread->signal_delay, signal_thread_timeout, thread );
++}
++
++/* send SIGUSR1 to a thread, and again until it reacts */
++static int signal_thread( struct thread *thread )
++{
++    if (!send_thread_signal( thread, SIGUSR1 )) return 0;
++    if (thread->signal_timer) remove_timeout_user( thread->signal_timer );
++    thread->signal_delay = TICKS_PER_SEC / 20;
++    thread->signal_timer = add_timeout_user( -thread->signal_delay, signal_thread_timeout, thread );
++    return 1;
++}
++
+ /* stop a thread (at the Unix level) */
+ void stop_thread( struct thread *thread )
+ {
+     if (thread->context) return;  /* already suspended, no need for a signal */
+     if (!(thread->context = create_thread_context( thread ))) return;
++    thread->suspend_cookie = 0;  /* the cookie of an earlier suspend can be the address of a normal wait now */
+     /* can't stop a thread while initialisation is in progress */
+-    if (is_process_init_done(thread->process)) send_thread_signal( thread, SIGUSR1 );
++    if (is_process_init_done(thread->process)) signal_thread( thread );
+ }
+ 
+ /* suspend a thread */
+@@ -1385,12 +1430,6 @@ static inline struct list *get_apc_queue( struct thread *thread, enum apc_type t
+     }
+ }
+ 
+-/* check if thread is currently waiting for a (system) apc */
+-static inline int is_in_apc_wait( struct thread *thread )
+-{
+-    return (is_thread_suspended( thread ) || (thread->wait && (thread->wait->flags & SELECT_INTERRUPTIBLE)));
+-}
+-
+ /* queue an existing APC to a given thread */
+ static int queue_apc( struct process *process, struct thread *thread, struct thread_apc *apc )
+ {
+@@ -1418,7 +1457,7 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
+             /* then use the first one that accepts a signal */
+             LIST_FOR_EACH_ENTRY( candidate, &process->thread_list, struct thread, proc_entry )
+             {
+-                if (send_thread_signal( candidate, SIGUSR1 ))
++                if (signal_thread( candidate ))
+                 {
+                     thread = candidate;
+                     break;
+@@ -1435,7 +1474,7 @@ static int queue_apc( struct process *process, struct thread *thread, struct thr
+         /* send signal for system APCs if needed */
+         if (queue == &thread->system_apc && list_empty( queue ) && !is_in_apc_wait( thread ))
+         {
+-            if (!send_thread_signal( thread, SIGUSR1 )) return 0;
++            if (!signal_thread( thread )) return 0;
+         }
+         /* cancel a possible previous APC with the same owner */
+         if (apc->owner) thread_cancel_apc( thread, apc->owner, apc->call.type );
+diff --git a/server/thread.h b/server/thread.h
+index 83e9390..433e026 100644
+--- a/server/thread.h
++++ b/server/thread.h
+@@ -91,6 +91,8 @@ struct thread
+     int                    unix_tid;      /* Unix tid of client */
+     struct context        *context;       /* current context */
+     client_ptr_t           suspend_cookie;/* wait cookie of suspending select */
++    struct timeout_user   *signal_timer;  /* timer to send SIGUSR1 again */
++    timeout_t              signal_delay;  /* current delay of that timer */
+     client_ptr_t           teb;           /* TEB address (in client address space) */
+     client_ptr_t           entry_point;   /* entry point (in client address space) */
+     affinity_t             affinity;      /* affinity mask */
+-- 
+2.54.0 (Apple Git-157)
+

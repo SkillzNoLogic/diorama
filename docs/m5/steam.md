@@ -247,3 +247,18 @@ the real Steam client** (`steam.exe -noverifyfiles -applaunch 1647160`), with th
 Open: the **Play button** in Steam's window starts nothing (no launch request in Steam's log); Steam's window is drawn over the game's
 edges; `SteamService.exe` can't start (fixed address 0x400000); Steam's error reporter starts once at about 73 s, reason unknown;
 starting takes about 90 s.
+
+## 11. No web helper while a game runs, 2026-12-22 night
+
+`steam.exe` starts both the web helper and the games, so Wine's `CreateProcess` in that process does it (`0044`): 5 s after a game
+from `steamapps\common` has started the web helper is ended, and Steam's attempts to start it again fail until the game is over.
+`WINIOS_KEEP_WEBHELPER=1` turns it off.
+
+| Deepest Sword on the phone | Web helper kept | Ended |
+|---|---|---|
+| Memory of the whole app | 2.2 to 2.4 GB | **1.26 GB** |
+| Address space left at the end | 3.6 to 5.8 GB | **34 to 38 GB** |
+
+2 of 2 measured runs, 118 s each; the game went on. **Not tested: whether Steam's window comes back after the game.**
+With this the 12 GB of V8 need no trimming for games: they are gone while a game runs.
+`-silent` in Steam's arguments keeps its window away, so it no longer covers the game.
