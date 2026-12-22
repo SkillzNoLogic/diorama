@@ -1,0 +1,60 @@
+From 19b2b01ebbc30838a5b7a1ff64f9d16bf706f5d3 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 18:39:21 +1100
+Subject: [PATCH 40/42] ntdll: Use Steam's own Vulkan loader only in the web
+ helper
+
+As WINEDLLOVERRIDES it was inherited by the games, whose Direct3D needs ours.
+---
+ dlls/ntdll/unix/loadorder.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/dlls/ntdll/unix/loadorder.c b/dlls/ntdll/unix/loadorder.c
+index f3ffa73..15bf423 100644
+--- a/dlls/ntdll/unix/loadorder.c
++++ b/dlls/ntdll/unix/loadorder.c
+@@ -75,6 +75,9 @@ static HANDLE std_key;
+ static HANDLE app_key;
+ static BOOL init_done;
+ static BOOL main_exe_loaded;
++#ifdef __WINIOS__
++static BOOL is_steam_webhelper;  /* brings its own Vulkan loader for SwiftShader, ours has no such device */
++#endif
+ 
+ /***************************************************************************
+  *	get_version_entry
+@@ -384,6 +387,11 @@ static enum loadorder get_registry_value( HANDLE hkey, WCHAR *module )
+ }
+ 
+ 
++#ifdef __WINIOS__
++static const WCHAR vulkan1W[] = {'v','u','l','k','a','n','-','1',0};
++static const WCHAR webhelperW[] = {'s','t','e','a','m','w','e','b','h','e','l','p','e','r','.','e','x','e',0};
++#endif
++
+ /***************************************************************************
+  *	get_load_order_value
+  *
+@@ -414,6 +422,9 @@ static enum loadorder get_load_order_value( HANDLE std_key, HANDLE app_key, WCHA
+         return ret;
+     }
+ 
++#ifdef __WINIOS__
++    if (is_steam_webhelper && !wcsicmp( module, vulkan1W )) return LO_NATIVE;
++#endif
+     return ret;
+ }
+ 
+@@ -485,6 +496,9 @@ void set_load_order_app_name( const WCHAR *app_name )
+     if ((p = wcsrchr( app_name, '\\' ))) app_name = p + 1;
+     app_key = open_app_key( app_name );
+     main_exe_loaded = TRUE;
++#ifdef __WINIOS__
++    is_steam_webhelper = !wcsicmp( app_name, webhelperW );
++#endif
+ }
+ 
+ 
+-- 
+2.54.0 (Apple Git-157)
+

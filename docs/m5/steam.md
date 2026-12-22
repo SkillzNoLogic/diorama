@@ -222,3 +222,28 @@ What was in the way, in this order:
 Still wrong, harmless so far: no route table and DNS settings in `nsiproxy` on iOS (`GetAdaptersAddresses failed`,
 a log line at every poll), `cryptowinrt.dll` missing, `gldriverquery` and `vulkandriverquery` not in the slim copy. One
 `Failed to poll auth session` was logged after about a minute at the login window; not looked into.
+
+## 10. First game started by Steam, 2026-12-22 night
+
+**Deepest Sword (app 1647160, 64-bit, Unity 2021.1.4, Direct3D 11) reaches its title screen on the iPhone 18 Pro, started by
+the real Steam client** (`steam.exe -noverifyfiles -applaunch 1647160`), with the owner's own account and copy. Seen in
+1 run of 118 s; playing it was not tested by us. The owner signed in; downloading and installing through Steam works.
+
+| Measured (JIT through lldb, 6 slots) | Result |
+|---|---|
+| Game process starts | 31 to 38 s after the app |
+| Unity loads its scripts | 18.5 and 19.1 s |
+| Title screen | between 86 and 96 s after the app's start |
+| Translated code, all processes | 384 MB prepared |
+| Address space left | 5.8 GB |
+
+| Problem | Cause | Fix |
+|---|---|---|
+| Direct3D would find no Vulkan in games | `WINEDLLOVERRIDES=vulkan-1=n` was inherited from Steam | built into Wine, for the web helper only (`0040`); the variable is no longer needed |
+| Game crashes 2 s after its start | Steam's overlay puts code into the new process that calls DLLs at Steam's addresses; here each process has its own copies | executable memory in another process is refused (`0041`). **No Steam overlay.** |
+| Out of address space, stack overflow | Unity reserves 512 MB per allocator; 15 GB were left | 2 GB instead of 16 GB for `libcef.dll`'s second pool, the rest is for other processes (`0042`): 29 GB |
+| Script loading never ends | 256 MB for translated code were full, the rest was interpreted | limit 640 MB (default from now on, **compiled only**; the runs used `-wine-jit-max-mb=640`) |
+
+Open: the **Play button** in Steam's window starts nothing (no launch request in Steam's log); Steam's window is drawn over the game's
+edges; `SteamService.exe` can't start (fixed address 0x400000); Steam's error reporter starts once at about 73 s, reason unknown;
+starting takes about 90 s.

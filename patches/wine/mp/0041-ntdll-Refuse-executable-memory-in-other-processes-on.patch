@@ -1,0 +1,68 @@
+From 520eb458ff467fd890da70c1d7e3168ac72fd126 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 18:39:21 +1100
+Subject: [PATCH 41/42] ntdll: Refuse executable memory in other processes on
+ iOS
+
+Every process has its own copies of the system DLLs in one address space, so injected code calls into the
+wrong ones. Steam's overlay crashed each game at its start.
+---
+ dlls/ntdll/unix/virtual.c | 28 ++++++++++++++++++++++++++++
+ 1 file changed, 28 insertions(+)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 940d2ed..ad3d4dd 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -6665,6 +6665,28 @@ NTSTATUS winios_host_page_size( void *args )
+ }
+ 
+ 
++#ifdef __WINIOS__
++/***********************************************************************
++ *           is_code_injection
++ *
++ * Code that one process puts into another counts on the system DLLs being at the same address in both.
++ * That is so on Windows and in Wine, but here all processes share one address space and every one has its
++ * own copies. Such code (the overlay of Steam, for one) would run into the other process's DLLs, which are
++ * ARM64EC code but not known as such to the emulator of this process. Refuse the memory for it instead.
++ */
++static BOOL is_code_injection( HANDLE process, ULONG protect )
++{
++    PROCESS_BASIC_INFORMATION info;
++
++    if (!(protect & (PAGE_EXECUTE | PAGE_EXECUTE_READ | PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)))
++        return FALSE;
++    if (NtQueryInformationProcess( process, ProcessBasicInformation, &info, sizeof(info), NULL )) return FALSE;
++    if (info.UniqueProcessId == HandleToULong( NtCurrentTeb()->ClientId.UniqueProcess )) return FALSE;
++    ERR_(winediag)( "refused: executable memory in process %04x\n", (UINT)info.UniqueProcessId );
++    return TRUE;
++}
++#endif
++
+ /***********************************************************************
+  *             NtAllocateVirtualMemory   (NTDLL.@)
+  *             ZwAllocateVirtualMemory   (NTDLL.@)
+@@ -6694,6 +6716,9 @@ NTSTATUS WINAPI NtAllocateVirtualMemory( HANDLE process, PVOID *ret, ULONG_PTR z
+ 
+         if (is_old_wow64() && !zero_bits) zero_bits = ~0u;
+ 
++#ifdef __WINIOS__
++        if (is_code_injection( process, protect )) return STATUS_ACCESS_DENIED;
++#endif
+         memset( &call, 0, sizeof(call) );
+ 
+         call.virtual_alloc.type         = APC_VIRTUAL_ALLOC;
+@@ -6838,6 +6863,9 @@ NTSTATUS WINAPI NtAllocateVirtualMemoryEx( HANDLE process, PVOID *ret, SIZE_T *s
+ 
+         if (is_old_wow64() && !limit_high && !*ret) limit_high = ~0u;
+ 
++#ifdef __WINIOS__
++        if (is_code_injection( process, protect )) return STATUS_ACCESS_DENIED;
++#endif
+         memset( &call, 0, sizeof(call) );
+ 
+         call.virtual_alloc_ex.type         = APC_VIRTUAL_ALLOC_EX;
+-- 
+2.54.0 (Apple Git-157)
+

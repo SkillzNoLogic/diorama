@@ -1,0 +1,117 @@
+From 3d2f18eede7376bcbe677b7d659a1be9c2c95d63 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 18:46:13 +1100
+Subject: [PATCH 42/42] ntdll: Leave the unused part of Chromium's second pool
+ to other processes
+
+Unity reserves 512 MB for each of its allocators; beside Steam's web helper there was not enough address
+space for a game.
+---
+ dlls/ntdll/unix/virtual.c | 33 ++++++++++++++++++++++++++++++---
+ 1 file changed, 30 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index ad3d4dd..61d8962 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2310,6 +2310,10 @@ static void *map_anon_area( size_t size, int unix_prot, size_t align_mask )
+ 
+ #ifdef __WINIOS__
+ 
++/* Part of a Chromium pool that is not reserved (see reserve_chromium_pool): free for the other processes,
++ * but this one must not have memory of its own there. */
++static char *pool_tail_start, *pool_tail_end;
++
+ /***********************************************************************
+  *           winios_map_data_area
+  *
+@@ -2326,6 +2330,7 @@ static void *winios_map_data_area( void *start, void *end, size_t size, int unix
+     char *ptr;
+ 
+     if (hint < (char *)start) hint = start;
++again:
+     if (hint >= (char *)end || (char *)end - hint < total_size) return NULL;
+     if (hint >= (char *)host_addr_space_limit) return NULL;  /* no limit, or nothing above it */
+ 
+@@ -2336,6 +2341,12 @@ static void *winios_map_data_area( void *start, void *end, size_t size, int unix
+         munmap( ptr, total_size );
+         return NULL;
+     }
++    if (ptr < pool_tail_end && ptr + total_size > pool_tail_start)
++    {
++        munmap( ptr, total_size );
++        hint = pool_tail_end;
++        goto again;
++    }
+     if ((ULONG_PTR)ptr & align_mask)
+     {
+         size_t extra = align_mask + 1 - ((ULONG_PTR)ptr & align_mask);
+@@ -2599,6 +2610,9 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+         if (limit_low && base < (void *)limit_low) return STATUS_CONFLICTING_ADDRESSES;
+         if (limit_high && is_beyond_limit( base, size, (void *)limit_high )) return STATUS_CONFLICTING_ADDRESSES;
+         if (is_beyond_limit( base, size, host_addr_space_limit )) return STATUS_CONFLICTING_ADDRESSES;
++#ifdef __WINIOS__
++        if ((char *)base < pool_tail_end && (char *)base + size > pool_tail_start) return STATUS_CONFLICTING_ADDRESSES;
++#endif
+         if ((status = map_fixed_area( base, size, unix_prot ))) return status;
+         if (is_beyond_limit( base, size, working_set_limit )) working_set_limit = address_space_limit;
+         ptr = base;
+@@ -2618,8 +2632,9 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+             (ptr = winios_map_data_area( start, end, host_size, unix_prot, align_mask )))
+         {
+             TRACE( "got mem above the exec limit %p-%p\n", ptr, (char *)ptr + size );
++            goto done;
+         }
+-        else
++        if (pool_tail_start) end = min( end, (void *)pool_tail_start );
+ #endif
+         if ((ptr = alloc_reserved_area( start, end, host_size, top_down, unix_prot, align_mask )))
+         {
+@@ -2643,6 +2658,9 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+             TRACE( "got mem with anon mmap %p-%p\n", ptr, (char *)ptr + size );
+         }
+     }
++#ifdef __WINIOS__
++done:
++#endif
+     status = create_view( view_ret, ptr, size, vprot );
+     if (status != STATUS_SUCCESS) unmap_area( ptr, size );
+     return status;
+@@ -6323,8 +6341,9 @@ static BOOL is_steam_webhelper(void)
+  * of its first pool and never touches its second one: really reserve only the start of the first, and return
+  * an address that can't be mapped for the second. Of libcef.dll's first pool (118 MB used) 4 GB are reserved;
+  * V8's blocks then go into the rest. That pool's address range only matters for pointers that are passed to
+- * free(), and those are never V8's. libcef.dll's second pool must stay whole: every raw_ptr is compared
+- * with it. Committing memory in the missing parts fails.
++ * free(), and those are never V8's. Of libcef.dll's second pool (36 MB used) 2 GB are reserved. Every raw_ptr
++ * is compared with it, so nothing else of this process may be in the rest; other processes (a game) can use
++ * it. Committing memory in the missing parts fails.
+  *
+  * Returns STATUS_NOT_SUPPORTED for the usual way.
+  */
+@@ -6351,6 +6370,7 @@ static NTSTATUS reserve_chromium_pool( void **ret, SIZE_T size )
+     {
+         if (count == 0 && !guard) view_size = used_size;
+         else if (count == 2 && !guard) view_size = 4 * gb;
++        else if (count == 3 && guard) view_size = 2 * gb;
+         else if (count == 1 && guard)
+         {
+             *ret = (char *)ROUND_SIZE( 0, (SIZE_T)host_addr_space_limit, block - 1 ) + block - guard;
+@@ -6363,7 +6383,14 @@ static NTSTATUS reserve_chromium_pool( void **ret, SIZE_T size )
+         base = (char *)ROUND_SIZE( 0, (SIZE_T)host_addr_space_limit, block - 1 );
+         for (base -= block; (UINT_PTR)base > winios_exec_limit() && status; base -= block)
+             if (!(status = map_view( &view, base, view_size, MEM_RESERVE, 0, 0, 0, granularity_mask )))
++            {
+                 *ret = (char *)view->base - guard;
++                if (guard && view_size < block)
++                {
++                    pool_tail_start = (char *)view->base + view_size;
++                    pool_tail_end = (char *)view->base + block;
++                }
++            }
+         if (status) status = STATUS_NOT_SUPPORTED;
+     }
+     if (!status && block == 16 * gb) count++;
+-- 
+2.54.0 (Apple Git-157)
+

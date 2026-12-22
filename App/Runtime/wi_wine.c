@@ -419,7 +419,7 @@ static bool g_no_dynarec;   // no code cache: BOX64_DYNAREC=0
 // cache knobs are read here from the process arguments, so every way of starting Wine has
 // them (docs/perf/jit-pool.md):
 //   -wine-jit-mb=<n>        primed before Wine starts (the caller puts it in jit_reserve)
-//   -wine-jit-max-mb=<n>    the most the cache may grow to (default 256; <= -wine-jit-mb: fixed size)
+//   -wine-jit-max-mb=<n>    the most the cache may grow to (default 640; <= -wine-jit-mb: fixed size)
 //   -wine-jit-chunk-mb=<n>  primed per growth step (default 4)
 //   -wine-jit-low-mb=<n>    the next chunk is primed ahead when less room is left (default 3;
 //                           0: no primer thread, a chunk is primed when an allocation needs it)
@@ -465,7 +465,7 @@ static int setup_jit(const wi_wine_options *o) {
     // `reserve` is primed now; with the debugger staying attached the cache then grows on
     // demand up to `max`. A pool that will be detached can't grow, so it stays fixed.
     wi_jit_options jo = { .reserve = reserve };
-    size_t max = launch_arg_mb("wine-jit-max-mb", o->jit_max ? o->jit_max : (256u << 20));
+    size_t max = launch_arg_mb("wine-jit-max-mb", o->jit_max ? o->jit_max : (640u << 20));
     if (!o->jit_fixed && !launch_arg("wine-jit-fixed") && o->jit_mode != WI_WINE_JIT_DETACH && max > reserve) {
         jo.reserve = max;
         jo.initial = reserve;

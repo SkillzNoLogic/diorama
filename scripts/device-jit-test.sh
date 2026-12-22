@@ -107,7 +107,7 @@ import json,sys
 for d in json.load(open("build/devices.json"))["result"]["devices"]:
     if d["hardwareProperties"].get("udid")==sys.argv[1]: print(d["identifier"])' "$DEV")
   # jit_serve returns when the app raises SIGSTOP after the test, or crashes.
-  perl -e 'alarm 300; exec @ARGV' xcrun lldb --batch \
+  perl -e 'alarm shift; exec @ARGV' "${LLDB_LIMIT:-300}" xcrun lldb --batch \
     ${LLDB_PRE[@]+"${LLDB_PRE[@]}"} \
     -o "device select $CDID" \
     -o "command script import scripts/lldb_wait_attach.py" \
