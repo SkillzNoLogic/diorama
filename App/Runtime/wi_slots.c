@@ -10,6 +10,7 @@
 #include <stdatomic.h>
 #include <sys/ucontext.h>
 #include <mach/mach.h>
+#include <mach/mach_time.h>
 #include <pthread.h>
 #include <signal.h>
 #include <stdarg.h>

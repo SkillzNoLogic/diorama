@@ -723,8 +723,8 @@ With 0012, 0013 and the merged build (Box64 0001-0051, Wine 0070), same phone, s
 **End Session** (session menu) ends only the program, not the app; the debugger stays attached. The app calls
 `wineserver_inproc_kill_all()` (Wine mp/0014): every process gets SIGQUIT per thread, the usual reaper does the rest.
 A thread killed inside MoltenVK, Metal, malloc or the app's code could leave a lock behind that the app needs, so
-`wi_slots_end_all()` lets such a thread go on until it is back in Windows or slot code (2 s at most, then forced;
-where it hangs goes to the log). Test: `-wine-end=<s>[,<s>...]`. On the phone: Doom ended in play six times per app run,
+such a thread goes on until it is back in Windows or slot code (2 s at most, then forced; where it hangs goes to
+the log). This holds for every thread that the server ends, see "MP-3 on the phone". Test: `-wine-end=<s>[,<s>...]`. On the phone: Doom ended in play six times per app run,
 18 of 18 with JIT and lldb, 6 of 6 without JIT (30 ms). **Known cost:** a killed game doesn't destroy its Vulkan
 objects, about 155 MB more per killed Doom (270 to 1050 MB over six). Quitting in the game frees them.
 
@@ -775,7 +775,7 @@ and no `still loaded` line.
 
 ## MP-3 status (2026-12-22)
 
-On branch `mp3-work` (Wine: `mp3/work`, patches 0015-0018). A program and the processes it starts run at the
+**Merged, and run on the phone: see "MP-3 on the phone" below.** The table is the state before that. Patches 0015-0018. A program and the processes it starts run at the
 same time, with windows on one desktop, input, Vulkan and sound. **Mac only so far; the iOS side is compiled
 only** (Wine's unix libraries, the server, the app without signing). The test for the phone is at the end.
 
@@ -855,3 +855,26 @@ desktop images). Needs ears: `LISTEN` (two tones, then only the higher one). `LO
 5. Chromium's sandbox puts its processes on a desktop of its own; not handled (`--no-sandbox`). Services and
    `explorer.exe` (tray icons, `ShellExecute` through it) are MP-4.
 6. `tests/pe-gui/host/run-wine.sh` and `tests/pe-input/host` still use the driver interface before MP-3.
+
+## MP-3 on the phone (2026-12-22)
+
+| Test (`multiproc-x86_64.exe`) | With JIT (lldb) | Without JIT |
+|---|---|---|
+| `all` + `orphan` | last build 5 of 5 (37 + 3 checks) | 1 of 1 |
+| `stress`: 20 children terminated while they draw and play | 6 of 6 since the server hands over its signals | 3 of 3 since the safe point |
+| End Session, six Dooms in a row | 6 of 6 | 6 of 6 |
+
+`LOOK 2` was seen in a screenshot: cyan over the lower right part of blue. **Nobody has listened to `LISTEN`**; the test only
+knows that both streams played out.
+
+Three faults that only the phone showed:
+1. **A terminated process left a Metal lock behind** (open point 2 above): `_os_unfair_lock_corruption_abort` in the next
+   process's `renderCommandEncoder`. Now the SIGQUIT handler looks where the thread is. Inside system or app code it goes on,
+   and the "wine-quitter" thread sends the signal again (`wi_slots.c`, "safe point"; 2 s at most).
+2. **A signal got lost with lldb attached**; the process then kept its slot for good. The server now hands the thread to the app
+   (`winios_mp_quit_thread`, Wine mp/0019), which sends the signal until the thread has taken it.
+3. **CreateProcess failed right after TerminateProcess**: with lldb the threads took over 2 s to end and the start waited
+   0.5 s. It now waits for a slot whose threads were told to end (4 to 5 s at most).
+
+`tests/mp0` `dirs-nolock` is a control without the lock, so its outcome is random: wrong listings (what it expects), or
+a crash or no error (both count as FAIL). Not a fault of the app.
