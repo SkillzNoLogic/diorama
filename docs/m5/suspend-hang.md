@@ -9,11 +9,11 @@ The patch (`0043`) is in the phone's build. Deepest Sword was started by Steam a
 | Build | Starts | Game did not come up |
 |---|---|---|
 | without `0043` (some with changed Box64 settings) | about 52 | 4 |
-| with `0043` | 18 | 0 |
+| with `0043` | 17 | 0 |
 
 One of the 4 is this bug for certain (`ad1`: `Loading.PreloadManager` in mono waits in `NtGetContextThread`, the main thread sits in
 `wait_suspend`). In one the game crashed first and Unity's crash handler hung the same way (`acm2`). `abn2` (no thread dump) and `acm3`
-(main thread waits for a job, all workers idle) are **not explained**. 18 good starts can be luck (about 1 in 4 at the old rate).
+(main thread waits for a job, all workers idle) are **not explained**. 17 good starts can be luck (about 1 in 4 at the old rate).
 `suspend_hang` itself has not run on the phone.
 Patch: `patches/wine/mp/0043` (ntdll unix side and server, on top of `0042`). No Box64 change.
 
@@ -83,7 +83,7 @@ target frozen in `get_dir_case_sensitivity` with its mutex, the sampler waiting 
   doorbell; in others the target owned `mutex_dyndump` or the loader lock. Swapped signals that the patch
   can't recognise are a possible cause, not shown.
 - A misdelivered SIGQUIT would end the wrong thread. Handled in `App/Runtime/wi_slots.c` since: a thread without an entry in the
-  quitter's list ignores it, and the log counts them. None seen on the phone in 32 starts.
+  quitter's list ignores it, and the log counts them. None seen on the phone in 31 starts.
 - Read only, not reproduced: box64ec takes `mutex_dyndump` for a fault in native code with `InSimulation`
   0, so the thread can be frozen with the lock.
 - A thread that holds a unix lock for more than about 150 ms (a slow `dlopen`) can still be frozen with it.
