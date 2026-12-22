@@ -1,0 +1,127 @@
+From b66b970e81cb881d7d55804d055e003828b35515 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 18:03:46 +1100
+Subject: [PATCH] ntdll, kernelbase: Leave address space beside Chromium's
+ pools; no stack profiler in Steam's web helper
+
+libcef.dll's first pool gets 4 GB of its 16 GB, so that V8 and a restarted web helper find room.
+The stack profiler suspends threads all the time, which can hang the web helper (a suspend that is
+never answered). This only avoids the trigger.
+---
+ dlls/kernelbase/process.c |  2 +-
+ dlls/ntdll/unix/virtual.c | 51 +++++++++++++++++++++++++--------------
+ 2 files changed, 34 insertions(+), 19 deletions(-)
+
+diff --git a/dlls/kernelbase/process.c b/dlls/kernelbase/process.c
+index a75edd8..cd67bb1 100644
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -540,7 +540,7 @@ static const WCHAR *get_extra_arguments( const WCHAR *app_name, const WCHAR *cmd
+     len = GetEnvironmentVariableW( L"WINIOS_WEBHELPER_ARGS", buffer, size );
+     if (len && len < size) return buffer;
+     if (!len && GetLastError() != ERROR_ENVVAR_NOT_FOUND) return NULL;
+-    return L"--no-sandbox --single-process --in-process-gpu --disable-gpu";
++    return L"--no-sandbox --single-process --in-process-gpu --disable-gpu --disable-stack-profiler";
+ }
+ 
+ /**********************************************************************
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index bc8c8a5..940d2ed 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -6312,50 +6312,64 @@ static BOOL is_steam_webhelper(void)
+  *           reserve_chromium_pool
+  *
+  * Chromium's allocator (PartitionAlloc) reserves two pools of 16 GB for each DLL that contains it, aligned
+- * to 16 GB; the second one starts 64 KB earlier. If the address is not aligned it asks for 32 GB to find an
+- * aligned part. An iOS app without the extended-virtual-addressing entitlement has 64 GB for everything, so
+- * give it aligned addresses at once.
++ * to 16 GB; the second one starts with a guard of 64 KB before the aligned address. V8 reserves 8 GB and
++ * 4 GB, aligned to their size. If the address is not aligned they ask for twice the size to find an aligned
++ * part. An iOS app without the extended-virtual-addressing entitlement has 64 GB for everything, so give
++ * them aligned addresses at once.
++ *
++ * The guard is not reserved: it is never used, and it would spoil the block before the pool.
+  *
+  * Steam's web helper has the allocator twice. The copy in chrome_elf.dll (loaded first) uses the first 3 MB
+  * of its first pool and never touches its second one: really reserve only the start of the first, and return
+- * an address that can't be mapped for the second. Committing memory in the missing parts fails.
++ * an address that can't be mapped for the second. Of libcef.dll's first pool (118 MB used) 4 GB are reserved;
++ * V8's blocks then go into the rest. That pool's address range only matters for pointers that are passed to
++ * free(), and those are never V8's. libcef.dll's second pool must stay whole: every raw_ptr is compared
++ * with it. Committing memory in the missing parts fails.
+  *
+  * Returns STATUS_NOT_SUPPORTED for the usual way.
+  */
+ static NTSTATUS reserve_chromium_pool( void **ret, SIZE_T size )
+ {
+-    static const SIZE_T pool_size = (SIZE_T)16 << 30, used_size = (SIZE_T)256 << 20;
+-    static unsigned int count;  /* pools of this process */
+-    SIZE_T guard = size - pool_size, view_size = size;
++    static const SIZE_T gb = (SIZE_T)1 << 30, used_size = (SIZE_T)256 << 20;
++    static unsigned int count;  /* allocator pools of this process */
++    SIZE_T guard = 0, block = size, view_size;
+     struct file_view *view;
+     sigset_t sigset;
+     NTSTATUS status = STATUS_NOT_SUPPORTED;
+     char *base;
+ 
+-    if (size != pool_size && size != pool_size + granularity_mask + 1) return STATUS_NOT_SUPPORTED;
++    if (size == 16 * gb + granularity_mask + 1)
++    {
++        guard = granularity_mask + 1;
++        block = 16 * gb;
++    }
++    else if (size != 16 * gb && size != 8 * gb && size != 4 * gb) return STATUS_NOT_SUPPORTED;
++    view_size = block;
+ 
+     server_enter_uninterrupted_section( &virtual_mutex, &sigset );
+-    if (is_steam_webhelper())
++    if (block == 16 * gb && is_steam_webhelper())
+     {
+         if (count == 0 && !guard) view_size = used_size;
++        else if (count == 2 && !guard) view_size = 4 * gb;
+         else if (count == 1 && guard)
+         {
+-            *ret = (char *)ROUND_SIZE( 0, (SIZE_T)host_addr_space_limit, pool_size - 1 ) + pool_size - guard;
++            *ret = (char *)ROUND_SIZE( 0, (SIZE_T)host_addr_space_limit, block - 1 ) + block - guard;
++            view_size = 0;
+             status = STATUS_SUCCESS;
+         }
+     }
+     if (status)
+     {
+-        base = (char *)ROUND_SIZE( 0, (SIZE_T)host_addr_space_limit, pool_size - 1 ) - guard;
+-        for (base -= pool_size; (UINT_PTR)base > winios_exec_limit() && status; base -= pool_size)
++        base = (char *)ROUND_SIZE( 0, (SIZE_T)host_addr_space_limit, block - 1 );
++        for (base -= block; (UINT_PTR)base > winios_exec_limit() && status; base -= block)
+             if (!(status = map_view( &view, base, view_size, MEM_RESERVE, 0, 0, 0, granularity_mask )))
+-                *ret = view->base;
++                *ret = (char *)view->base - guard;
+         if (status) status = STATUS_NOT_SUPPORTED;
+     }
+-    if (!status) count++;
++    if (!status && block == 16 * gb) count++;
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+-    if (!status) ERR_(winediag)( "allocator pool %u at %p, %lu MB reserved\n", count, *ret,
+-                                 is_beyond_limit( *ret, 1, host_addr_space_limit ) ? 0 : (unsigned long)(view_size >> 20) );
++    if (!status) ERR_(winediag)( "%lu GB pool at %p, %lu MB reserved\n", (unsigned long)(block / gb), *ret,
++                                 (unsigned long)(view_size >> 20) );
+     return status;
+ }
+ #endif
+@@ -6444,8 +6458,9 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+         if (!limit_high || limit_high > winios_exec_limit() - 1) limit_high = winios_exec_limit() - 1;
+     }
+ 
+-    if (!base && type == MEM_RESERVE && protect == PAGE_NOACCESS && !limit_low && !limit_high && !align &&
+-        !reserve_chromium_pool( ret, size ))
++    /* Chromium asks for random 47-bit addresses first and takes any aligned address that it gets */
++    if ((!base || is_beyond_limit( base, size, host_addr_space_limit )) && type == MEM_RESERVE &&
++        protect == PAGE_NOACCESS && !align && !reserve_chromium_pool( ret, size ))
+     {
+         *size_ptr = size;
+         return STATUS_SUCCESS;
+-- 
+2.54.0 (Apple Git-157)
+

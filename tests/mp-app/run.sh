@@ -63,7 +63,7 @@ WINE_RUNTIME="$B" scripts/stage-slots.sh "$N"
   -fvisibility=hidden "$ROOT/shared/slots/mp_slot_zone.c" "$ROOT/build/mp0-run/server/wineserver_inproc.o"
 R="$ROOT/App/Runtime"
 "${CC[@]}" -g -O1 -Wall -fobjc-arc -DWI_JIT_HOST_TEST -DLEFTOVER_SECONDS=3 -I"$R" -o "$B/mp_app" tests/mp-app/mp_app.c \
-  "$R/wi_wine.c" "$R/wi_slots.c" "$R/wi_mem.c" "$R/wi_jit.c" "$R/wi_signed.c" "$R/wi_display.c" "$R/wi_input.c" "$R/wi_vulkan.m" \
+  "$R/wi_wine.c" "$R/wi_slots.c" "$R/wi_mem.c" "$R/wi_stacks.c" "$R/wi_jit.c" "$R/wi_signed.c" "$R/wi_display.c" "$R/wi_input.c" "$R/wi_vulkan.m" \
   -framework Foundation -framework CoreGraphics -framework ImageIO -framework QuartzCore -framework Metal
 for p in a b g; do      # g: with the display driver
   cp -cR "$B/wine/prefix-template" "$OUT/prefix-$p"

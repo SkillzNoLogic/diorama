@@ -6,6 +6,7 @@
 #include "wi_display.h"
 #include "wi_slots.h"
 #include "wi_mem.h"
+#include "wi_stacks.h"
 #include <dirent.h>
 #include <time.h>
 #include "winios_host.h"
@@ -1050,6 +1051,7 @@ static int launch_in_slot(const wi_wine_options *o, const char *prefix_dir, cons
     wi_wine_log("wineserver: running in-process, client fd %d, port %u (passed as arguments)", client_fd, port());
     log_memory("before the program");
     wi_mem_watch((int)(launch_arg_mb("wine-mem-log", 0) >> 20));
+    wi_stacks_at((int)(launch_arg_mb("wine-stacks-at", 0) >> 20));
     if (launch_arg_mb("wine-va-log", 0)) {
         static bool watching;
         pthread_t th;

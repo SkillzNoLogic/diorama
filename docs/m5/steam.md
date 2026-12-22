@@ -194,3 +194,31 @@ The installed folder from the Mac without logs, settings, the two old CEF folder
 The app's JIT alias (256 MB) moved from 0x78_0000_0000 to 0x70_0000_0000 to keep the second block whole.
 `-wine-va-log=1` logs the free address space every 5 s.
 
+## 9. Login window on the phone, 2026-12-22 evening
+
+**`steam.exe` reaches its login window on the iPhone 18 Pro, drawn correctly, with a live QR code.** JIT through
+lldb on the Mac, 6 slots, 1280x800. Nobody signed in; everything after the login is untested. Section 8's
+"dies at once" and "compiled only" for the placement are out of date.
+
+| Measured | Result |
+|---|---|
+| Login window created | 5 of 5 starts with the final switches (1 with the switch from the environment, 4 built in) |
+| Time from the web helper's start to that window | 17.7 to 22.6 s |
+| Memory of the whole app at the login window | 1.30 to 1.36 GB |
+| Longest run | 108 s, web helper never restarted |
+
+What was in the way, in this order:
+
+| Problem | Cause | Fix |
+|---|---|---|
+| Web helper dies at once | address space, see section 8 | Wine places the pools (`0026`, `0027`) |
+| Web helper dies with 0x80000003 | `wevtapi.dll` missing (delay load, only after an unclean session) | `scripts/dll-sets/steam.txt` |
+| Restarted web helper is out of memory | only 3.8 GB of address space left | 4 GB instead of 16 GB for `libcef.dll`'s first pool (`0027`); 27.6 GB free in a run without V8's blocks |
+| Web helper hangs in some starts, then `steam.exe` restarts it | Chromium's `StackSamplingProfiler` suspends threads all the time; a suspended thread never answers | `--disable-stack-profiler` (`0027`). **Avoids the trigger only.** The suspend fault itself is open and can hit games whose garbage collector suspends threads |
+
+`-wine-stacks-at=<s>` logs every thread's call stack twice, 2 s apart, without taking locks for the raw part
+(`App/Runtime/wi_stacks.c`).
+
+Still wrong, harmless so far: no route table and DNS settings in `nsiproxy` on iOS (`GetAdaptersAddresses failed`,
+a log line at every poll), `cryptowinrt.dll` missing, `gldriverquery` and `vulkandriverquery` not in the slim copy. One
+`Failed to poll auth session` was logged after about a minute at the login window; not looked into.
