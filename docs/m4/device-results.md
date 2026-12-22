@@ -160,3 +160,15 @@ and Box64 used a fallback that loses updates (`docs/m5/misaligned-atomics.md` se
 | `probe-aarch64 features` | LSE, LSE2, LRCPC, CRYPTO, CRC32 all 1 (LSE, LSE2, LRCPC were 0) |
 | `atomics-x86_64 here` (all cases in one process) | **328 of 328**, with JIT and without |
 | Regression: `perf-x86_64` both modes, `calltest` both, .NET both, Notepad++ both, Doom, HTTPS | pass; 0 mismatches, same speed; .NET with JIT 5.1 s (one run) |
+
+### Suspending threads (Box64 0040, 0041; `docs/m5/suspend-context.md`)
+
+| Test | Result |
+|---|---|
+| `suspend_context`, `suspend_state`, `suspend_set`, no JIT | pass: 10000 samples with 0 bad Rsp, 7500 with 0 wrong, 200 of 200 (crashed before) |
+| the same with JIT, lldb attached (`EXC_ROUNDS=1500` for the first two) | pass, no `EXC_BREAKPOINT` (lldb stopped at `brk #0xcafe` before). About 9 to 25 ms per suspend, because each is a signal that goes through lldb |
+| All of `exceptions`, no JIT | only `tcp_owner` fails (needs nsiproxy) |
+| Regression: `perf-x86_64`, `calltest`, `atomics` (328), .NET, Notepad++ in both modes, Doom | pass, 0 mismatches; geometric mean 96 % with JIT at native `memcpy_1M` 96 % (heat), `vm_indirect` 90 % |
+
+.NET with JIT varies between 5.1 and 7.3 s from run to run: no difference between builds can be read from
+single runs. StikDebug has not been tried with the suspend fix (needs the owner).

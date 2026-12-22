@@ -1,0 +1,359 @@
+From 514cb9b2bee70e4474fff660d349723dc83afa04 Mon Sep 17 00:00:00 2001
+From: WiniOS <winios@localhost>
+Date: Tue, 22 Dec 2026 12:18:49 +1100
+Subject: [PATCH 41/41] WINIOS: Box64EC: Suspend without a trap
+
+The two suspend points were trap instructions handled in
+ResetToConsistentState: brk #0xcafe in ExitFunctionEC and UDF #0xec53 in JIT
+code. With a debugger attached, it gets the Mach exception before the
+process gets a signal: our lldb script stops at the brk, and StikDebug's
+universal.js resumes any brk other than its own without moving the pc, which
+loops forever. On iOS the debugger stays attached for the whole run.
+
+ExitFunctionEC now saves the registers in an ARM64_NT_CONTEXT below SP and
+calls NtContinue itself, to the same resume point. In JIT code the UDF is a
+BL to a two-instruction stub in the block's table64, which jumps to
+arm64_ec_jit_suspend (pointer in emu): it saves the registers, with NZCV
+because it can hold guest flags, and recovers the x64 state from the block
+as the UDF handler did. The poll keeps its size (LDR, CBZ, one instruction);
+each block grows by 8 bytes. ClearCache covers table64 now.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/dynarec/dynarec_native.c      |   2 +-
+ src/dynarec/dynarec_native_pass.c |  12 +++-
+ src/emu/x64emu_private.h          |   1 +
+ wine/box64ec/box64ec.h            |   1 -
+ wine/box64ec/box64ec_exception.c  |  34 +++++-----
+ wine/box64ec/box64ec_private.h    |   4 +-
+ wine/box64ec/box64ec_thread.c     |   3 +
+ wine/box64ec/box64ec_transition.c |  10 +++
+ wine/box64ec/module.S             | 104 ++++++++++++++++++++++++++++--
+ 9 files changed, 145 insertions(+), 26 deletions(-)
+
+diff --git a/src/dynarec/dynarec_native.c b/src/dynarec/dynarec_native.c
+index bc9218e..e28e80c 100644
+--- a/src/dynarec/dynarec_native.c
++++ b/src/dynarec/dynarec_native.c
+@@ -703,7 +703,7 @@ static void fill_block_metadata(dynarec_native_t* dyn, dynablock_t* block, const
+         block->gdbjit_block = dyn->gdbjit_block;
+     }
+ #endif
+-    ClearCache(block->block, layout->native_size);
++    ClearCache(block->block, layout->jmpnext - sizeof(void*));    // table64 too: Box64EC has a code stub in it (suspend)
+ }
+ 
+ static dynablock_t* fill_block64(dynarec_workspace_t* workspace, uintptr_t addr, int is32bits, int inst_max, int is_new, int noalt)
+diff --git a/src/dynarec/dynarec_native_pass.c b/src/dynarec/dynarec_native_pass.c
+index 2a34b4b..2d84d30 100644
+--- a/src/dynarec/dynarec_native_pass.c
++++ b/src/dynarec/dynarec_native_pass.c
+@@ -226,7 +226,17 @@ uintptr_t native_pass(dynarec_native_t* dyn, uintptr_t addr, int alternate, int
+         if (!dyn->insts[ninst].wfe && (!ninst || (dyn->insts[ninst].x64.jmp && dyn->insts[ninst].x64.jmp <= ip))) {
+             LDRw_U12(x1, xEmu, offsetof(x64emu_t, suspend_doorbell));
+             CBZw(x1, 8);
+-            UDF(BOX64EC_JIT_SUSPEND_OPCODE);
++            // BL to `LDR x1, [xEmu, jit_suspend]; BR x1`, one table64 entry per block: does not come back, and lr
++            // tells arm64_ec_jit_suspend where. An inline LDR and BLR moves the block's code by 4 bytes: -7 and
++            // -12 % on the two tests of tests/perf that run a small bytecode loop
++            const uint64_t suspend_stub = (uint32_t)LD_gen(0b11, 0b01, offsetof(x64emu_t, jit_suspend)>>3, xEmu, x1) |
++                (uint64_t)(uint32_t)BR_gen(0, 0b00, 0, 0, x1, 0) << 32;
++            #if STEP == 2
++            Table64(dyn, suspend_stub, 2); EMIT(0);
++            #else
++            int suspend_offset = Table64(dyn, suspend_stub, 3);
++            BL(suspend_offset);
++            #endif
+         }
+         #endif
+         #ifdef ARCH_NOP
+diff --git a/src/emu/x64emu_private.h b/src/emu/x64emu_private.h
+index 4a7410a..3893eeb 100644
+--- a/src/emu/x64emu_private.h
++++ b/src/emu/x64emu_private.h
+@@ -152,6 +152,7 @@ typedef struct x64emu_s {
+     uint32_t    live_mxcsr;
+     uint32_t    live_fpcr;
+     uint32_t    live_fpsr;
++    void        (*jit_suspend)(void);   // arm64_ec_jit_suspend, the JIT calls it when suspend_doorbell is set
+     #endif
+     // local selector handling
+     base_segment_t  segldt[16];
+diff --git a/wine/box64ec/box64ec.h b/wine/box64ec/box64ec.h
+index 67a6dab..f17aeaf 100644
+--- a/wine/box64ec/box64ec.h
++++ b/wine/box64ec/box64ec.h
+@@ -41,7 +41,6 @@ typedef struct {
+     uint64_t pc;
+ } Box64EC_EntryFrame;
+ 
+-#define BOX64EC_JIT_SUSPEND_OPCODE 0xec53  // UDF #0xec53 in JIT code, reached when the suspend doorbell is set
+ 
+ struct x64emu_s;
+ /* How a native target can be called from the dynarec, see Box64EC_TryFastForward */
+diff --git a/wine/box64ec/box64ec_exception.c b/wine/box64ec/box64ec_exception.c
+index 69f1081..f6d3b79 100644
+--- a/wine/box64ec/box64ec_exception.c
++++ b/wine/box64ec/box64ec_exception.c
+@@ -364,6 +364,24 @@ static void rethrow_interpreter_fault(EXCEPTION_RECORD* record,
+     Box64EC_FatalEnterJit(0xec08);
+ }
+ 
++#ifdef DYNAREC
++/* arm64_ec_jit_suspend: the JIT found the suspend doorbell set. The guest registers are in the JIT
++ * map, the deferred flags and cached SIMD registers are described by the block. */
++void Box64EC_JitSuspend(ARM64_NT_CONTEXT* arm_context)
++{
++    CHPE_V2_CPU_AREA_INFO* area = Box64EC_GetCpuArea();
++    x64emu_t* emu = area->EmulatorData[EC_DATA_EMU];
++    dynablock_t* db = find_jit_block(arm_context->Pc);
++    uintptr_t x64pc = db ? getX64Address(db, arm_context->Pc) : 0;
++
++    jit_arm_context_to_emu(arm_context, emu);
++    R_RIP = x64pc ? x64pc : arm_context->X27;
++    if (x64pc)
++        adjust_arch(db, emu, arm_context, x64pc);
++    Box64EC_HandleSuspend(emu);
++}
++#endif
++
+ void WINAPI ResetToConsistentState(EXCEPTION_RECORD* record, CONTEXT* context,
+                                     ARM64_NT_CONTEXT* arm_context)
+ {
+@@ -404,15 +422,6 @@ void WINAPI ResetToConsistentState(EXCEPTION_RECORD* record, CONTEXT* context,
+         area->InSimulation = FALSE;
+         return;
+     }
+-    if (record->ExceptionCode == STATUS_ILLEGAL_INSTRUCTION &&
+-        arm_context->Pc == (uintptr_t)&ExitFunctionSuspendPoint) {
+-        arm_context->Pc = (uintptr_t)&ExitFunctionSuspendResumePoint;
+-        area->InSimulation = FALSE;
+-        if (area->SuspendDoorbell)
+-            *area->SuspendDoorbell = 0;
+-        Box64EC_ContinueNative(arm_context, FALSE);
+-        return;
+-    }
+ #ifdef DYNAREC
+     /* FillBlock64 can read past the guest code it was given: as the Linux
+      * signal handler does, go back into it to cut the block short. */
+@@ -440,7 +449,7 @@ void WINAPI ResetToConsistentState(EXCEPTION_RECORD* record, CONTEXT* context,
+         R_RIP = x64pc ? x64pc : arm_context->X27;
+         if (x64pc) {
+             /* adjustregs undoes the RSP/RSI update of a POP m or MOVS stopped after it, but a
+-             * faulting read and the UDF traps (suspend, invalid opcode) all come before that update */
++             * faulting read and the UDF trap (invalid opcode) all come before that update */
+             int read_fault = (record->ExceptionCode == STATUS_ACCESS_VIOLATION || record->ExceptionCode == STATUS_GUARD_PAGE_VIOLATION ||
+                               record->ExceptionCode == STATUS_IN_PAGE_ERROR || record->ExceptionCode == STATUS_STACK_OVERFLOW) &&
+                              record->NumberParameters >= 2 && record->ExceptionInformation[0] == 0;
+@@ -454,11 +463,6 @@ void WINAPI ResetToConsistentState(EXCEPTION_RECORD* record, CONTEXT* context,
+ #endif
+         }
+         if (record->ExceptionCode == STATUS_ILLEGAL_INSTRUCTION) {
+-            if (*(uint32_t*)(uintptr_t)arm_context->Pc == BOX64EC_JIT_SUSPEND_OPCODE) {
+-                Box64EC_ResetAbandonedEmuRun(state, emu);
+-                Box64EC_HandleSuspend(emu);
+-                return;
+-            }
+             if (Box64EC_IsPrivilegedInstruction((void*)(uintptr_t)R_RIP)) {
+                 record->ExceptionCode = STATUS_PRIVILEGED_INSTRUCTION;
+                 record->NumberParameters = 0;
+diff --git a/wine/box64ec/box64ec_private.h b/wine/box64ec/box64ec_private.h
+index a661884..6bc0793 100644
+--- a/wine/box64ec/box64ec_private.h
++++ b/wine/box64ec/box64ec_private.h
+@@ -49,6 +49,8 @@ void process_pending_cross_process_work(void);
+ void finish_enter(box64ec_thr_t* state);
+ extern int Box64EC_FastCallback;
+ void Box64EC_FastCallbackLeave(void);
++extern void arm64_ec_jit_suspend(void);
++void Box64EC_JitSuspend(ARM64_NT_CONTEXT* arm_context);
+ void Box64EC_MarkFastCallDirty(x64emu_t* emu);
+ void Box64EC_ResetAbandonedEmuRun(box64ec_thr_t* state, x64emu_t* emu);
+ void Box64EC_InternalMapEnter(void);
+@@ -69,7 +71,5 @@ uintptr_t fast_ffs_target(uintptr_t stub);
+ extern uintptr_t rtl_unwind_ex, rtl_unwind_target;
+ extern void ExitToX64(void);
+ extern void BeginSimulation(void);
+-extern char ExitFunctionSuspendPoint;
+-extern char ExitFunctionSuspendResumePoint;
+ 
+ #endif
+diff --git a/wine/box64ec/box64ec_thread.c b/wine/box64ec/box64ec_thread.c
+index fb3767f..cbb7194 100644
+--- a/wine/box64ec/box64ec_thread.c
++++ b/wine/box64ec/box64ec_thread.c
+@@ -57,6 +57,9 @@ NTSTATUS WINAPI ThreadInit(void)
+     }
+     area->EmulatorData[EC_DATA_THR] = thr;
+     area->SuspendDoorbell = (ULONG*)&emu->suspend_doorbell;
++#ifdef DYNAREC
++    emu->jit_suspend = arm64_ec_jit_suspend;
++#endif
+     emu->live_mxcsr = emu->live_fpcr = BOX64EC_MXCSR_UNKNOWN;
+     if (Box64EC_InitCallretStack(emu)) {
+         area->SuspendDoorbell = NULL;
+diff --git a/wine/box64ec/box64ec_transition.c b/wine/box64ec/box64ec_transition.c
+index 04325a4..377f73a 100644
+--- a/wine/box64ec/box64ec_transition.c
++++ b/wine/box64ec/box64ec_transition.c
+@@ -26,6 +26,16 @@ NTSYSAPI NTSTATUS NTAPI NtTerminateProcess(HANDLE process, NTSTATUS status);
+ extern void arm64_epilog(void);
+ #endif
+ 
++/* LDR (unsigned offset) in the JIT's suspend stub */
++_Static_assert(offsetof(x64emu_t, jit_suspend) < 32768 && !(offsetof(x64emu_t, jit_suspend) & 7), "jit_suspend");
++/* save_arm64_context in module.S */
++_Static_assert(sizeof(ARM64_NT_CONTEXT) == 0x390 && offsetof(ARM64_NT_CONTEXT, Cpsr) == 0x4 &&
++               offsetof(ARM64_NT_CONTEXT, X0) == 0x8 &&
++               offsetof(ARM64_NT_CONTEXT, Fp) == 0xf0 && offsetof(ARM64_NT_CONTEXT, Sp) == 0x100 &&
++               offsetof(ARM64_NT_CONTEXT, Pc) == 0x108 && offsetof(ARM64_NT_CONTEXT, V) == 0x110 &&
++               offsetof(ARM64_NT_CONTEXT, Fpcr) == 0x310 && offsetof(ARM64_NT_CONTEXT, Fpsr) == 0x314 &&
++               CONTEXT_ARM64_FULL == 0x400007, "ARM64_NT_CONTEXT");
++
+ static void (WINAPI *pProcessPendingCrossProcessEmulatorWork)(void);
+ uintptr_t rtl_unwind_ex, rtl_unwind_target;
+ 
+diff --git a/wine/box64ec/module.S b/wine/box64ec/module.S
+index 2e0f6f5..7617e6c 100644
+--- a/wine/box64ec/module.S
++++ b/wine/box64ec/module.S
+@@ -26,6 +26,7 @@
+ #ifdef DYNAREC
+     .extern Box64EC_FastCallback
+     .extern Box64EC_FastCallbackLeave
++    .extern Box64EC_JitSuspend
+     .extern Box64EC_ApplyLiveMxcsr
+     .extern Box64EC_CaptureLiveMxcsr
+     .extern process_pending_cross_process_work
+@@ -82,6 +83,64 @@
+ 77:
+ .endm
+ 
++/* ARM64_NT_CONTEXT, checked in box64ec_transition.c */
++#define ARM64_CTX_SIZE  0x390            /* a multiple of 16 */
++#define ARM64_CTX_CPSR  0x004
++#define ARM64_CTX_X     0x008
++#define ARM64_CTX_FP    0x0f0
++#define ARM64_CTX_SP    0x100
++#define ARM64_CTX_PC    0x108
++#define ARM64_CTX_V     0x110
++#define ARM64_CTX_FPCR  0x310
++
++/* The live registers into the ARM64_NT_CONTEXT at SP, except Pc. x\n holds the SP to save; it is
++ * clobbered. JIT code can have guest flags in NZCV (adjust_arch reads them from Cpsr). */
++.macro save_arm64_context n
++    stp     x0,  x1,  [sp, #(ARM64_CTX_X + 8 *  0)]
++    stp     x2,  x3,  [sp, #(ARM64_CTX_X + 8 *  2)]
++    stp     x4,  x5,  [sp, #(ARM64_CTX_X + 8 *  4)]
++    stp     x6,  x7,  [sp, #(ARM64_CTX_X + 8 *  6)]
++    stp     x8,  x9,  [sp, #(ARM64_CTX_X + 8 *  8)]
++    stp     x10, x11, [sp, #(ARM64_CTX_X + 8 * 10)]
++    stp     x12, x13, [sp, #(ARM64_CTX_X + 8 * 12)]
++    stp     x14, x15, [sp, #(ARM64_CTX_X + 8 * 14)]
++    stp     x16, x17, [sp, #(ARM64_CTX_X + 8 * 16)]
++    stp     x18, x19, [sp, #(ARM64_CTX_X + 8 * 18)]
++    stp     x20, x21, [sp, #(ARM64_CTX_X + 8 * 20)]
++    stp     x22, x23, [sp, #(ARM64_CTX_X + 8 * 22)]
++    stp     x24, x25, [sp, #(ARM64_CTX_X + 8 * 24)]
++    stp     x26, x27, [sp, #(ARM64_CTX_X + 8 * 26)]
++    str     x28, [sp, #(ARM64_CTX_X + 8 * 28)]
++    stp     x29, x30, [sp, #ARM64_CTX_FP]
++    str     x\n, [sp, #ARM64_CTX_SP]
++    add     x\n, sp, #ARM64_CTX_V
++    stp     q0,  q1,  [x\n, #0x00]
++    stp     q2,  q3,  [x\n, #0x20]
++    stp     q4,  q5,  [x\n, #0x40]
++    stp     q6,  q7,  [x\n, #0x60]
++    stp     q8,  q9,  [x\n, #0x80]
++    stp     q10, q11, [x\n, #0xa0]
++    stp     q12, q13, [x\n, #0xc0]
++    stp     q14, q15, [x\n, #0xe0]
++    stp     q16, q17, [x\n, #0x100]
++    stp     q18, q19, [x\n, #0x120]
++    stp     q20, q21, [x\n, #0x140]
++    stp     q22, q23, [x\n, #0x160]
++    stp     q24, q25, [x\n, #0x180]
++    stp     q26, q27, [x\n, #0x1a0]
++    stp     q28, q29, [x\n, #0x1c0]
++    stp     q30, q31, [x\n, #0x1e0]
++    mrs     x\n, fpcr
++    str     w\n, [sp, #ARM64_CTX_FPCR]
++    mrs     x\n, fpsr
++    str     w\n, [sp, #(ARM64_CTX_FPCR + 4)]
++    mrs     x\n, nzcv
++    str     w\n, [sp, #ARM64_CTX_CPSR]
++    mov     w\n, #0x7                    /* CONTEXT_ARM64_FULL */
++    movk    w\n, #0x40, lsl #16
++    str     w\n, [sp]
++.endm
++
+ /* ------------------------------------------------------------------ */
+ /* Shared enter path. x9 = RIP. SP = guest stack (LR already pushed).  */
+ /* ------------------------------------------------------------------ */
+@@ -763,8 +822,6 @@ Box64EC_FinishBeginSimulation:
+      * Check the doorbell before SP mutation so
+      * suspend resume can safely re-run target resolution. */
+     .globl ExitFunctionEC
+-    .globl ExitFunctionSuspendPoint
+-    .globl ExitFunctionSuspendResumePoint
+ ExitFunctionEC:
+     /* Clear AFP NEP+AH - native EC code will not expect them */
+     mrs     x17, fpcr
+@@ -781,8 +838,8 @@ ExitFunctionEC:
+      * Must run before SP/LR mutation. */
+     ldr     x16, [x17, #0x20]            /* SuspendDoorbell* */
+     cbz     x16, ExitFunctionSuspendResumePoint
+-    ldr     w16, [x16]
+-    cbnz    w16, ExitFunctionSuspendPoint
++    ldr     w17, [x16]
++    cbnz    w17, ExitFunctionSuspendPoint
+ 
+ ExitFunctionSuspendResumePoint:
+     mov     x17, x9                      /* native target */
+@@ -826,9 +883,44 @@ ExitFunctionSuspendResumePoint:
+ .Lexit_ec_br:
+     br      x17
+ 
+-    /* Suspend trap - ResetToConsistentState redirects Pc to resume point */
++    /* Suspend requested: NtContinue to ExitFunctionSuspendResumePoint with the current registers,
++     * Wine's NtContinue waits there until the thread is resumed (InSimulation is already 0).
++     * No trap: a debugger sees a brk before the process does, and StikDebug's script stays
++     * attached for the whole run and resumes an unknown brk without skipping it.
++     * SP can be 8 mod 16, the context goes below it. x16 = the doorbell, x17 is free. */
+ ExitFunctionSuspendPoint:
+-    brk     #0xCAFE
++    str     wzr, [x16]
++    mov     x16, sp
++    sub     x17, x16, #ARM64_CTX_SIZE
++    and     sp,  x17, #~0xf
++    save_arm64_context 16
++    adr     x16, ExitFunctionSuspendResumePoint
++    str     x16, [sp, #ARM64_CTX_PC]
++    mov     x0,  sp
++    mov     w1,  #0
++    bl      Box64EC_NtContinueNative
++    /* only reached if NtContinue failed */
++    mov     w0,  #0xec09
++    bl      Box64EC_FatalEnterJit
++    b       .
++
++#ifdef DYNAREC
++    /* The JIT calls this (BL, through a stub) when it finds the doorbell set, at a block entry or before a backward
++     * jump, with the guest registers in the JIT map and SP at the JIT frame. x1 is free and x30 is
++     * the address after the BL. Does not return. Was a UDF, which a debugger sees first too. */
++    .globl arm64_ec_jit_suspend
++arm64_ec_jit_suspend:
++    mov     x1,  sp
++    sub     sp,  sp, #ARM64_CTX_SIZE
++    save_arm64_context 1
++    sub     x1,  x30, #4                 /* the BL, to find the x64 instruction */
++    str     x1,  [sp, #ARM64_CTX_PC]
++    mov     x0,  sp
++    bl      Box64EC_JitSuspend
++    mov     w0,  #0xec09
++    bl      Box64EC_FatalEnterJit
++    b       .
++#endif
+ 
+     /* Continue into KiUser (or any PC) with SP = frame.
+      * x0 = PC, x1 = SP. Used by STATUS_EMULATION_SYSCALL (H62). */

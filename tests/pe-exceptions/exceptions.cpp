@@ -6,7 +6,12 @@
  * suspend_context: GetThreadContext of a suspended thread must give an Rsp inside its stack
  * (box64ec reported its emulator stack before patches/box64/0033; Chromium's sampling profiler
  * then faulted copying the stack).
- * Usage: exceptions-x86_64.exe [test]   (no argument: all tests; exit code = number of failures) */
+ * suspend_state, suspend_set: the registers of a suspended thread survive, and SetThreadContext
+ * redirects it (docs/m5/suspend-context.md).
+ * Usage: exceptions-x86_64.exe [test]   (no argument: all tests; exit code = number of failures).
+ * EXC_DELAY=<ms>: wait first, to attach a debugger
+ * EXC_ROUNDS=<n>: suspends in suspend_context and suspend_state (default 10000; about 25 ms each on
+ * the phone with lldb attached, every suspend is a signal that goes through the debugger) */
 #include <winsock2.h>
 #include <windows.h>
 #include <iphlpapi.h>
@@ -19,6 +24,7 @@
 static int failures;
 #define CHECK(c, ...) do { if (!(c)) { printf("  FAIL: " __VA_ARGS__); printf("\n"); failures++; } } while (0)
 static const int N = 2000;
+static int suspend_rounds = 10000;   /* EXC_ROUNDS */
 
 static __attribute__((noinline)) void *sp_now(void) { volatile char c; return (void *)&c; }
 
@@ -270,7 +276,7 @@ static void test_suspend_context(void)
     printf("  target stack %p-%p\n", dealloc, base);
     static char copy[1 << 20];
     int bad = 0, samples = 0;
-    for (int i = 0; i < 10000; i++)
+    for (int i = 0; i < suspend_rounds; i++)
     {
         if (SuspendThread(t) == (DWORD)-1) { CHECK(0, "SuspendThread"); break; }
         CONTEXT ctx = {}; ctx.ContextFlags = CONTEXT_FULL;
@@ -306,6 +312,110 @@ static void test_suspend_context(void)
     CHECK(samples > 0, "no samples");
 }
 
+/* 9b. the registers of a suspended thread survive: x64 loops with known results in integer, SSE and x87
+ * registers, and native calls (through the entry and exit thunks), while another thread suspends it. */
+static volatile LONG stop_state, state_rounds, state_wrong;
+static DWORD WINAPI state_target(void *arg)
+{
+    HANDLE ev = CreateEventW(NULL, TRUE, TRUE, NULL);
+    SetEvent(ev);
+    while (!stop_state)
+    {
+        unsigned long long a = 1, b = 0x123456789abcdefULL;
+        double d = 0.0; long double l = 0.0L;
+        for (int i = 1; i <= 3000; i++)
+        {
+            a = a * 6364136223846793005ULL + i; b ^= a >> 7; b = b << 5 | b >> 59;
+            d += i * 0.5; l += i;
+        }
+        static unsigned long long a0, b0;
+        if (!a0) { a0 = a; b0 = b; }
+        char buf[64];
+        int n = sprintf(buf, "%d %s %.1f", 4242, "text", d);
+        DWORD w = WaitForSingleObject(ev, 1000);
+        LARGE_INTEGER c;
+        BOOL q = QueryPerformanceCounter(&c);
+        if (a != a0 || b != b0 || d != 2250750.0 || l != 4501500.0L || w || !q ||
+            n != 19 || strcmp(buf, "4242 text 2250750.0"))
+            if (InterlockedIncrement(&state_wrong) <= 5)
+                printf("  wrong: a %llx/%llx b %llx/%llx d %.17g l %.17g (off by %g) wait %lu q %d n %d \"%s\"\n",
+                       a, a0, b, b0, d, (double)l, (double)(l - 4501500.0L), w, q, n, buf);
+        InterlockedIncrement(&state_rounds);
+    }
+    CloseHandle(ev);
+    return 0;
+}
+static void test_suspend_state(void)
+{
+    HANDLE t = CreateThread(NULL, 0, state_target, NULL, 0, NULL);
+    while (state_rounds < 3) Sleep(1);
+    LONG first = state_rounds;
+    int samples = 0;
+    for (int i = 0; i < suspend_rounds; i++)
+    {
+        SuspendThread(t);
+        CONTEXT ctx = {}; ctx.ContextFlags = CONTEXT_FULL;
+        if (i % 4)                                                  /* or suspend/resume without waiting for it */
+        {
+            if (GetThreadContext(t, &ctx)) samples++;
+            else { CHECK(0, "round %d: GetThreadContext %lu", i, GetLastError()); break; }
+        }
+        ResumeThread(t);
+        if (!(i % 16)) Sleep(1);
+    }
+    stop_state = 1;
+    CHECK(!WaitForSingleObject(t, 20000), "the thread did not end"); CloseHandle(t);
+    printf("  %d samples, %ld rounds, %ld wrong\n", samples, state_rounds - first, state_wrong);
+    CHECK(samples == suspend_rounds - (suspend_rounds + 3) / 4, "%d samples", samples);
+    CHECK(!state_wrong, "%ld rounds with wrong results", state_wrong);
+}
+
+#if defined(__x86_64__) && !defined(__arm64ec__)
+/* 9c. SetThreadContext of a suspended thread in x64 code (how .NET's GC redirects a thread): the loop
+ * only ends when Rbx is changed from outside, then the thread goes on at the new Rip. */
+static volatile LONG redirect_state;
+static DWORD WINAPI redirect_target(void *arg)
+{
+    unsigned long long marker = 0;
+    __asm__ __volatile__("xorl %%ebx, %%ebx\n\t"
+                         "leaq 2f(%%rip), %%rdx\n\t"
+                         "movl $1, %1\n"
+                         "1:\tincq %%rax\n\t"
+                         "testq %%rbx, %%rbx\n\t"
+                         "jz 1b\n\t"
+                         "xorl %%ebx, %%ebx\n\t"        /* skipped by the new Rip */
+                         "2:\tmovq %%rbx, %0\n"
+                         : "=r"(marker), "=m"(redirect_state) : : "rax", "rbx", "rdx", "cc", "memory");
+    return marker == 0x1122334455667788ULL ? 77 : 1;
+}
+static void test_suspend_set(void)
+{
+    int ok = 0;
+    for (int i = 0; i < 200; i++)
+    {
+        redirect_state = 0;
+        HANDLE t = CreateThread(NULL, 0, redirect_target, NULL, 0, NULL);
+        while (!redirect_state) SwitchToThread();
+        for (int n = 0; n < i % 5; n++) SwitchToThread();
+        CONTEXT ctx = {}; ctx.ContextFlags = CONTEXT_FULL;
+        SuspendThread(t);
+        if (GetThreadContext(t, &ctx))
+        {
+            ctx.Rbx = 0x1122334455667788ULL;
+            ctx.Rip = ctx.Rdx;
+            CHECK(SetThreadContext(t, &ctx), "SetThreadContext %lu", GetLastError());
+        }
+        ResumeThread(t);
+        DWORD code = 0;
+        if (WaitForSingleObject(t, 5000)) { CHECK(0, "round %d: the thread did not leave the loop", i); break; }
+        GetExitCodeThread(t, &code); CloseHandle(t);
+        ok += code == 77;
+    }
+    printf("  %d of 200 threads redirected\n", ok);
+    CHECK(ok == 200, "%d of 200", ok);
+}
+#endif
+
 /* 10. not a check: a CPU-bound x64 loop, to tell the dynarec from the interpreter (BOX64_DYNAREC=0) */
 static void test_spin(void)
 {
@@ -318,12 +428,18 @@ static const struct { const char *name; void (*fn)(void); } tests[] = {
     { "veh_continue", test_veh_continue }, { "guard_page", test_guard_page }, { "cxx", test_cxx },
     { "nested", test_nested }, { "stack_growth", test_stack_growth },
     { "continue_handler", test_continue_handler }, { "system_fonts", test_system_fonts }, { "tcp_owner", test_tcp_owner },
-    { "suspend_context", test_suspend_context }, { "spin", test_spin },
+    { "suspend_context", test_suspend_context }, { "suspend_state", test_suspend_state },
+#if defined(__x86_64__) && !defined(__arm64ec__)
+    { "suspend_set", test_suspend_set },
+#endif
+    { "spin", test_spin },
 };
 
 int main(int argc, char **argv)
 {
     setvbuf(stdout, NULL, _IONBF, 0);
+    if (getenv("EXC_ROUNDS")) suspend_rounds = atoi(getenv("EXC_ROUNDS"));
+    if (getenv("EXC_DELAY")) Sleep(atoi(getenv("EXC_DELAY")));   /* ms, time to attach a debugger */
     for (auto &t : tests)
     {
         if (argc > 1 && strcmp(argv[1], t.name)) continue;

@@ -1,0 +1,105 @@
+From 0bd7bb26367e228b087e2960d80268c778a5c67b Mon Sep 17 00:00:00 2001
+From: WiniOS <winios@localhost>
+Date: Tue, 22 Dec 2026 12:18:49 +1100
+Subject: [PATCH 40/41] WINIOS: Box64EC: Don't suspend the interpreter at an
+ ARM64EC address
+
+Box64EC_HandleSuspend passes the emulated registers to NtContinue, with
+Pc = RIP. The interpreter polls the doorbell (after a taken branch, and in
+run_emu) before CheckExec looks at the new page, so right after a CALL into
+an ARM64EC DLL RIP is the native function. NtContinue then resumes there
+natively, without the entry thunk: SP is still 8 mod 16 with the x64 return
+address on the stack and LR is not set, and the first SP-relative store
+takes an SP alignment fault, reported as a read of address 0
+(SwitchToThread+0, __stdio_common_vsprintf+4). The dynarec only polls in x64
+code, so it did not hit this, but it runs single instructions in the
+interpreter too.
+
+If RIP is ARM64EC code, leave the emulator as for any native call and keep
+the doorbell set: ExitFunctionEC suspends the thread before it switches to
+native code.
+
+Also:
+- reset the abandoned run (jmpbuf, enter_depth) for the interpreter's
+  suspends too, as was done for the JIT's: NtContinue does not come back;
+- keep InSimulation set until ExitFunctionEC on the normal way out of
+  enter_jit. It was cleared while SP was still on the emulator stack, so a
+  suspend there reported the emulator stack as Rsp (1 of 190000 samples).
+
+tests/pe-exceptions suspend_context and suspend_state with BOX64_DYNAREC=0:
+crash in every run before, pass after.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ wine/box64ec/box64ec_transition.c | 23 +++++++++++------------
+ wine/box64ec/module.S             |  7 +++----
+ 2 files changed, 14 insertions(+), 16 deletions(-)
+
+diff --git a/wine/box64ec/box64ec_transition.c b/wine/box64ec/box64ec_transition.c
+index 0b3cef0..04325a4 100644
+--- a/wine/box64ec/box64ec_transition.c
++++ b/wine/box64ec/box64ec_transition.c
+@@ -205,18 +205,6 @@ static box64ec_callback_activation_t* find_callback_activation(
+     return NULL;
+ }
+ 
+-void Box64EC_ClearInSimulationIfOutermost(void)
+-{
+-    CHPE_V2_CPU_AREA_INFO* area = Box64EC_GetCpuArea();
+-    box64ec_thr_t* t = Box64EC_GetThreadState();
+-    if (!area)
+-        return;
+-    /* Inner EnterX64 has already decremented depth on return. */
+-    if (t && t->enter_depth > 0)
+-        return;
+-    area->InSimulation = FALSE;
+-}
+-
+ int Box64EC_IsEmulatorStackAddress(uint64_t addr)
+ {
+     CHPE_V2_CPU_AREA_INFO* area = Box64EC_GetCpuArea();
+@@ -242,6 +230,17 @@ void Box64EC_HandleSuspend(x64emu_t* emu)
+ 
+     if (!area || !emu)
+         return;
++    /* The x64 code has just called or returned into ARM64EC code (the interpreter polls the
++     * doorbell before it looks at the new page). NtContinue to that address would run the native
++     * function straight away, without its entry thunk: SP still 8 mod 16 with the return address on
++     * the stack, LR not set. Leave the emulator instead, with the doorbell still set: ExitFunctionEC
++     * suspends the thread before it switches to native code. */
++    if (Box64EC_IsEcCode(R_RIP)) {
++        Box64EC_RequestExitToNative(emu, R_RIP);
++        return;
++    }
++    /* does not return from here: the emulator starts again at the bottom of its stack */
++    Box64EC_ResetAbandonedEmuRun(Box64EC_GetThreadState(), emu);
+     emu_to_arm64_ec_packed(emu, &context);
+     /* LDMXCSR updates emulator state without necessarily updating host state. */
+     Box64EC_ApplyLiveMxcsr(emu);
+diff --git a/wine/box64ec/module.S b/wine/box64ec/module.S
+index 482f61f..2e0f6f5 100644
+--- a/wine/box64ec/module.S
++++ b/wine/box64ec/module.S
+@@ -22,7 +22,6 @@
+     .extern Box64EC_ApplyContextMxcsr
+     .extern Box64EC_NoteEntryFrame
+     .extern Box64EC_NoteEnterBoundary
+-    .extern Box64EC_ClearInSimulationIfOutermost
+     .extern Box64EC_EcCodeBitmapLimit
+ #ifdef DYNAREC
+     .extern Box64EC_FastCallback
+@@ -501,11 +500,11 @@ enter_jit_frame:
+     /* Restore guest state onto live EC buddies */
+     ldr_teb  x17, 0x1788
+     ldr     x16, [x17, #0x18]
+-    /* Still on emu stack - safe for C (must clear BEFORE guest SP restore:
+-     * guest SP is typically 8-mod-16 → DATATYPE_MISALIGNMENT on AAPCS64). */
++    /* Still on emu stack - safe for C (guest SP is typically 8-mod-16 → DATATYPE_MISALIGNMENT
++     * on AAPCS64). InSimulation stays 1 until ExitFunctionEC, after the switch to the guest
++     * stack: with 0 here a suspend would report this SP as the guest's Rsp. */
+     mov     x0, x16
+     bl      Box64EC_ApplyContextMxcsr
+-    bl      Box64EC_ClearInSimulationIfOutermost
+     ldp     x12, x15, [sp, #0x70]
+     mov     x16, x19
+ 
