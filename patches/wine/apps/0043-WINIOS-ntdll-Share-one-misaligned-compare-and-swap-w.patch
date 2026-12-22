@@ -1,0 +1,356 @@
+From ab1322f2b587a9e8414634671937917392b2b05b Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Tue, 22 Dec 2026 13:00:00 +1100
+Subject: [PATCH] WINIOS: ntdll: Share one misaligned compare-and-swap with box64ec.
+
+Follow-up to "ntdll: Handle misaligned synchronization objects of x86-64 code on ARM64EC":
+
+- One mechanism for every misaligned object: compare-and-swap of the aligned 16-byte granule
+  (LDAXP/STLXP) when the value is inside one, otherwise a spin lock hashed on the 16-byte
+  boundary around the two granules. It needs nothing from the CPU for misaligned addresses.
+- ntdll exports it as __wine_winios_misaligned_cmpxchg, so that LOCK instructions translated by
+  box64ec.dll and ntdll's own objects exclude each other, also across 16 bytes.
+- Acquire loads (LDAPR/LDAR) fault across 16 bytes: read misaligned run-once blocks with
+  sync_read_ptr_acquire(), and OVERLAPPED.Internal with a plain load and a barrier in
+  kernelbase and ws2_32. write_status_release() does the same for IO_STATUS_BLOCK.Status on the
+  Unix side.
+---
+ dlls/kernelbase/file.c         |   6 +-
+ dlls/ntdll/ntdll.spec          |   1 +
+ dlls/ntdll/sync.c              | 130 +++++++++++++++++++++++++++++++----------
+ dlls/ntdll/unix/unix_private.h |  16 ++++-
+ dlls/ws2_32/socket.c           |   3 +-
+ include/wine/winios.h          |   4 ++
+ 6 files changed, 123 insertions(+), 37 deletions(-)
+
+diff --git a/dlls/kernelbase/file.c b/dlls/kernelbase/file.c
+index 7b0f0a6..21db3bf 100644
+--- a/dlls/kernelbase/file.c
++++ b/dlls/kernelbase/file.c
+@@ -3360,7 +3360,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetOverlappedResult( HANDLE file, LPOVERLAPPED ove
+ 
+     /* Paired with the write-release in set_async_iosb() in ntdll; see the
+      * latter for details. */
+-    status = ReadAcquire( (LONG *)&overlapped->Internal );
++    status = ReadNoFence( (LONG *)&overlapped->Internal );  /* not ReadAcquire: x86-64 code may misalign it */
++    MemoryBarrier();
+     if (status == STATUS_PENDING)
+     {
+         if (!wait)
+@@ -3404,7 +3405,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH GetOverlappedResultEx( HANDLE file, OVERLAPPED *ov
+     {
+         /* Paired with the write-release in set_async_iosb() in ntdll; see the
+          * latter for details. */
+-        status = ReadAcquire( (LONG *)&overlapped->Internal );
++        status = ReadNoFence( (LONG *)&overlapped->Internal );  /* not ReadAcquire: x86-64 code may misalign it */
++        MemoryBarrier();
+     }
+ 
+     if (timeout && status == STATUS_PENDING)
+diff --git a/dlls/ntdll/ntdll.spec b/dlls/ntdll/ntdll.spec
+index ebe3a00..9bdaef5 100644
+--- a/dlls/ntdll/ntdll.spec
++++ b/dlls/ntdll/ntdll.spec
+@@ -1777,6 +1777,7 @@
+ @ stdcall -arch=win64 __wine_winios_jit_alloc(long ptr ptr)
+ @ stdcall -arch=win64 __wine_winios_jit_free(ptr)
+ @ stdcall -arch=win64 __wine_winios_host_page_size()
++@ stdcall -arch=win64 __wine_winios_misaligned_cmpxchg(ptr int64 int64 long)
+ @ stdcall __wine_ctrl_routine(ptr)
+ @ extern -private __wine_syscall_dispatcher
+ @ extern -private __wine_unix_call_dispatcher
+diff --git a/dlls/ntdll/sync.c b/dlls/ntdll/sync.c
+index 3766cac..d6bbc6d 100644
+--- a/dlls/ntdll/sync.c
++++ b/dlls/ntdll/sync.c
+@@ -34,6 +34,7 @@
+ #include "wine/debug.h"
+ #include "wine/list.h"
+ #include "wine/exception.h"
++#include "wine/winios.h"
+ #include "ntdll_misc.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(sync);
+@@ -43,29 +44,31 @@ WINE_DECLARE_DEBUG_CHANNEL(relay);
+  *
+  * x86-64 code may put a critical section, SRW lock, condition variable, run-once block or barrier
+  * at any address: x86 locked instructions work at every alignment, so Windows x64 accepts that.
+- * ARM64 exclusive (LDXR/STXR) and LSE atomic instructions raise an alignment fault on a misaligned
+- * address instead (Apple cores tolerate one inside a 16-byte granule, never one that crosses 16
+- * bytes). In an x86-64 process (ARM64EC) those objects therefore go through sync_cmpxchg() and
+- * friends: an aligned object costs one extra test and keeps the inline atomic; a misaligned one
+- * takes misaligned_cmpxchg(), a compare-and-swap that every other operation is built on:
++ * On ARM64 no atomic instruction works across a 16-byte boundary (alignment fault), and exclusive
++ * pairs (LDXR/STXR) on a misaligned address are not architected at all: they fault or, on some
++ * Apple cores, run without being atomic. In an x86-64 process (ARM64EC) those objects therefore go
++ * through sync_cmpxchg() and friends: an aligned object costs one extra test and keeps the inline
++ * atomic; a misaligned one takes misaligned_cmpxchg(), a compare-and-swap that every other
++ * operation is built on:
+  *
+- *  - inside one 16-byte granule: a 16-byte exclusive pair (LDAXP/STLXP) on the granule. That is
+- *    single-copy atomic, so it is exact, also against atomics on other fields of the granule and
+- *    against the emulator's atomics for x86 code (Box64 uses ordinary exclusives or LSE atomics
+- *    there, which the hardware allows inside 16 bytes).
++ *  - inside one 16-byte granule: an aligned 16-byte compare-and-swap of the granule (CASPAL, or
++ *    LDAXP/STLXP without LSE). That is single-copy atomic on every ARM64 processor, so it is exact,
++ *    also against atomics and plain stores on other fields of the granule.
+  *  - across 16 bytes no instruction is atomic. Under a spin lock hashed on the 16-byte boundary
+  *    being crossed, the part in the second granule is read, the part in the first granule is
+- *    compared and replaced with a 16-byte exclusive pair, then the second part is stored. Exact
+- *    between callers here, and against atomics on fields that lie entirely in the first granule
+- *    (e.g. the waiter count of an SRW lock whose lock word crosses 16 bytes). Not exact against
+- *    concurrent x86 locked instructions on the same bytes: Box64 handles those with its own
+- *    best-effort scheme (an exclusive on the first byte, then a plain store of the whole value),
+- *    which can't take this lock; see docs/m5/misaligned-atomics.md. Plain readers may see a torn
+- *    value while an update is under way, which the compare-and-swap loops tolerate.
++ *    compared and replaced as above, then the bytes of the second granule that change are stored.
++ *    Exact between all users of this function, and against atomics on fields that lie entirely in
++ *    the first granule (e.g. the waiter count of an SRW lock whose lock word crosses 16 bytes).
++ *    Plain readers may see a torn value while an update is under way, which the compare-and-swap
++ *    loops tolerate.
+  *
+- * Other architectures, and native ARM64 processes (Windows on ARM requires natural alignment
+- * there too), use the plain Interlocked functions. */
+-#ifdef __arm64ec__
++ * The x86-64 emulator (box64ec.dll) uses the same function for every misaligned locked instruction
++ * through the export __wine_winios_misaligned_cmpxchg, so x86 code and ntdll share the spin locks.
++ * Docs: WiniOS docs/m5/misaligned-atomics.md
++ *
++ * Native ARM64 processes (Windows on ARM requires natural alignment there too) and other
++ * architectures use the plain Interlocked functions. */
++#if defined(__aarch64__) || defined(__arm64ec__)
+ 
+ static LONG misaligned_spinlocks[64];
+ 
+@@ -76,6 +79,15 @@ static LONG misaligned_spinlocks[64];
+ #define MISALIGNED_PATH __attribute__((noinline, cold))
+ #endif
+ 
++/* the spin lock for the 16-byte boundary at 'boundary' */
++static inline LONG *misaligned_lock( ULONG_PTR boundary )
++{
++    LONG *lock = &misaligned_spinlocks[(boundary >> 4) % ARRAY_SIZE(misaligned_spinlocks)];
++    while (InterlockedCompareExchange( lock, 1, 0 ))
++        while (ReadNoFence( lock )) YieldProcessor();
++    return lock;
++}
++
+ static ULONG64 MISALIGNED_PATH misaligned_cmpxchg( volatile void *ptr, ULONG64 xchg, ULONG64 cmp, unsigned int size )
+ {
+     ULONG_PTR addr = (ULONG_PTR)ptr, off = addr & 15;
+@@ -84,17 +96,17 @@ static ULONG64 MISALIGNED_PATH misaligned_cmpxchg( volatile void *ptr, ULONG64 x
+     unsigned int shift = off * 8, low_bytes = min( 16 - off, size ), i;
+     ULONG64 low_mask = low_bytes == 8 ? ~(ULONG64)0 : ((ULONG64)1 << (low_bytes * 8)) - 1;
+     volatile BYTE *next = (volatile BYTE *)(granule + 1);
+-    unsigned __int128 old = *granule, new;   /* a torn first guess only makes the CAS fail */
++    unsigned __int128 old, new;
+     LONG *lock = NULL;
+ 
+     xchg &= mask;
+     cmp &= mask;
+     if (low_bytes < size)   /* crosses into the next granule */
+     {
+-        lock = &misaligned_spinlocks[((ULONG_PTR)next >> 4) % ARRAY_SIZE(misaligned_spinlocks)];
+-        while (InterlockedCompareExchange( lock, 1, 0 )) YieldProcessor();
++        lock = misaligned_lock( (ULONG_PTR)next );
+         for (i = 0; i < size - low_bytes; i++) high |= (ULONG64)next[i] << (i * 8);
+     }
++    old = *granule;   /* a torn first guess only makes the CAS fail */
+     for (;;)
+     {
+         cur = ((ULONG64)(old >> shift) & low_mask) | (lock ? high << (low_bytes * 8) : 0);
+@@ -107,13 +119,63 @@ static ULONG64 MISALIGNED_PATH misaligned_cmpxchg( volatile void *ptr, ULONG64 x
+     }
+     if (lock)
+     {
++        /* bytes that keep their value are not written: a plain store to them by code that does not
++         * take the lock is then not undone */
+         if (cur == cmp)
+-            for (i = 0; i < size - low_bytes; i++) next[i] = (BYTE)(xchg >> ((low_bytes + i) * 8));
+-        __atomic_store_n( lock, 0, __ATOMIC_SEQ_CST );
++            for (i = 0; i < size - low_bytes; i++)
++            {
++                BYTE val = (BYTE)(xchg >> ((low_bytes + i) * 8));
++                if (val != (BYTE)(high >> (i * 8))) next[i] = val;
++            }
++        __atomic_store_n( lock, 0, __ATOMIC_RELEASE );
++        /* x86 locked instructions are full barriers; the store of the second part is a plain one */
++        __asm__ __volatile__( "dmb ish" ::: "memory" );
+     }
+     return cur;
+ }
+ 
++/***********************************************************************
++ *           __wine_winios_misaligned_cmpxchg   (NTDLL.@)
++ *
++ * Compare-and-swap of 2, 4 or 8 bytes at any address; returns the old value (zero-extended).
++ * Used by box64ec.dll for x86 locked instructions. The caller makes sure that all bytes are
++ * writable: a fault in here would leave a spin lock held.
++ */
++ULONG64 WINAPI __wine_winios_misaligned_cmpxchg( void *ptr, ULONG64 xchg, ULONG64 cmp, ULONG size )
++{
++    return misaligned_cmpxchg( ptr, xchg, cmp, size );
++}
++
++#elif defined(_WIN64)
++
++ULONG64 WINAPI __wine_winios_misaligned_cmpxchg( void *ptr, ULONG64 xchg, ULONG64 cmp, ULONG size )
++{
++    switch (size)
++    {
++    case 2:  return (USHORT)InterlockedCompareExchange16( ptr, xchg, cmp );
++    case 4:  return (ULONG)InterlockedCompareExchange( ptr, xchg, cmp );
++    default: return InterlockedCompareExchange64( ptr, xchg, cmp );
++    }
++}
++
++#endif
++
++#ifdef __arm64ec__
++
++/* Load-acquire of 4 or 8 bytes at a misaligned address (LDAR and LDAPR fault across 16 bytes, like
++ * the atomics). A value that crosses 16 bytes is read under the lock: misaligned_cmpxchg() writes
++ * it in two steps, and e.g. half of a run-once context must not be taken for the whole. */
++static ULONG64 MISALIGNED_PATH misaligned_read( const volatile void *ptr, unsigned int size )
++{
++    ULONG_PTR addr = (ULONG_PTR)ptr, last = addr + size - 1;
++    LONG *lock = (addr ^ last) & ~(ULONG_PTR)15 ? misaligned_lock( last & ~(ULONG_PTR)15 ) : NULL;
++    ULONG64 val = size == 8 ? *(const volatile ULONG64 *)ptr : *(const volatile ULONG *)ptr;
++
++    if (lock) __atomic_store_n( lock, 0, __ATOMIC_RELEASE );
++    __asm__ __volatile__( "dmb ish" ::: "memory" );
++    return val;
++}
++
+ /* The address goes through an empty asm statement: the compiler otherwise assumes that a pointer to
+  * a structure is aligned for its type and drops the test. */
+ static inline BOOL is_misaligned( const volatile void *ptr, ULONG_PTR size )
+@@ -162,11 +224,14 @@ static inline short sync_add16( short volatile *dest, short val )   /* returns t
+ 
+ static inline LONG sync_read_acquire( LONG volatile *src )
+ {
+-    LONG val;
+-    if (!IS_MISALIGNED( src )) return ReadAcquire( src );
+-    val = *src;
+-    __asm__ __volatile__( "dmb ish" ::: "memory" );
+-    return val;
++    if (IS_MISALIGNED( src )) return (LONG)misaligned_read( src, 4 );
++    return ReadAcquire( src );
++}
++
++static inline void *sync_read_ptr_acquire( void * volatile *src )
++{
++    if (IS_MISALIGNED( src )) return (void *)misaligned_read( src, 8 );
++    return ReadPointerAcquire( src );
+ }
+ 
+ static inline void sync_write_release( LONG volatile *dest, LONG val )
+@@ -183,6 +248,7 @@ static inline void sync_write_release( LONG volatile *dest, LONG val )
+ #define sync_xchg(dest, val) InterlockedExchange( dest, val )
+ #define sync_add16(dest, val) InterlockedExchangeAdd16( dest, val )
+ #define sync_read_acquire(src) ReadAcquire( src )
++#define sync_read_ptr_acquire(src) ReadPointerAcquire( src )
+ #define sync_write_release(dest, val) WriteRelease( dest, val )
+ 
+ #endif  /* __arm64ec__ */
+@@ -208,7 +274,7 @@ DWORD WINAPI RtlRunOnceBeginInitialize( RTL_RUN_ONCE *once, ULONG flags, void **
+ {
+     if (flags & RTL_RUN_ONCE_CHECK_ONLY)
+     {
+-        ULONG_PTR val = (ULONG_PTR)ReadPointerAcquire( &once->Ptr );
++        ULONG_PTR val = (ULONG_PTR)sync_read_ptr_acquire( &once->Ptr );
+ 
+         if (flags & RTL_RUN_ONCE_ASYNC) return STATUS_INVALID_PARAMETER;
+         if ((val & 3) != 2) return STATUS_UNSUCCESSFUL;
+@@ -218,7 +284,7 @@ DWORD WINAPI RtlRunOnceBeginInitialize( RTL_RUN_ONCE *once, ULONG flags, void **
+ 
+     for (;;)
+     {
+-        ULONG_PTR next, val = (ULONG_PTR)ReadPointerAcquire( &once->Ptr );
++        ULONG_PTR next, val = (ULONG_PTR)sync_read_ptr_acquire( &once->Ptr );
+ 
+         switch (val & 3)
+         {
+@@ -263,7 +329,7 @@ DWORD WINAPI RtlRunOnceComplete( RTL_RUN_ONCE *once, ULONG flags, void *context
+ 
+     for (;;)
+     {
+-        ULONG_PTR val = (ULONG_PTR)ReadPointerAcquire( &once->Ptr );
++        ULONG_PTR val = (ULONG_PTR)sync_read_ptr_acquire( &once->Ptr );
+ 
+         switch (val & 3)
+         {
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 92778ff..e2eda19 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -561,6 +561,18 @@ static inline BOOL in_wow64_call(void)
+     return is_win64 && is_wow64();
+ }
+ 
++/* WriteRelease() that also works at a misaligned address: x86-64 programs may put an OVERLAPPED or
++ * IO_STATUS_BLOCK anywhere, and STLR faults across 16 bytes. */
++static inline void write_status_release( volatile NTSTATUS *dest, NTSTATUS status )
++{
++    if (!((ULONG_PTR)dest & (sizeof(*dest) - 1))) WriteRelease( (volatile LONG *)dest, status );
++    else
++    {
++        MemoryBarrier();
++        *dest = status;
++    }
++}
++
+ static inline void set_async_iosb( client_ptr_t iosb, NTSTATUS status, ULONG_PTR info )
+ {
+     if (!iosb) return;
+@@ -587,13 +599,13 @@ static inline void set_async_iosb( client_ptr_t iosb, NTSTATUS status, ULONG_PTR
+     {
+         IO_STATUS_BLOCK32 *io = wine_server_get_ptr( iosb );
+         io->Information = info;
+-        WriteRelease( &io->Status, status );
++        write_status_release( &io->Status, status );
+     }
+     else
+     {
+         IO_STATUS_BLOCK *io = wine_server_get_ptr( iosb );
+         io->Information = info;
+-        WriteRelease( &io->Status, status );
++        write_status_release( &io->Status, status );
+     }
+ }
+ 
+diff --git a/dlls/ws2_32/socket.c b/dlls/ws2_32/socket.c
+index 8ed9742..f6d40a4 100644
+--- a/dlls/ws2_32/socket.c
++++ b/dlls/ws2_32/socket.c
+@@ -4021,7 +4021,8 @@ BOOL WINAPI WSAGetOverlappedResult( SOCKET s, LPWSAOVERLAPPED lpOverlapped,
+ 
+     /* Paired with the write-release in set_async_iosb() in ntdll; see the
+      * latter for details. */
+-    status = ReadAcquire( (LONG *)&lpOverlapped->Internal );
++    status = ReadNoFence( (LONG *)&lpOverlapped->Internal );  /* not ReadAcquire: x86-64 code may misalign it */
++    MemoryBarrier();
+     if (status == STATUS_PENDING)
+     {
+         if (!fWait)
+diff --git a/include/wine/winios.h b/include/wine/winios.h
+index ac716e1..eb6d637 100644
+--- a/include/wine/winios.h
++++ b/include/wine/winios.h
+@@ -56,10 +56,14 @@
+ NTSTATUS WINAPI __wine_winios_jit_alloc( SIZE_T size, void **rx, void **rw );
+ NTSTATUS WINAPI __wine_winios_jit_free( void *rx );
+ ULONG    WINAPI __wine_winios_host_page_size(void);
++/* Compare-and-swap of 2, 4 or 8 writable bytes at any address, returns the old value. ntdll uses the
++ * same function (and spin locks) for misaligned synchronization objects of x86-64 programs. */
++ULONG64  WINAPI __wine_winios_misaligned_cmpxchg( void *ptr, ULONG64 xchg, ULONG64 cmp, ULONG size );
+ 
+ typedef NTSTATUS (WINAPI *winios_jit_alloc_t)( SIZE_T, void **, void ** );
+ typedef NTSTATUS (WINAPI *winios_jit_free_t)( void * );
+ typedef ULONG    (WINAPI *winios_host_page_size_t)(void);
++typedef ULONG64  (WINAPI *winios_misaligned_cmpxchg_t)( void *, ULONG64, ULONG64, ULONG );
+ 
+ #endif /* WINE_UNIX_LIB */
+ 
+-- 
+winios

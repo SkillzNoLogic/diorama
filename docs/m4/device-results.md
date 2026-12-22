@@ -149,3 +149,14 @@ Measuring notes:
   Compare builds back to back and use that row as the heat check.
 - Runs without any `-wine...` argument need `PASS_SIGNALS=1`, or lldb stops at SIGUSR2.
 - Tests that fault thousands of times crawl under lldb (about 28 ms per fault): use `-wine-jit=detach`.
+
+### Follow-up the same day: misaligned `lock` operations and CPU features (Wine 0042, 0043; Box64 0034)
+
+On iOS nothing filled in the CPU part of the user shared data, so every ARM64 feature read as missing
+and Box64 used a fallback that loses updates (`docs/m5/misaligned-atomics.md` section 10).
+
+| Test | Result |
+|---|---|
+| `probe-aarch64 features` | LSE, LSE2, LRCPC, CRYPTO, CRC32 all 1 (LSE, LSE2, LRCPC were 0) |
+| `atomics-x86_64 here` (all cases in one process) | **328 of 328**, with JIT and without |
+| Regression: `perf-x86_64` both modes, `calltest` both, .NET both, Notepad++ both, Doom, HTTPS | pass; 0 mismatches, same speed; .NET with JIT 5.1 s (one run) |

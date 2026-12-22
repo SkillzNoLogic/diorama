@@ -113,8 +113,10 @@ the app compiles for iOS. Nothing installed. Combined Box64 on the Mac: tests/pe
 
 **2026-12-22, midday: the queue below has run on the phone** (items 1 to 6; item 7 is the owner's).
 Results: `docs/m4/device-results.md`, last section. The phone now has this build plus 3 drawables and
-GnuTLS by default. Open from it: `suspend_context` crash, `brk #0xcafe` under a debugger, misaligned
-`lock` operations (CPU features reported as missing).
+GnuTLS by default. Open from it: `suspend_context` crash, `brk #0xcafe` under a debugger, and
+misaligned `lock` operations, **fixed the same day** (Wine 0042/0043, Box64 0034: 328 of 328 on the
+phone; the phone runs `build/box64-ios-0034`, rebuild `build/box64-ios-perf-lto-a12` before staging
+with the defaults).
 
 ### Phone test queue for the next session (in this order)
 1. Install the staged build. Regression: Notepad++ x64 (no JIT and JIT), dnhello, wasapi, input

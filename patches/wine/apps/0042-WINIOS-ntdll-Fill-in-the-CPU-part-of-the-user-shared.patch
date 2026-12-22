@@ -1,0 +1,34 @@
+From ab1322f2b587a9e8414634671937917392b2b05b Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Tue, 22 Dec 2026 13:00:00 +1100
+Subject: [PATCH] WINIOS: ntdll: Fill in the CPU part of the user shared data on iOS.
+
+virtual_init_user_shared_data() fills in the CPU part of KUSER_SHARED_DATA (ProcessorFeatures,
+XState, processor count, physical pages, ...). Its only caller is run_wineboot(), which is not
+compiled on iOS, so there every IsProcessorFeaturePresent() of an ARM64 feature was FALSE.
+box64ec.dll then used no LSE atomics, no AES/PMULL/SHA/CRC32 instructions and its fallbacks for
+CPUs without LSE2, which lose updates of misaligned LOCK operations.
+
+Call it for the first process of a session instead. The fields that wineboot itself writes
+(NtMajorVersion, NtBuildNumber, NtSystemRoot, ...) are still not set on iOS.
+---
+ dlls/ntdll/unix/env.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+index eb5b1af..1de2792 100644
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -1952,6 +1952,10 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
+     env[env_pos] = 0;
+ #ifndef __WINIOS__  /* no second process on iOS: bottles are made from a prebuilt prefix template */
+     run_wineboot( env, env_pos );
++#else
++    /* run_wineboot() also fills in the CPU part of KUSER_SHARED_DATA. Without it every
++     * IsProcessorFeaturePresent() was FALSE and box64ec used no LSE atomics, AES, CRC32, ... */
++    virtual_init_user_shared_data();
+ #endif
+ 
+     /* reload environment now that wineboot has run */
+-- 
+winios

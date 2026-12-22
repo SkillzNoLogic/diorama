@@ -4,6 +4,9 @@ Everything here was run **on the Mac only** (Apple M2 Pro, macOS, the project's 
 `build/wine-host` and box64ec built for the host). The iOS Wine with the fix was **compiled only**
 (`build/ma-wine-ios`); the phone was not available.
 
+**Read section 10 first**: phone results, the real cause there, and the fix that replaces most of
+sections 5 and 9.
+
 ## Verdict
 
 - **Steam's web helper crash 1 is fixed**: Wine patch `patches/wine/apps/0028` makes ntdll's
@@ -29,7 +32,7 @@ x86 `lock` instructions work at any address. On ARM64:
 |---|---|---|
 | 32/64-bit exclusive (`LDAXR`/`STLXR`), misaligned | works, atomic (contention tests exact) | **alignment fault** |
 | LSE atomics (`LDADDAL`, `SWPAL`, ...), misaligned (FEAT_LSE2) | works, atomic | **alignment fault** |
-| 16-bit exclusive (`LDAXRH`/`STLXRH`) at an odd address | no fault, but **loses updates** under contention (Box64 interpreter; not investigated further) | alignment fault |
+| 16-bit exclusive (`LDAXRH`/`STLXRH`) at an odd address | works, atomic (corrected 2026-12-22 with `probe-aarch64.exe`; the lost updates seen first came from Box64's interpreter, not from the CPU) | alignment fault |
 | 16-byte exclusive pair (`LDAXP`/`STLXP`), 16-byte aligned | single-copy atomic | - |
 
 Architecturally, exclusives must be naturally aligned and LSE2 only relaxes the LSE atomics and
@@ -218,8 +221,10 @@ Both apply on top of the current series 0001-0014 (checked with a fresh `git arc
   (`and`, `adc`, `sbb`, `btc`, `not` and the `Ib`/`Id` forms are only partly covered).
 - interpreter: 64-bit `lock xadd` and 16-bit `lock cmpxchg` fault; the rest use the first-byte
   scheme or the global mutex (not consistent with each other or with the dynarec).
-- interpreter: 16-bit `lock` operations at odd addresses inside 16 bytes still lose updates
-  (`LDAXRH`/`STLXRH`; the dynarec, which uses LSE there, is exact).
+- interpreter: 16-bit `lock` operations at odd addresses inside 16 bytes still lose updates (a
+  Box64 bug, not the CPU; the dynarec is exact).
+
+All of these are fixed by patch 0034 (section 10).
 
 ## 6. Steam (Mac only)
 
@@ -267,7 +272,7 @@ whether they tolerate misaligned exclusives inside 16 bytes the same way is not 
 
 ## 9. Ideas (proposed for docs/IDEAS.md, not added there)
 
-- **One crossing-16 CAS for Wine and Box64.** Export `misaligned_cmpxchg` from ntdll (a WiniOS
+- **One crossing-16 CAS for Wine and Box64.** *(Done, section 10.)* Export `misaligned_cmpxchg` from ntdll (a WiniOS
   export like `__wine_winios_jit_alloc`, normal calling convention); box64ec resolves it at start
   (own copy of the same algorithm if missing) and uses it for every `lock` operation whose value
   crosses 16 bytes: in the interpreter instead of the first-byte loops and the global mutex, in the
@@ -278,7 +283,7 @@ whether they tolerate misaligned exclusives inside 16 bytes the same way is not 
   flag state across the branch in the dynarec, and every `lock` form has to be covered
   (extend `lock32`/`lock64` with the `Ib`/`Id`, `adc`/`sbb`/`btc`/`not` forms first).
 - **Box64 interpreter, 16-bit at odd addresses**: use LSE (`LDADDALH`, `CASALH`) when
-  `cpuext.atomics`, as the dynarec does; `LDAXRH`/`STLXRH` lose updates there.
+  `cpuext.atomics`, as the dynarec does. *(Done differently, section 10.)*
 - **More features from IsProcessorFeaturePresent in box64ec**: Wine reports
   `PF_ARM_V83_LRCPC_INSTRUCTIONS_AVAILABLE` too, but `hostext_wine.c` reads LRCPC only from the
   registry (`CP 4031`), which Wine doesn't write; LRCPC2 has no PF_ value, so the dynarec's
@@ -288,3 +293,115 @@ whether they tolerate misaligned exclusives inside 16 bytes the same way is not 
   behave like the M2 for misaligned exclusives inside 16 bytes, which both the dynarec (uscat
   path) and Wine's aligned path rely on.
 - **Upstream**: the ntdll change is a plain Wine ARM64EC bug (any ARM64 host), not WiniOS-specific.
+
+## 10. Phone results 2026-12-22 and fix
+
+Status: fix tested **on the Mac only** (M2 Pro); the iOS builds are **compiled only**.
+
+### What the phone showed
+
+- `probe-aarch64.exe` (native code, no Box64; log `build/q1222/probe.log`): on the A20 Pro every
+  primitive (`LDXR/STXR`, `LDAXR/STLXR`, `LDADD`, `CAS`, `SWP`, `LDAXP`/`CASPAL` on the granule) and
+  every mixed pair is exact at all offsets inside 16 bytes; everything that crosses 16 bytes faults,
+  also `LDAR`/`LDAPR`/`STLR`. The same as the M2. The CPU is not the problem.
+- The same run printed `LSE 0 LSE2 0 LRCPC 0`.
+- `atomics-x86_64.exe`: `lock16/32/64` lose updates at misaligned offsets inside 16 bytes, and
+  `initonce` faults at offset 12.
+
+### Causes
+
+1. **Wine reported no CPU features on iOS.** `virtual_init_user_shared_data()` fills in the CPU part
+   of KUSER_SHARED_DATA (`ProcessorFeatures`, XState, processor count, physical pages). Its only
+   caller is `run_wineboot()`, which `build_initial_params()` (`dlls/ntdll/unix/env.c`) skips under
+   `__WINIOS__`. The fields stayed 0, so `IsProcessorFeaturePresent()` was FALSE for every ARM64
+   feature.
+2. **Without LSE2, box64ec uses its first-byte fallback** (section 5), which is not atomic. Test on
+   the Mac: leaving out only `init_shared_data_cpuinfo()` makes the old box64ec lose updates at the
+   phone's offsets, in both modes (table below).
+3. **`initonce` offset 12**: patch 0026 turns acquire loads into `LDAPR`, which faults across 16
+   bytes. The host Wine did not have 0026, so the Mac did not show it; with 0026 it does.
+
+### The fix
+
+- `patches/wine/apps/0042`: calls `virtual_init_user_shared_data()` for the first process on iOS.
+- `patches/wine/apps/0043`: one compare-and-swap for all misaligned objects. Inside a 16-byte
+  granule: `LDAXP`/`STLXP` on the aligned granule. Across 16 bytes: a spin lock hashed on the
+  boundary, then the granules. No instruction gets a misaligned address, so it does not depend on
+  LSE2 (A12, A13). Exported from ntdll as `__wine_winios_misaligned_cmpxchg`. Also replaces
+  misaligned acquire loads and release stores (run-once, `OVERLAPPED.Internal` in kernelbase and
+  ws2_32, `IO_STATUS_BLOCK.Status`).
+- `patches/box64/0034`: every misaligned `lock` operation, in the dynarec and in the interpreter,
+  uses that export (own copy of the algorithm if ntdll lacks it), so x86 code and Wine exclude each
+  other. Aligned code only gets an alignment test. The interpreter's `RunF0`/`Run66F0` are compiled
+  twice; the normal version restarts a misaligned instruction in a cold second version. Also:
+  `xchg` 16/32/64 is now atomic in the interpreter at any address, `lfence`/`sfence`/`mfence` are
+  real fences there (they did nothing), and `BOX64_LOG=1` prints the CPU features in use.
+
+### Results (Mac)
+
+`atomics.c` has 328 cases now (91 before). New: 127 locked instruction forms compared with the
+aligned result (`forms`), contention for `add`, bit operations, `xchg`, `cmpxchg8b` and a spin lock,
+Wine and x86 code on one variable (`mixed`), and a read-only second page (`protect`).
+
+| Build | Cases | Dynarec | Interpreter |
+|---|---|---|---|
+| before, features reported (Mac) | 91 | 85 pass, 6 fail | 83 pass, 8 fail |
+| before, features not reported (as on the phone) | 91 | 74 pass, 17 fail | 74 pass, 17 fail |
+| before, features reported | 328 | 207 pass, 121 fail | 169 pass, 159 fail |
+| **after**, features reported | 328 | **328 pass** | **328 pass** |
+| **after**, features not reported | 328 | **328 pass** | **328 pass** |
+
+The "before" rows with 91 cases use the new Wine and the old box64ec; the 328-case row uses the old
+version of both.
+
+### Speed (Mac, both box64ec builds with the same flags, best of 5)
+
+- Aligned `lock` operations: unchanged. Geometric mean of the time, after / before: 0.976 dynarec,
+  0.986 interpreter (23 tests). Slower one by one: interpreter `lock inc`/`dec` (32-bit +9 % and
+  +21 %, 16-bit `inc` +14 %, 1 to 3 ns); faster: interpreter `xchg` (-19 %), dynarec `lock or` (-40 %).
+- Misaligned inside 16 bytes: about 19 ns instead of 2 to 4 ns in the dynarec, 20 to 34 ns in the
+  interpreter. Accepted: misaligned locks are rare, and the old fast version is only right with LSE2.
+- Reporting the features (0042) only changes the dynarec, ns per operation without / with:
+  `lock inc` 4.6 / 1.9, `aesenc` 9.9 / 2.1, `aesdec` 15.4 / 2.1, `pclmulqdq` 7.5 / 0.9,
+  `crc32` 17.2 / 1.0, `sha1rnds4` 4.9 / 3.8, `sha256rnds2` 5.9 / 4.2. `tests/perf`: no change
+  (geometric mean 99 to 100 %), ordinary code does not use these instructions.
+- box64ec then uses AES, PMULL, SHA1, SHA2, CRC32, ATOMICS, USCAT. FLAGM, FRINTTS, LRCPC, AFP and
+  RNDR come from registry values (`CP 40xx`) that Wine does not write on iOS; they stay off (tried
+  before without gain, `docs/IDEAS.md`).
+
+### Test on the phone
+
+Needs patches 0042, 0043 and 0034 in the build that is staged. Copy `atomics-x86_64.exe` and
+`probe-aarch64.exe` from `tests/pe-atomics/build/` to the app's Documents first.
+
+```sh
+cd /Users/aarav/winios; U=00008160-001529522180000A; B=dev.winios.app.46656N78RW
+# 1. features, native view (a few seconds). Expected: LSE 1 ... LSE2 1
+scripts/device-jit-test.sh $U $B -run-bottle=tools -import-from-documents=probe-aarch64.exe \
+  -run-args=features -wine-timeout=30 -winedebug=err+all
+# 2. all cases, dynarec. First line shows the features as x64 code sees them; expected 328 pass, 0 fail
+scripts/device-jit-test.sh $U $B -run-bottle=tools -import-from-documents=atomics-x86_64.exe \
+  -wine-timeout=900 -winedebug=err+all
+# 3. the same in the interpreter, without debugger
+scripts/device-jit-test.sh $U $B --no-debugger -run-bottle=tools \
+  -import-from-documents=atomics-x86_64.exe -wine-timeout=900 -winedebug=err+all
+```
+
+One test at a time, as before: `-run-args=lock32` (or `lock64`, `lock16`, `initonce`, `forms`,
+`mixed`). `-wine-env=ATOMICS_SET=old` runs the 91 old cases. `-wine-env=BOX64_LOG=1` makes box64ec
+print "Dynarec for ARM64, with extension: ...".
+
+### Still open
+
+- Nothing of this has run on the phone. That the feature sysctls are readable there rests on the
+  values recorded in `docs/IDEAS.md`.
+- 0042 also changes other fields that were 0 on the phone: `KUSER_SHARED_DATA.SystemCall` becomes 1,
+  so x64 syscall stubs use `int 2e` instead of `syscall`. box64ec handles both and the Mac has always
+  had 1.
+- The fields wineboot writes (`NtMajorVersion`, `NtBuildNumber`, `NtProductType`, `NtSystemRoot`, ...)
+  are still 0 on iOS. Programs that read them straight from 0x7ffe0000 see Windows version 0.0.
+- Values that cross 16 bytes: a plain x86 store at the same time as a `lock` operation can be lost,
+  and a plain load can see half of an update. No ARM64 instruction can prevent that.
+- If another thread unmaps the page in the middle of a crossing operation, its spin lock stays held.
+- The dynarec's call to the slow path has no unwind information.
+- `cmpxchg16b` at a misaligned address is unchanged (it raises #GP on x86).
