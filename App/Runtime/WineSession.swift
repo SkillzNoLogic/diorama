@@ -40,6 +40,8 @@ struct WineLaunchRequest {
     /// The program's own Box64 settings (WinProgram.box64Settings); the built-in profile for
     /// the program's file name applies in any case (PerformanceProfiles).
     var box64Settings: String?
+    /// The bottle's programs with their own Box64 settings, for those that this one starts.
+    var otherPrograms: [(path: String, settings: String?)] = []
 }
 
 /// One Windows program on screen. In a build with one copy of Wine's unix libraries Wine can
@@ -380,7 +382,10 @@ final class WineSession {
         // given with -wine-env= stays; without JIT wi_wine sets BOX64_DYNAREC=0 over all this.
         let box64 = PerformanceProfiles.settings(forProgram: r.program, own: r.box64Settings)
         let kept = box64.settings.keys.filter { getenv($0) != nil }.sorted()
+        let children = PerformanceProfiles.childTable(own: r.otherPrograms,
+                                                      fixed: Set(PerformanceProfiles.known.keys.filter { getenv($0) != nil }))
         for (name, value) in box64.settings { setenv(name, value, 0) }
+        if !children.isEmpty { setenv("WINIOS_APP_ENV", children, 0) }
         DiagnosticReport.log("run: Box64 settings \(PerformanceProfiles.describe(box64.settings))"
                              + (kept.isEmpty ? "" : "; already in the environment (-wine-env), kept: \(kept.joined(separator: ", "))")
                              + box64.notes.map { "; ignored \($0)" }.joined())

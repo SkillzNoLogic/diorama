@@ -113,6 +113,7 @@ enum RunStarter {
         request.windowsVersion = (store.bottle(withID: bottle.id) ?? bottle).windowsVersion
         request.stayAfterEnd = options.stayAfterEnd
         request.box64Settings = options.box64Settings ?? program.box64Settings
+        request.otherPrograms = bottle.programs.filter { $0.id != program.id }.map { ($0.relativePath, $0.box64Settings) }
         session.begin(request)
         return nil
     }

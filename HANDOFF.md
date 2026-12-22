@@ -28,7 +28,7 @@ memory for a steamcmd download is halved (`docs/m5/steamcmd.md` section 9). Now:
 its login window (`docs/m5/steam.md`). Build with `WINE_SLOTS=6 scripts/stage-all.sh --x64 --apps --dotnet`.
 **Evening:** Steam's login window works on the phone (`docs/m5/steam.md` section 9). The owner signed in, and
 **Steam started its first game: Deepest Sword (Unity, D3D11) runs** (section 10). Not yet rerun on the phone with that
-build: `multiproc`, stress, Doom. Next: the Play button;
+build: `multiproc`, stress, Doom. Next: Play button again (it does start games, section 10);
 the suspend hang behind `--disable-stack-profiler`; ending unneeded Steam processes during a game.
 The list below is from the morning; its items 1 and 3 and the two Steam blockers in item 2 are done.
 
@@ -140,6 +140,16 @@ is what the phone runs.
   (docs/m5/multiprocess.md, "MP-3 on the phone"). End Session ends only the Windows program; WiniOS and the debugger stay.
   Known: about 155 MB stay per Doom ended that way (its Vulkan objects); quitting in the game frees them.
 - Next: steamcmd, then Steam in the app (`WINE_SLOTS=6`).
+
+### Phone test queue, 2026-12-23 (only once the owner says that the phone is free)
+1. Install the build with Wine patches 0046-0048 and the two new DLLs (`docs/m5/steam.md` section 12).
+2. Regression, not rerun since 0040: `multiproc`, orphan, stress, Doom; `exceptions-x86_64.exe suspend_hang`.
+3. Steam: is `GetAdaptersAddresses failed` gone from `cef_log.txt`? Any "no route table" line in Wine's log? Login window as before
+   with `directmanipulation.dll`?
+4. Play button: click it with the input script; look for a launch without `ExecCommandLine` in `console_log.txt`.
+5. Sword in the ground: normal, `STRONGMEM=1` and all strict in turns, 10 or more each, set for the game only
+   (`WINIOS_APP_ENV`). The game's line "deepest sword.exe: BOX64_...=" in Wine's log shows that the setting arrived.
+6. Start time: call stacks at several points before the game starts (Steam mostly waits).
 
 ### Phone test queue for the next session (in this order)
 1. Install the staged build. Regression: Notepad++ x64 (no JIT and JIT), dnhello, wasapi, input

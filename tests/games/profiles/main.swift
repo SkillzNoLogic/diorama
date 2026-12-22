@@ -44,6 +44,13 @@ s = PerformanceProfiles.settings(forProgram: #"C:\doom\crispy-doom.exe"#, own: n
 check(s.settings == doom && s.notes.isEmpty, "no own settings")
 check(PerformanceProfiles.describe(["B": "1", "A": "2"]) == "A=2 B=1" && PerformanceProfiles.describe([:]) == "none", "describe")
 
+// programs that another one starts (WINIOS_APP_ENV)
+let t = PerformanceProfiles.childTable(own: [(#"Programs\Steam\My Game.exe"#, "STRONGMEM=1 FASTNAN=0"), ("a/plain.exe", nil),
+                                             ("a/jit.exe", "BOX64_DYNAREC=1"), ("a/Crispy-Doom.exe", "SAFEFLAGS=2")],
+                                       fixed: ["BOX64_DYNAREC_FASTNAN"])
+check(t.contains("my game.exe|BOX64_DYNAREC_STRONGMEM=1|") || t.hasSuffix("my game.exe|BOX64_DYNAREC_STRONGMEM=1"), "own settings, fixed name left out: \(t)")
+check(t.contains("crispy-doom.exe|BOX64_DYNAREC_SAFEFLAGS=2") && !t.contains("plain.exe") && !t.contains("jit.exe"), "own over built-in; none left out: \(t)")
+
 // Box64's own ranges (vendor/box64/src/include/env.h), if the source is there: every known
 // name must exist and be readable by box64ec (the "wine" column), with the same maximum.
 let envh = URL(fileURLWithPath: CommandLine.arguments.count > 1 ? CommandLine.arguments[1] : "")

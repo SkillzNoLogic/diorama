@@ -8,7 +8,7 @@ import Foundation
 /// program's file name < the program's own settings (`WinProgram.box64Settings`, set with
 /// -run-box64=) < -wine-env=K=V launch arguments (already in the environment, never replaced).
 /// They are set in the app's environment before Wine starts, so every x86-64 process of the run
-/// gets them (one Wine per app process). They don't matter without JIT: the interpreter
+/// gets them; a program started by another one gets its own on top (`childTable`). They don't matter without JIT: the interpreter
 /// (BOX64_DYNAREC=0) ignores the dynarec settings.
 enum PerformanceProfiles {
     /// For every x86-64 program. Empty: no setting was better on all benchmarks
@@ -89,6 +89,25 @@ enum PerformanceProfiles {
     static func settings(forProgram path: String, own: String?) -> (settings: [String: String], notes: [String]) {
         let parsed = own.map(parse) ?? (settings: [:], notes: [])
         return (builtin(forProgram: path).merging(parsed.settings) { _, own in own }, parsed.notes)
+    }
+
+    /// Settings for the programs that the started one may start itself (a game from Steam's
+    /// library): the value of WINIOS_APP_ENV, which Wine's CreateProcess applies by file name
+    /// (kernelbase, get_app_environment): "program.exe|NAME=value NAME=value|other.exe|...".
+    /// `own` are the bottle's programs with settings of their own, `fixed` the names given with
+    /// -wine-env=, which stay as they are. BOX64_DYNAREC=1 is Box64's default and is left out:
+    /// it must not undo the 0 of a run without JIT.
+    static func childTable(own: [(path: String, settings: String?)], fixed: Set<String> = []) -> String {
+        var table = programs.mapValues { defaults.merging($0) { _, program in program } }
+        for program in own {
+            let name = fileName(program.path)
+            guard let text = program.settings, !name.isEmpty, !name.contains("|") else { continue }
+            table[name] = settings(forProgram: name, own: text).settings
+        }
+        return table.keys.sorted().compactMap { name -> String? in
+            let settings = table[name]!.filter { !fixed.contains($0.key) && !($0.key == "BOX64_DYNAREC" && $0.value == "1") }
+            return settings.isEmpty ? nil : name + "|" + describe(settings)
+        }.joined(separator: "|")
     }
 
     /// One line for the run's diagnostic log.

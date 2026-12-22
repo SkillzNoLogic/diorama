@@ -244,8 +244,11 @@ the real Steam client** (`steam.exe -noverifyfiles -applaunch 1647160`), with th
 | Out of address space, stack overflow | Unity reserves 512 MB per allocator; 15 GB were left | 2 GB instead of 16 GB for `libcef.dll`'s second pool, the rest is for other processes (`0042`): 29 GB |
 | Script loading never ends | 256 MB for translated code were full, the rest was interpreted | limit 640 MB (default from now on, **compiled only**; the runs used `-wine-jit-max-mb=640`) |
 
-Open: the **Play button** in Steam's window starts nothing (no launch request in Steam's log); Steam's window is drawn over the game's
-edges; `SteamService.exe` can't start (fixed address 0x400000); Steam's error reporter starts once at about 73 s, reason unknown;
+The **Play button** was thought to do nothing. Steam's `console_log.txt` shows that it works: at 18:30:42 and 18:30:58 it asked for a
+launch without a command line, and the first game ended after 4 s, as the ones started with `-applaunch` did before `0041`. Not yet
+tried again with `0041`. (The browser's "Timeout of new browser info response" belongs to loading the store page, not to the button.)
+
+Open: Steam's window is drawn over the game's edges; `SteamService.exe` can't start (fixed address 0x400000); Steam's error reporter starts once at about 73 s, reason unknown;
 starting takes about 90 s.
 
 ## 11. No web helper while a game runs, 2026-12-22 night
@@ -282,3 +285,29 @@ not free at once. Phone, Alt+F4 in the game:
 | qt2 (no wait yet) | yes | first web helper: out of address space, 0x80000003; Steam's second try worked |
 | qt3 | yes | web helper crashed after 17 s (0xc0000005, read of 0x7404D3B7A020), restarted by Steam; **not explained** |
 | qt4 | yes | |
+
+## 12. Without the phone, 2026-12-22 late evening
+
+**Nothing in this section has run on the phone.**
+
+| Change | Why | State |
+|---|---|---|
+| Box64 settings for a game that Steam starts (`0046`, `PerformanceProfiles.childTable`) | Settings only reached the program that the app starts. The app now passes a list, `WINIOS_APP_ENV` = `program.exe\|NAME=value NAME=value\|other.exe\|...`, and Wine's `CreateProcess` applies it by file name | **Mac only**: `mp_env.exe env` passes (inherited, ANSI and Unicode environments) |
+| IPv4 route table on iOS (`0047`) | The SDK has no `<net/route.h>`, so `GetAdaptersAddresses` failed (Steam and its browser log that at every poll, probably also "Failed to read DnsConfig"). If iOS refuses the query there are no routes, but no error | compiled for iOS; only the shared part runs on the Mac |
+| TOS and TTL of received messages (`0047`) | xnu labels them `IP_RECVTOS` (27) and `IP_RECVTTL` (24); Wine dropped them and logged a line each | **Mac only**: `mp_env.exe net` passes |
+| Messages that repeat with every frame are logged once (`0048`) | `GetFrameStatistics` and "Multisample resolve" were about 7,700 of 16,900 log lines in a 2-minute game (gm1), the route table another 1,900 | compiled |
+| `directmanipulation.dll`, `cryptowinrt.dll` in `scripts/dll-sets/steam.txt` | The browser asks for them; they were built but not staged | staged |
+
+For a trial without changing the app: `-wine-env='WINIOS_APP_ENV=deepest sword.exe|BOX64_DYNAREC_STRONGMEM=1'`.
+
+**Correction:** `tests/mp-app` ran with Windows DLLs from before `0044` until now, so its earlier 56 of 56 said nothing about
+`0044` and `0045` (these were tested on the phone only). It now refuses an old `kernelbase.dll`. With the current DLLs (0044 to 0048): `mp-app` 59 of 59, `mp0` 16 of 16. No
+Mac test starts Steam, so the browser closing itself is still tested on the phone only.
+
+Starting: Steam uses about 60 % of one core until the game starts (qt4: 22 s of CPU time in 38 s), so most of it is waiting. For what
+has to be measured on the phone (`-wine-stacks-at=`).
+
+`steamerrorreporter64.exe`: probably Steam reporting a failed assertion of its own, not a crash. In qt4 it starts a few seconds after the
+web helper is ended, when `console_log.txt` has `chrome_ipc_client.cpp (1195) : m_hCEFHandle != INVALID_PROCESS_HANDLE`; a thread that also
+does Steam's networking loads `crashhandler64.dll` just before. The runs before `0044` had it as well; there the assertion about
+`GetAdaptersAddresses` is a candidate, which `0047` may end. Not proven.

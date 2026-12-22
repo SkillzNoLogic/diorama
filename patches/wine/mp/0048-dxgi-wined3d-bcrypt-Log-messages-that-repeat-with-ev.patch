@@ -1,0 +1,62 @@
+From df6222c72cbe39032a4b8997920abf5a2a422eaf Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 23:30:46 +1100
+Subject: [PATCH] dxgi, wined3d, bcrypt: Log messages that repeat with every
+ frame only once
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/bcrypt/bcrypt_main.c | 5 ++++-
+ dlls/dxgi/swapchain.c     | 4 +++-
+ dlls/wined3d/device.c     | 4 +++-
+ 3 files changed, 10 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/bcrypt/bcrypt_main.c b/dlls/bcrypt/bcrypt_main.c
+index dfdc02f..5737b1b 100644
+--- a/dlls/bcrypt/bcrypt_main.c
++++ b/dlls/bcrypt/bcrypt_main.c
+@@ -615,7 +615,10 @@ NTSTATUS WINAPI BCryptGenRandom( BCRYPT_ALG_HANDLE handle, UCHAR *buffer, ULONG
+         FIXME("unsupported flags %#lx\n", flags & ~supported_flags);
+ 
+     if (alg)
+-        FIXME("ignoring selected algorithm\n");
++    {
++        static int once;
++        if (!once++) FIXME("ignoring selected algorithm\n");
++    }
+ 
+     if (!count) return STATUS_SUCCESS;
+ 
+diff --git a/dlls/dxgi/swapchain.c b/dlls/dxgi/swapchain.c
+index 283c18d..a4e23f4 100644
+--- a/dlls/dxgi/swapchain.c
++++ b/dlls/dxgi/swapchain.c
+@@ -636,7 +636,9 @@ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetContainingOutput(IDXGISwapCh
+ static HRESULT STDMETHODCALLTYPE d3d11_swapchain_GetFrameStatistics(IDXGISwapChain4 *iface,
+         DXGI_FRAME_STATISTICS *stats)
+ {
+-    FIXME("iface %p, stats %p stub!\n", iface, stats);
++    static int once;
++
++    if (!once++) FIXME("iface %p, stats %p stub!\n", iface, stats);
+ 
+     return E_NOTIMPL;
+ }
+diff --git a/dlls/wined3d/device.c b/dlls/wined3d/device.c
+index e3b5de7..4438347 100644
+--- a/dlls/wined3d/device.c
++++ b/dlls/wined3d/device.c
+@@ -4535,7 +4535,9 @@ void CDECL wined3d_device_context_resolve_sub_resource(struct wined3d_device_con
+     if (wined3d_format_is_typeless(dst_resource->format)
+             || wined3d_format_is_typeless(src_resource->format))
+     {
+-        FIXME("Multisample resolve is not fully supported for typeless formats "
++        static int once;
++
++        if (!once++) FIXME("Multisample resolve is not fully supported for typeless formats "
+                 "(dst_format %s, src_format %s, format %s).\n",
+                 debug_d3dformat(dst_resource->format->id), debug_d3dformat(src_resource->format->id),
+                 debug_d3dformat(format_id));
+-- 
+2.54.0 (Apple Git-157)
+

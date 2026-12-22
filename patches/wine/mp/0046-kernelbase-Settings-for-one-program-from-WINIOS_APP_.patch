@@ -1,0 +1,112 @@
+From 223bae2ba01b034e955f7e28b9dc26ed54803fca Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 23:30:46 +1100
+Subject: [PATCH] kernelbase: Settings for one program from WINIOS_APP_ENV,
+ also when another one starts it
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/kernelbase/process.c | 73 ++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 69 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/kernelbase/process.c b/dlls/kernelbase/process.c
+index 72f7578..b66e198 100644
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -135,6 +135,67 @@ static WCHAR *get_file_name( WCHAR *cmdline, WCHAR *buffer, DWORD buflen )
+ }
+ 
+ 
++/***********************************************************************
++ *           get_app_environment
++ *
++ * Settings for one program, also when another one starts it (a game that Steam starts). WINIOS_APP_ENV is
++ * "program.exe|NAME=value NAME=value|other.exe|NAME=value". Returns a changed copy of the environment, to be
++ * freed with RtlDestroyEnvironment, or NULL if there is nothing for this program.
++ */
++static WCHAR *get_app_environment( const WCHAR *image, const WCHAR *env )
++{
++    static const WCHAR varW[] = L"WINIOS_APP_ENV";
++    const WCHAR *p, *name = image;
++    WCHAR *list, *app, *vars, *next, *var, *value, *ret = NULL;
++    UNICODE_STRING nameW, valueW;
++    SIZE_T size;
++    DWORD len;
++
++    if (!(len = GetEnvironmentVariableW( varW, NULL, 0 ))) return NULL;
++    if (!(list = RtlAllocateHeap( GetProcessHeap(), HEAP_ZERO_MEMORY, len * sizeof(WCHAR) ))) return NULL;
++    if (GetEnvironmentVariableW( varW, list, len ) >= len) goto done;
++
++    for (p = image; *p; p++) if (*p == '\\' || *p == '/') name = p + 1;
++
++    for (app = list; app; app = next)
++    {
++        if (!(vars = wcschr( app, '|' ))) break;
++        *vars++ = 0;
++        if ((next = wcschr( vars, '|' ))) *next++ = 0;
++        if (wcsicmp( app, name )) continue;
++
++        if (!env)
++        {
++            if (RtlCreateEnvironment( TRUE, &ret )) ret = NULL;
++        }
++        else
++        {
++            for (p = env; *p; p += lstrlenW(p) + 1) ;
++            size = (p + 1 - env) * sizeof(WCHAR);
++            if ((ret = RtlAllocateHeap( GetProcessHeap(), 0, size ))) memcpy( ret, env, size );
++        }
++        if (!ret) break;
++
++        for (var = vars; *var; var = vars)
++        {
++            for (vars = var; *vars && *vars != ' '; vars++) ;
++            if (*vars) *vars++ = 0;
++            if (!(value = wcschr( var, '=' )) || value == var) continue;
++            *value++ = 0;
++            RtlInitUnicodeString( &nameW, var );
++            RtlInitUnicodeString( &valueW, value );
++            RtlSetEnvironmentVariable( &ret, &nameW, &valueW );
++            ERR( "%s: %s=%s\n", debugstr_w(name), debugstr_w(var), debugstr_w(value) );
++        }
++        break;
++    }
++
++done:
++    RtlFreeHeap( GetProcessHeap(), 0, list );
++    return ret;
++}
++
++
+ /***********************************************************************
+  *           create_process_params
+  */
+@@ -145,7 +206,8 @@ static RTL_USER_PROCESS_PARAMETERS *create_process_params( const WCHAR *filename
+     RTL_USER_PROCESS_PARAMETERS *params;
+     UNICODE_STRING imageW, curdirW, cmdlineW, titleW, desktopW, runtimeW, newdirW;
+     WCHAR imagepath[MAX_PATH];
+-    WCHAR *envW = env;
++    WCHAR *envW = env, *app_env;
++    NTSTATUS status;
+ 
+     if (!GetLongPathNameW( filename, imagepath, MAX_PATH )) lstrcpynW( imagepath, filename, MAX_PATH );
+     if (!GetFullPathNameW( imagepath, MAX_PATH, imagepath, NULL )) lstrcpynW( imagepath, filename, MAX_PATH );
+@@ -177,9 +239,12 @@ static RTL_USER_PROCESS_PARAMETERS *create_process_params( const WCHAR *filename
+     RtlInitUnicodeString( &desktopW, startup->lpDesktop );
+     runtimeW.Buffer = (WCHAR *)startup->lpReserved2;
+     runtimeW.Length = runtimeW.MaximumLength = startup->cbReserved2;
+-    if (RtlCreateProcessParametersEx( &params, &imageW, NULL, cur_dir ? &curdirW : NULL,
+-                                      &cmdlineW, envW, &titleW, &desktopW,
+-                                      NULL, &runtimeW, PROCESS_PARAMS_FLAG_NORMALIZED ))
++    app_env = get_app_environment( imagepath, envW );
++    status = RtlCreateProcessParametersEx( &params, &imageW, NULL, cur_dir ? &curdirW : NULL,
++                                           &cmdlineW, app_env ? app_env : envW, &titleW, &desktopW,
++                                           NULL, &runtimeW, PROCESS_PARAMS_FLAG_NORMALIZED );
++    if (app_env) RtlDestroyEnvironment( app_env );
++    if (status)
+     {
+         RtlFreeUnicodeString( &newdirW );
+         if (envW != env) RtlFreeHeap( GetProcessHeap(), 0, envW );
+-- 
+2.54.0 (Apple Git-157)
+

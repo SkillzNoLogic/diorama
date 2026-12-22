@@ -17,6 +17,14 @@ OUT="$ROOT/build/mp-app"; B="$OUT/bundle"; BLD="$ROOT/build/mp0-wine-host"; RT="
 SRC="$(sed -n 's/^srcdir = //p' "$BLD/Makefile" | head -1)"
 CC=(xcrun --sdk macosx clang -arch arm64)
 
+# The Windows DLLs must be of the same source as the unix libraries (they once were not, unnoticed).
+python3 - "$SRC/dlls/kernelbase/process.c" "$RT/wine/lib/wine/aarch64-windows/kernelbase.dll" <<'PY' || exit 2
+import re, sys
+dll = open(sys.argv[2], 'rb').read()
+old = [n for n in set(re.findall(r'L"(WINIOS_\w+)"', open(sys.argv[1]).read())) if n.encode('utf-16le') not in dll]
+if old: sys.exit('build/wine-runtime has an old kernelbase.dll (no %s): scripts/build-wine-ios.sh, scripts/stage-all.sh' % ', '.join(old))
+PY
+
 rm -rf "$OUT"; U="$B/wine/lib/wine/aarch64-unix"
 mkdir -p "$U" "$B/Frameworks" "$B/wine/share"
 cp -cR "$RT/wine/lib/wine/aarch64-windows" "$B/wine/lib/wine/"
@@ -103,6 +111,10 @@ run crash 0 jit "$A" 'C:\mp\crash-aarch64-64k.exe' "$A" 'C:\mp\hello-aarch64-64k
 check "the crash is reported with its status" 'out | grep -q "run 1.*abnormal 0xc0000005"'
 run child 0 jit "$A" 'C:\mp\mp_parent.exe' "$A" 'C:\mp\hello-aarch64-64k.exe'
 check "parent and child in the first session" 'out | grep -q "run 1.*2 process(es), can launch again"'
+# (the app's own kernelbase and iphlpapi: build/wine-runtime)
+run env 0 jit "$A" 'C:\mp\mp_env.exe env' "$A" 'C:\mp\mp_env.exe net'
+check "settings for one program reach it from another program (WINIOS_APP_ENV)" 'log 1 | grep -q "mp_env: PASS"'
+check "adapters, routes, TOS and TTL of received messages" 'log 2 | grep -q "mp_env: PASS"'
 export WINIOS_AUDIO_MUTE=1
 run sound 0 jit "$A" 'C:\mp\wasapi-aarch64.exe' "$P" 'C:\mp\wasapi-aarch64.exe' "$A" 'C:\mp\reload-audio.exe' "$A" 'C:\mp\hello-aarch64-64k.exe'
 for n in 1 2; do check "program $n really played (the output unit called the driver)" "log $n | grep -q '\[wasapi\] ok' && log $n | grep -qE 'audio: output .* [1-9][0-9]* callbacks'"; done

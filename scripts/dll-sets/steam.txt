@@ -1,7 +1,9 @@
 # System DLLs that the Steam client (steam.exe, CEF 126) loads or delay-loads and that no other set has.
 # A delay-loaded DLL that is missing ends the web helper (0x80000003 in libcef.dll).
 bthprops.cpl
+cryptowinrt.dll
 dhcpcsvc.dll
+directmanipulation.dll
 esent.dll
 fontsub.dll
 hnetcfg.dll

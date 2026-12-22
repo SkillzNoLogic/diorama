@@ -90,6 +90,7 @@ fi
   -o "$OUT/mpzone.dylib" "$ROOT/shared/slots/mp_slot_zone.c" || die "mpzone.dylib"
 "$MINGW" -O1 -o "$OUT/pe/mp_parent.exe" "$ROOT/tests/mp0/pe/mp_parent.c" -luser32 || die "mp_parent.exe"
 "$MINGW" -O1 -o "$OUT/pe/mp_child.exe" "$ROOT/tests/mp0/pe/mp_child.c" || die "mp_child.exe"
+"$MINGW" -O1 -o "$OUT/pe/mp_env.exe" "$ROOT/tests/mp0/pe/mp_env.c" -lws2_32 -liphlpapi || die "mp_env.exe"
 # ---- 5. slots: $OUT/slots/slot<k> mirrors build/wine-host (PE side, nls: symlinks); every unix
 #    library is a real copy from $BLD with its own install name @rpath/slot<k>/dlls/<dir>/<lib>.so,
 #    its dependencies renamed to the same slot's copies, and one rpath: the slots root.

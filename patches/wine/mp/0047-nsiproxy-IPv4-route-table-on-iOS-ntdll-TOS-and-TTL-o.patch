@@ -1,0 +1,146 @@
+From 0ef7170159a50a5d50d22ee5237bf3de497b8cfe Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 23:30:46 +1100
+Subject: [PATCH] nsiproxy: IPv4 route table on iOS; ntdll: TOS and TTL of
+ received messages on Apple systems
+
+The iOS SDK has no <net/route.h>, so GetAdaptersAddresses failed. xnu labels these messages IP_RECVTOS and
+IP_RECVTTL.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/nsiproxy.sys/ip.c   | 50 +++++++++++++++++++++++++++++++++++++---
+ dlls/ntdll/unix/socket.c | 14 +++++++++++
+ 2 files changed, 61 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/nsiproxy.sys/ip.c b/dlls/nsiproxy.sys/ip.c
+index bc90252..4fc0da7 100644
+--- a/dlls/nsiproxy.sys/ip.c
++++ b/dlls/nsiproxy.sys/ip.c
+@@ -23,7 +23,9 @@
+ #endif
+ 
+ #include "config.h"
++#include <errno.h>
+ #include <stdarg.h>
++#include <string.h>
+ #include <sys/types.h>
+ #include <sys/socket.h>
+ 
+@@ -63,6 +65,34 @@
+ # include <net/if.h>
+ #endif
+ 
++#if defined(__WINIOS__) && !defined(HAVE_NET_ROUTE_H)
++/* The iOS SDK has no <net/route.h>. This is the part of it that the IPv4 route table needs (xnu ABI). */
++#define WINIOS_ROUTE_DUMP
++#define RTM_GET       0x4
++#define RTF_GATEWAY   0x2
++#define RTF_MULTICAST 0x800000
++#define RTA_DST       0x1
++#define RTA_GATEWAY   0x2
++#define RTA_NETMASK   0x4
++struct rt_metrics
++{
++    u_int32_t rmx_locks, rmx_mtu, rmx_hopcount;
++    int32_t   rmx_expire;
++    u_int32_t rmx_recvpipe, rmx_sendpipe, rmx_ssthresh, rmx_rtt, rmx_rttvar, rmx_pksent, rmx_filler[4];
++};
++struct rt_msghdr
++{
++    u_short rtm_msglen;
++    u_char  rtm_version, rtm_type;
++    u_short rtm_index;
++    int     rtm_flags, rtm_addrs;
++    pid_t   rtm_pid;
++    int     rtm_seq, rtm_errno, rtm_use;
++    u_int32_t rtm_inits;
++    struct rt_metrics rtm_rmx;
++};
++#endif
++
+ #ifdef __APPLE__
+ /* For reasons unknown, Mac OS doesn't export <netinet6/ip6_var.h> to user-
+  * space. We'll have to define the needed struct ourselves.
+@@ -1583,14 +1613,25 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void
+         }
+         fclose( fp );
+     }
+-#elif defined(HAVE_SYS_SYSCTL_H) && defined(HAVE_NET_ROUTE_H) && defined(NET_RT_DUMP)
++#elif defined(HAVE_SYS_SYSCTL_H) && (defined(HAVE_NET_ROUTE_H) || defined(WINIOS_ROUTE_DUMP)) && defined(NET_RT_DUMP)
+     {
+         int mib[6] = { CTL_NET, PF_ROUTE, 0, PF_INET, NET_RT_DUMP, 0 };
+         size_t needed;
+         char *buf = NULL, *lim, *next, *addr_ptr;
+         struct rt_msghdr *rtm;
+ 
+-        if (sysctl( mib, ARRAY_SIZE(mib), NULL, &needed, NULL, 0 ) < 0) return STATUS_NOT_SUPPORTED;
++        if (sysctl( mib, ARRAY_SIZE(mib), NULL, &needed, NULL, 0 ) < 0)
++        {
++#ifdef WINIOS_ROUTE_DUMP
++            /* No routes rather than an error, which would fail all of GetAdaptersAddresses. */
++            static int once;
++            if (!once++) ERR( "no route table: %s\n", strerror( errno ));
++            *count = 0;
++            return STATUS_SUCCESS;
++#else
++            return STATUS_NOT_SUPPORTED;
++#endif
++        }
+ 
+         buf = malloc( needed );
+         if (!buf) return STATUS_NO_MEMORY;
+@@ -1618,6 +1659,8 @@ static NTSTATUS ipv4_forward_enumerate_all( void *key_data, UINT key_size, void
+             /* Ignore gateway routes which are multicast */
+             if ((rtm->rtm_flags & RTF_GATEWAY) && (rtm->rtm_flags & RTF_MULTICAST)) continue;
+ 
++            memset( &entry, 0, sizeof(entry) );
++            entry.prefix_len = 32;  /* a route to a host has no netmask */
+             entry.if_index = rtm->rtm_index;
+             if (!convert_index_to_luid( entry.if_index, &entry.luid )) continue;
+             entry.protocol = (rtm->rtm_flags & RTF_GATEWAY) ? MIB_IPPROTO_NETMGMT : MIB_IPPROTO_LOCAL;
+@@ -1847,7 +1890,8 @@ static NTSTATUS ipv6_forward_enumerate_all( void *key_data, UINT key_size, void
+         fclose(fp);
+     }
+ #else
+-    FIXME( "not implemented\n" );
++    static int once;
++    if (!once++) FIXME( "not implemented\n" );
+     *count = 0;
+     return STATUS_SUCCESS;
+ #endif
+diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
+index b8e1166..2b27a1d 100644
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -442,6 +442,9 @@ static int convert_unix_control_headers(struct msghdr *hdr, WSABUF *control, uns
+ 
+ #if defined(IP_TOS)
+                     case IP_TOS:
++#ifdef __APPLE__
++                    case IP_RECVTOS:  /* the type that xnu uses for received messages */
++#endif
+                     {
+                         INT tos = *(unsigned char *)CMSG_DATA(cmsg_unix);
+                         if (ctrlrecv_options & SERVER_SOCKET_RECV_TOS)
+@@ -471,6 +474,17 @@ static int convert_unix_control_headers(struct msghdr *hdr, WSABUF *control, uns
+                     }
+ #endif /* IP_TTL */
+ 
++#ifdef __APPLE__
++                    case IP_RECVTTL:  /* the type that xnu uses for received messages: one byte */
++                    {
++                        INT ttl = *(unsigned char *)CMSG_DATA(cmsg_unix);
++                        ptr = fill_win_control_message( WS_IPPROTO_IP, WS_IP_TTL, ptr, &ctlsize,
++                                                        &ttl, sizeof(INT) );
++                        if (!ptr) goto error;
++                        break;
++                    }
++#endif
++
+                     default:
+                         FIXME("Unhandled IPPROTO_IP message header type %d\n", cmsg_unix->cmsg_type);
+                         break;
+-- 
+2.54.0 (Apple Git-157)
+
