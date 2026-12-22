@@ -1,0 +1,77 @@
+From 5340b03345c7a495d1206290921aadfeac54568c Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 16:45:10 +1100
+Subject: [PATCH 25/26] kernelbase: Start Steam's web helper as one process
+ without GPU
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/kernelbase/process.c | 38 ++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 38 insertions(+)
+
+diff --git a/dlls/kernelbase/process.c b/dlls/kernelbase/process.c
+index 22ca5ba..a75edd8 100644
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -520,6 +520,29 @@ done:
+     return ret;
+ }
+ 
++/**********************************************************************
++ *           get_extra_arguments
++ *
++ * Steam starts its web helper (Chromium) with switches that can't be changed from outside. As several
++ * processes with a GPU process it does not fit into WiniOS: ask for one process that draws in software.
++ * CrossOver and Proton add switches in the same way. The environment variable WINIOS_WEBHELPER_ARGS
++ * replaces them ("" for none).
++ */
++static const WCHAR *get_extra_arguments( const WCHAR *app_name, const WCHAR *cmd_line, WCHAR *buffer, DWORD size )
++{
++    const WCHAR *p, *name = app_name;
++    DWORD len;
++
++    for (p = app_name; *p; p++) if (*p == '\\' || *p == '/') name = p + 1;
++    if (wcsicmp( name, L"steamwebhelper.exe" )) return NULL;
++    if (wcsstr( cmd_line, L"--type=" )) return NULL;  /* a child of the web helper */
++    SetLastError( 0 );
++    len = GetEnvironmentVariableW( L"WINIOS_WEBHELPER_ARGS", buffer, size );
++    if (len && len < size) return buffer;
++    if (!len && GetLastError() != ERROR_ENVVAR_NOT_FOUND) return NULL;
++    return L"--no-sandbox --single-process --in-process-gpu --disable-gpu";
++}
++
+ /**********************************************************************
+  *           CreateProcessInternalW   (kernelbase.@)
+  */
+@@ -533,6 +556,8 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR
+     struct _PROC_THREAD_ATTRIBUTE_LIST *attrs = NULL;
+     WCHAR name[MAX_PATH];
+     WCHAR *p, *tidy_cmdline = cmd_line;
++    WCHAR extra_buffer[512];
++    const WCHAR *extra;
+     RTL_USER_PROCESS_PARAMETERS *params = NULL;
+     RTL_USER_PROCESS_INFORMATION rtl_info = { 0 };
+     HANDLE debug = 0;
+@@ -560,6 +585,19 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR
+         app_name = name;
+     }
+ 
++    if ((extra = get_extra_arguments( app_name, tidy_cmdline, extra_buffer, ARRAY_SIZE(extra_buffer) )))
++    {
++        SIZE_T len = lstrlenW( tidy_cmdline ) + lstrlenW( extra ) + 2;
++        WCHAR *new_cmdline = RtlAllocateHeap( GetProcessHeap(), 0, len * sizeof(WCHAR) );
++
++        if (new_cmdline)
++        {
++            swprintf( new_cmdline, len, L"%s %s", tidy_cmdline, extra );
++            if (tidy_cmdline != cmd_line) HeapFree( GetProcessHeap(), 0, tidy_cmdline );
++            tidy_cmdline = new_cmdline;
++        }
++    }
++
+     /* Warn if unsupported features are used */
+ 
+     if (flags & (IDLE_PRIORITY_CLASS | HIGH_PRIORITY_CLASS | REALTIME_PRIORITY_CLASS |
+-- 
+2.54.0 (Apple Git-157)
+

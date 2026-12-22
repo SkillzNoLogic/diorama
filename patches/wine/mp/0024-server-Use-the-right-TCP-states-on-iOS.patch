@@ -1,0 +1,39 @@
+From c3aceafc4585171b49e42b7136c9f7715d97d341 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 16:45:10 +1100
+Subject: [PATCH 24/26] server: Use the right TCP states on iOS
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ server/sock.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+diff --git a/server/sock.c b/server/sock.c
+index 087e140..a6d976b 100644
+--- a/server/sock.c
++++ b/server/sock.c
+@@ -123,7 +123,20 @@
+ #define IP_UNICAST_IF 50
+ #endif
+ 
+-#ifndef HAVE_NETINET_TCP_FSM_H
++#if !defined(HAVE_NETINET_TCP_FSM_H) && defined(__APPLE__)
++/* the iOS SDK lacks the header; same kernel values as on macOS */
++#define TCPS_CLOSED       0
++#define TCPS_LISTEN       1
++#define TCPS_SYN_SENT     2
++#define TCPS_SYN_RECEIVED 3
++#define TCPS_ESTABLISHED  4
++#define TCPS_CLOSE_WAIT   5
++#define TCPS_FIN_WAIT_1   6
++#define TCPS_CLOSING      7
++#define TCPS_LAST_ACK     8
++#define TCPS_FIN_WAIT_2   9
++#define TCPS_TIME_WAIT   10
++#elif !defined(HAVE_NETINET_TCP_FSM_H)
+ #define TCPS_ESTABLISHED  1
+ #define TCPS_SYN_SENT     2
+ #define TCPS_SYN_RECEIVED 3
+-- 
+2.54.0 (Apple Git-157)
+

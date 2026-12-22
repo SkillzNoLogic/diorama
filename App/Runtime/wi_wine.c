@@ -850,6 +850,42 @@ static void log_memory(const char *when) {
                 (double)info.phys_footprint / 1048576, fds, _dyld_image_count(), room >> 20, largest >> 20);
 }
 
+/// The free address space above the shared region, in holes of 256 MB and more: iOS gives an app about
+/// 64 GB there without the extended-virtual-addressing entitlement, and Chromium reserves pools of 16 GB.
+/// (-wine-va-log=1, at the start of a program and every 5 s.)
+static void log_free_address_space(void) {
+    char line[900];
+    int len = 0, holes = 0;
+    unsigned long long total = 0;
+    vm_address_t at = 0x1000000000ull, end = 0x8000000000ull;
+    line[0] = 0;
+    while (at < end) {
+        vm_address_t next = at;
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t ri;
+        mach_msg_type_number_t c = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object;
+        if (vm_region_64(mach_task_self(), &next, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&ri, &c, &object)
+            || next > end) next = end;
+        if (next - at >= 256 << 20) {
+            total += next - at;
+            holes++;
+            if (len < (int)sizeof line - 48)
+                len += snprintf(line + len, sizeof line - (size_t)len, " %llx-%llx(%.1f)", (unsigned long long)at,
+                                (unsigned long long)next, (double)(next - at) / (1 << 30));
+        }
+        at = next + size;
+    }
+    wi_wine_log("address space: %.1f GB free in %d holes:%s", (double)total / (1 << 30), holes, line);
+}
+
+static void *watch_address_space(void *arg) {
+    (void)arg;
+    pthread_setname_np("wine-va-log");
+    for (;;) { log_free_address_space(); sleep(5); }
+    return NULL;
+}
+
 /// Unloads the server so that the next session starts a new one (another bottle, a registry
 /// changed by the app). Every client is gone. Returns false if that didn't work.
 static bool stop_server(void) {
@@ -1014,6 +1050,11 @@ static int launch_in_slot(const wi_wine_options *o, const char *prefix_dir, cons
     wi_wine_log("wineserver: running in-process, client fd %d, port %u (passed as arguments)", client_fd, port());
     log_memory("before the program");
     wi_mem_watch((int)(launch_arg_mb("wine-mem-log", 0) >> 20));
+    if (launch_arg_mb("wine-va-log", 0)) {
+        static bool watching;
+        pthread_t th;
+        if (!watching && !pthread_create(&th, NULL, watch_address_space, NULL)) { watching = true; pthread_detach(th); }
+    }
 
     char **args = calloc((size_t)argc + 3, sizeof *args);
     if (!args) { set_error("out of memory"); return -1; }

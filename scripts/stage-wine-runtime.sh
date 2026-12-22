@@ -181,6 +181,8 @@ if [ $APPS = 1 ]; then
       [ -f "$OUT/wine/lib/wine/aarch64-unix/$b.so" ] || { cp "$p" "$OUT/wine/lib/wine/aarch64-unix/$b.so"; echo "apps: $b.so" | tee -a "$MAN"; }
     done
   done
+  # nsi.dll calls the driver's unix library itself: there is no winedevice.exe (network tables, adapter lists)
+  cp "$WB/dlls/nsiproxy.sys/nsiproxy.so" "$OUT/wine/lib/wine/aarch64-unix/"; echo "apps: nsiproxy.so" | tee -a "$MAN"
   DLLS=$(printf '%s\n' $DLLS | awk '!seen[$0]++' | tr '\n' ' ')
 fi
 

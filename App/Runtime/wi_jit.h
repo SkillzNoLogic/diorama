@@ -63,7 +63,8 @@ typedef struct {
 /// rw_hint that puts the RW alias in the app's high address range (iOS: free
 /// space is 0x70_0000_0000-0x80_0000_0000 there). Only r-x memory has to be below
 /// 64 GB, and that range is small (about 2 GB, shared with all native code).
-#define WI_JIT_RW_HIGH ((void *)0x7800000000ull)
+/// At its start, so that the 16 GB blocks above stay whole (Chromium needs two of them).
+#define WI_JIT_RW_HIGH ((void *)0x7000000000ull)
 
 /// Status of the debugger/JIT environment, for UI and logs.
 typedef struct {

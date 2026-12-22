@@ -166,3 +166,31 @@ scripts/cxwine.sh 'C:\probe\steamprobe.exe'                     # IPC probe whil
 scripts/stop.sh
 WB=$PWD/wine-build scripts/ecwine.sh 'C:\Program Files (x86)\Steam\steam.exe' -noverifyfiles   # ARM64EC + box64ec
 ```
+
+## 8. First start on the phone, 2026-12-22
+
+The installed folder from the Mac without logs, settings, the two old CEF folders and the packages
+(954 MB, 7154 files), imported into the bottle `steam`. `steam.exe -noverifyfiles`, JIT, 6 slots. No login.
+
+| Step | Result on the phone |
+|---|---|
+| `steam.exe` | **runs**, draws its loading window (first window 2.9 s after the start) |
+| It starts `steamwebhelper.exe` in a second slot | works; the switches come from Wine (`patches/wine/mp`, kernelbase) |
+| Web helper | **dies at once**: `chrome_elf.dll` can't reserve its address space, `steam.exe` tries again every 10 s |
+| Memory with only `steam.exe` staying up | 248 MB for the whole app |
+| Owner of a TCP connection (`GetExtendedTcpTable`) | works (`tcp_owner`); before, there was no `Nsi` device. The state was wrong (6 for 5): fixed, **compiled only** |
+
+**Address space.** iOS gives the app 64 GB for data (0x70_0000_0000 to 0x80_0000_0000); more needs the
+`extended-virtual-addressing` entitlement, which a free team can't have. Reservations of the web helper
+(traced on the Mac) and what Wine now does with them (**compiled only**):
+
+| # | Probably from | Size | Used after 45 s (Mac) | Placement on iOS |
+|---|---|---|---|---|
+| 1 | `chrome_elf.dll` | 16 GB | 3 MB | aligned address, 256 MB really reserved |
+| 2 | `chrome_elf.dll` | 16 GB | nothing | an address that can't be mapped |
+| 3, 4 | `libcef.dll` | 2 x 16 GB | 118 MB, 36 MB | the two free blocks aligned to 16 GB |
+| 5, 6, 7 | V8 | 8 + 4 + 0.5 GB | small | anywhere |
+
+The app's JIT alias (256 MB) moved from 0x78_0000_0000 to 0x70_0000_0000 to keep the second block whole.
+`-wine-va-log=1` logs the free address space every 5 s.
+

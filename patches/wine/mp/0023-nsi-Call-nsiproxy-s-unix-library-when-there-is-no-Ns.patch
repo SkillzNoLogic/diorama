@@ -1,0 +1,96 @@
+From 8f105f27eeac0a7075826e4b0149fc1240eb1a31 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 16:45:10 +1100
+Subject: [PATCH 23/26] nsi: Call nsiproxy's unix library when there is no Nsi
+ device
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/nsi/nsi.c | 43 ++++++++++++++++++++++++++++++++++++++++---
+ 1 file changed, 40 insertions(+), 3 deletions(-)
+
+diff --git a/dlls/nsi/nsi.c b/dlls/nsi/nsi.c
+index 14be842..99ddb76 100644
+--- a/dlls/nsi/nsi.c
++++ b/dlls/nsi/nsi.c
+@@ -26,6 +26,7 @@
+ #include "netiodef.h"
+ #include "wine/nsi.h"
+ #include "wine/debug.h"
++#include "wine/unixlib.h"
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(nsi);
+ 
+@@ -63,6 +64,42 @@ static inline HANDLE get_nsi_device( BOOL async )
+     return *cached_device;
+ }
+ 
++/* Without winedevice.exe there is no \\\\.\\Nsi device (WiniOS runs no driver processes). The driver only
++ * passes these requests on to its unix library, which can be called from any process. */
++enum nsiproxy_unix_calls  /* as in nsiproxy.sys */
++{
++    unix_icmp_get_reply,
++    unix_icmp_send_echo,
++    unix_nsi_enumerate_all_ex,
++    unix_nsi_get_all_parameters_ex,
++    unix_nsi_get_parameter_ex,
++};
++
++static unixlib_handle_t nsiproxy_unixlib;
++
++static BOOL WINAPI load_nsiproxy_unixlib( INIT_ONCE *once, void *param, void **context )
++{
++    UNICODE_STRING name = RTL_CONSTANT_STRING( L"nsiproxy.sys" );
++    unixlib_module_t module;
++    unixlib_handle_t handle;
++    NTSTATUS status;
++
++    if (!(status = __wine_load_unix_lib( &name, &module, &handle ))) nsiproxy_unixlib = handle;
++    else WARN( "no Nsi device and no nsiproxy unix library, status %#lx\n", status );
++    return TRUE;
++}
++
++/* called when the device can't be opened */
++static DWORD call_nsiproxy( unsigned int code, void *params )
++{
++    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
++    DWORD err = GetLastError();
++
++    InitOnceExecuteOnce( &once, load_nsiproxy_unixlib, NULL, NULL );
++    if (!nsiproxy_unixlib) return err;
++    return RtlNtStatusToDosError( __wine_unix_call( nsiproxy_unixlib, code, params ));
++}
++
+ DWORD WINAPI NsiAllocateAndGetTable( DWORD unk, const NPI_MODULEID *module, DWORD table, void **key_data, DWORD key_size,
+                                      void **rw_data, DWORD rw_size, void **dynamic_data, DWORD dynamic_size,
+                                      void **static_data, DWORD static_size, DWORD *count, DWORD unk2 )
+@@ -168,7 +205,7 @@ DWORD WINAPI NsiEnumerateObjectsAllParametersEx( struct nsi_enumerate_all_ex *pa
+     struct nsiproxy_enumerate_all in;
+     BYTE *out, *ptr;
+ 
+-    if (device == INVALID_HANDLE_VALUE) return GetLastError();
++    if (device == INVALID_HANDLE_VALUE) return call_nsiproxy( unix_nsi_enumerate_all_ex, params );
+ 
+     out_size = sizeof(DWORD) +
+         (params->key_size + params->rw_size + params->dynamic_size + params->static_size) * params->count;
+@@ -251,7 +288,7 @@ DWORD WINAPI NsiGetAllParametersEx( struct nsi_get_all_parameters_ex *params )
+     DWORD err = ERROR_SUCCESS;
+     BYTE *out, *ptr;
+ 
+-    if (device == INVALID_HANDLE_VALUE) return GetLastError();
++    if (device == INVALID_HANDLE_VALUE) return call_nsiproxy( unix_nsi_get_all_parameters_ex, params );
+ 
+     in = malloc( in_size );
+     out = malloc( out_size );
+@@ -318,7 +355,7 @@ DWORD WINAPI NsiGetParameterEx( struct nsi_get_parameter_ex *params )
+     ULONG in_size = FIELD_OFFSET( struct nsiproxy_get_parameter, key[params->key_size] ), received;
+     DWORD err = ERROR_SUCCESS;
+ 
+-    if (device == INVALID_HANDLE_VALUE) return GetLastError();
++    if (device == INVALID_HANDLE_VALUE) return call_nsiproxy( unix_nsi_get_parameter_ex, params );
+ 
+     in = malloc( in_size );
+     if (!in) return ERROR_OUTOFMEMORY;
+-- 
+2.54.0 (Apple Git-157)
+

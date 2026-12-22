@@ -1,0 +1,124 @@
+From f30482151fa5df6c53db5b4ed8b1c2c743e5a4de Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 16:45:10 +1100
+Subject: [PATCH 26/26] ntdll: Place Chromium's allocator pools in the small
+ address space of iOS
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/virtual.c | 85 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 85 insertions(+)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index e1dc88d..bc8c8a5 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -112,6 +112,9 @@
+ WINE_DEFAULT_DEBUG_CHANNEL(virtual);
+ WINE_DECLARE_DEBUG_CHANNEL(module);
+ WINE_DECLARE_DEBUG_CHANNEL(mem_areas);
++#ifdef __WINIOS__
++WINE_DECLARE_DEBUG_CHANNEL(winediag);
++#endif
+ 
+ struct preload_info
+ {
+@@ -6282,6 +6285,81 @@ void virtual_enable_write_exceptions( BOOL enable )
+ }
+ 
+ 
++#ifdef __WINIOS__
++/***********************************************************************
++ *           is_steam_webhelper
++ */
++static BOOL is_steam_webhelper(void)
++{
++    static const char name[] = "steamwebhelper.exe";
++    const UNICODE_STRING *path;
++    unsigned int i, len = sizeof(name) - 1, count;
++
++    if (!peb || !peb->ProcessParameters) return FALSE;
++    path = &peb->ProcessParameters->ImagePathName;
++    count = path->Length / sizeof(WCHAR);
++    if (!path->Buffer || count < len) return FALSE;
++    for (i = 0; i < len; i++)
++    {
++        WCHAR ch = path->Buffer[count - len + i];
++        if (ch >= 'A' && ch <= 'Z') ch += 'a' - 'A';
++        if (ch != name[i]) return FALSE;
++    }
++    return TRUE;
++}
++
++/***********************************************************************
++ *           reserve_chromium_pool
++ *
++ * Chromium's allocator (PartitionAlloc) reserves two pools of 16 GB for each DLL that contains it, aligned
++ * to 16 GB; the second one starts 64 KB earlier. If the address is not aligned it asks for 32 GB to find an
++ * aligned part. An iOS app without the extended-virtual-addressing entitlement has 64 GB for everything, so
++ * give it aligned addresses at once.
++ *
++ * Steam's web helper has the allocator twice. The copy in chrome_elf.dll (loaded first) uses the first 3 MB
++ * of its first pool and never touches its second one: really reserve only the start of the first, and return
++ * an address that can't be mapped for the second. Committing memory in the missing parts fails.
++ *
++ * Returns STATUS_NOT_SUPPORTED for the usual way.
++ */
++static NTSTATUS reserve_chromium_pool( void **ret, SIZE_T size )
++{
++    static const SIZE_T pool_size = (SIZE_T)16 << 30, used_size = (SIZE_T)256 << 20;
++    static unsigned int count;  /* pools of this process */
++    SIZE_T guard = size - pool_size, view_size = size;
++    struct file_view *view;
++    sigset_t sigset;
++    NTSTATUS status = STATUS_NOT_SUPPORTED;
++    char *base;
++
++    if (size != pool_size && size != pool_size + granularity_mask + 1) return STATUS_NOT_SUPPORTED;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    if (is_steam_webhelper())
++    {
++        if (count == 0 && !guard) view_size = used_size;
++        else if (count == 1 && guard)
++        {
++            *ret = (char *)ROUND_SIZE( 0, (SIZE_T)host_addr_space_limit, pool_size - 1 ) + pool_size - guard;
++            status = STATUS_SUCCESS;
++        }
++    }
++    if (status)
++    {
++        base = (char *)ROUND_SIZE( 0, (SIZE_T)host_addr_space_limit, pool_size - 1 ) - guard;
++        for (base -= pool_size; (UINT_PTR)base > winios_exec_limit() && status; base -= pool_size)
++            if (!(status = map_view( &view, base, view_size, MEM_RESERVE, 0, 0, 0, granularity_mask )))
++                *ret = view->base;
++        if (status) status = STATUS_NOT_SUPPORTED;
++    }
++    if (!status) count++;
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    if (!status) ERR_(winediag)( "allocator pool %u at %p, %lu MB reserved\n", count, *ret,
++                                 is_beyond_limit( *ret, 1, host_addr_space_limit ) ? 0 : (unsigned long)(view_size >> 20) );
++    return status;
++}
++#endif
++
+ /***********************************************************************
+  *             allocate_virtual_memory
+  *
+@@ -6365,6 +6443,13 @@ static NTSTATUS allocate_virtual_memory( void **ret, SIZE_T *size_ptr, ULONG typ
+         /* the debugger can only prepare memory below the host's limit (64 GB for StikDebug) */
+         if (!limit_high || limit_high > winios_exec_limit() - 1) limit_high = winios_exec_limit() - 1;
+     }
++
++    if (!base && type == MEM_RESERVE && protect == PAGE_NOACCESS && !limit_low && !limit_high && !align &&
++        !reserve_chromium_pool( ret, size ))
++    {
++        *size_ptr = size;
++        return STATUS_SUCCESS;
++    }
+ #endif
+ 
+     /* Reserve the memory */
+-- 
+2.54.0 (Apple Git-157)
+
