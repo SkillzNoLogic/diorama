@@ -60,12 +60,12 @@ void wi_slots_set_server_port(unsigned int port);
 /// Starts a program of the app's own (argv[0] = "wine", argv[1] = Windows path) on a new thread.
 /// `server_fd` is a client connection of the in-process server. argv is copied. 0 or -1.
 int wi_slots_start(int server_fd, char *const *argv);
-/// The slot of the calling thread's Windows process, -1 for other threads.
-int wi_slots_current(void);
 /// Processes running or being torn down.
 int wi_slots_busy(void);
 /// Records the NTSTATUS of an abnormal end for the calling thread's process.
 void wi_slots_note_terminated(unsigned int ntstatus);
+/// The slot of the calling thread's Windows process, -1 for other threads.
+int wi_slots_current(void);
 const char *wi_slots_error(void);
 
 #ifdef __cplusplus

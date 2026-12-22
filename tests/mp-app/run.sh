@@ -128,6 +128,14 @@ for arch in aarch64 x86_64; do
   check "20 children terminated while they drew and played; nothing stuck, all slots clean" 'clean 1 && log 1 | grep -q "PASS stress: 2 passed"'
   unset MP_APP_DISPLAY MULTIPROC_FAST
 done
+export MP_APP_DISPLAY=402x800 MULTIPROC_FAST=1
+export MP_APP_SCRIPT='log:LOOK 4;pix:20,15,256f95;pix:20,90,e0a000;tap:50,80'
+run one-slot-gui 0 -wine-slots=1 jit "$G" 'C:\mp\multiproc-aarch64.exe child:orphan'
+check "one slot: a window and a tap" 'log 1 | grep -q "PASS orphan: 3 passed" && ! log 1 | grep "user: FAIL"'
+export MP_APP_SCRIPT='log:LOOK 1;pix:20,15,e02020;pix:80,50,20c020;log:LOOK 4;pix:20,90,e0a000;tap:50,80'
+run multi-nojit 0 nojit "$G" 'C:\mp\multiproc-x86_64.exe all'
+check "without a debugger (x64 interpreted): $(passes 1 2>/dev/null) checks passed, none failed" 'clean 1 && log 1 | grep -q "PASS all: " && log 1 | grep -q "PASS orphan: " && ! log 1 | grep "user: FAIL"'
+unset MP_APP_DISPLAY MULTIPROC_FAST MP_APP_SCRIPT
 run leftover 0 jit "$A" 'C:\mp\multiproc-aarch64.exe leftover' "$A" 'C:\mp\hello-aarch64-64k.exe'
 check "a child without a window is ended some time after the program, then another can start" 'log 1 | grep -q "ending the 1 process" && [[ $(out | grep -c "can launch again") -eq 2 ]]'
 run one-slot 0 -wine-slots=1 jit "$A" 'C:\mp\hello-aarch64-64k.exe'

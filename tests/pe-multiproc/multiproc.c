@@ -9,6 +9,7 @@
  * stress:  20 children (not part of all) that draw and play and are terminated at any moment, while
  *          the parent draws all the time.
  * leftover: ends and leaves a child without a window behind; the app has to deal with that.
+ * The part can also come from the environment, MULTIPROC_PART.
  * fast:    shorter phases (the Mac test). The other arguments are roles of the children. */
 #define COBJMACROS
 #include <windows.h>
@@ -725,7 +726,7 @@ static int gui_child(int orphan)
 
 int main(int argc, char **argv)
 {
-    const char *part = "all";
+    char part[32] = "all";
     int i, r;
 
     GetModuleFileNameA(NULL, self, sizeof(self));
@@ -738,7 +739,8 @@ int main(int argc, char **argv)
         me = !strcmp(role, "window") ? 1 : !strcmp(role, "orphan") ? 2 : 0;
         return me ? gui_child(me == 2) : console_child(role, argc, argv);
     }
-    for (i = 1; i < argc; i++) if (!strcmp(argv[i], "fast")) fast = 1; else part = argv[i];
+    GetEnvironmentVariableA("MULTIPROC_PART", part, sizeof(part));      /* -wine-hello passes no arguments */
+    for (i = 1; i < argc; i++) if (!strcmp(argv[i], "fast")) fast = 1; else snprintf(part, sizeof(part), "%s", argv[i]);
     if (GetEnvironmentVariableA("MULTIPROC_FAST", NULL, 0)) fast = 1;
     if (fast) SetEnvironmentVariableA("MULTIPROC_FAST", "1");
     say("start: %s, process %lu", part, GetCurrentProcessId());
