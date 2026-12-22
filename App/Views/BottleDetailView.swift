@@ -92,7 +92,8 @@ struct BottleDetailView: View {
             Button("End Session", role: .destructive) { session.endSession() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("The Windows program stops at once and unsaved changes are lost. WiniOS closes with it: one Windows session per app launch.")
+            Text(wi_wine_slot_count() > 1 ? "The Windows program stops at once and unsaved changes are lost."
+                 : "The Windows program stops at once and unsaved changes are lost. WiniOS closes with it: one Windows session per app launch.")
         }
     }
 

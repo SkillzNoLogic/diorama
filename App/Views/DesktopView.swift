@@ -88,7 +88,15 @@ struct DesktopScreen: View {
                 .padding()
             }
         default:
-            EmptyView()
+            if session.isEnding {
+                ZStack {
+                    Color.black.opacity(0.55).ignoresSafeArea()
+                    VStack(spacing: 12) {
+                        ProgressView().tint(.white)
+                        Text("Ending…").foregroundStyle(.white)
+                    }
+                }
+            }
         }
     }
 }
@@ -158,7 +166,8 @@ private struct SessionMenu: View {
             Button("End Session", role: .destructive) { session.endSession() }
             Button("Cancel", role: .cancel) {}
         } message: {
-            Text("The Windows program stops at once and unsaved changes are lost. WiniOS closes with it: one Windows session per app launch.")
+            Text(wi_wine_slot_count() > 1 ? "The Windows program stops at once and unsaved changes are lost."
+                 : "The Windows program stops at once and unsaved changes are lost. WiniOS closes with it: one Windows session per app launch.")
         }
         .onChange(of: confirmEnd) { _, showing in
             // The dialog took the keyboard focus away from the desktop.
@@ -638,6 +647,7 @@ enum ScanCode {
 ///                               a key: ctrl+s@9, alt+f@9, ctrl+shift+s@12, alt+f4@20, ctrl+home@5, f5@6
 ///   -wine-keyboard=<s>[,<s>…]   show the iOS keyboard (as the capsule's keyboard button does)
 ///   -wine-keyboard-hide=<s>[,<s>…]  hide it
+///   -wine-end=<s>[,<s>…]        End Session of the session menu, without the question
 /// (-wine-type and -wine-chord work with the keyboard hidden too. TypeCommand / ChordCommand in
 /// Models/KeyboardInput.swift parse them.)
 @MainActor
@@ -721,6 +731,10 @@ final class DesktopDiagnostics {
         for spec in values("wine-keyboard-hide", separator: ",") {
             guard let t = Double(spec) else { continue }
             actions.append(Action(time: t) { view in view.keyboard.hide() })
+        }
+        for spec in values("wine-end", separator: ",") {
+            guard let t = Double(spec) else { continue }
+            actions.append(Action(time: t) { _ in WineSession.shared.endSession() })
         }
         // Images from an earlier run would otherwise be pulled as this run's evidence.
         let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]

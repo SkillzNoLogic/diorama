@@ -74,6 +74,8 @@ final class WineSession {
     private(set) var statusText = "Starting Windows…"
     /// The iOS keyboard is up over the desktop (set by the desktop view's DesktopKeyboard).
     var softwareKeyboardShown = false
+    /// End Session was chosen and the program is being ended.
+    private(set) var isEnding = false
     /// The crosshair over the game (Views/Crosshair.swift), remembered per program.
     private(set) var crosshair = false
     private(set) var crosshairHeight = 0.0
@@ -129,6 +131,7 @@ final class WineSession {
         crosshairHeight = CrosshairSetting.height(for: request)
         runNumber += 1
         canContinue = false
+        isEnding = false
         endNote = nil
         endCrashStatus = nil
         // gamepad block into the environment, the program's touch-control profile (App/Input)
@@ -242,9 +245,29 @@ final class WineSession {
         input.driverKey(alt, flags: UInt32(WINIOS_KEY_UP), source: .system)
     }
 
-    /// Ends the Windows program now by ending the process (the only way: Wine can't be
-    /// unloaded). The run record and the log are completed first.
-    func endSession() -> Never {
+    /// Ends the Windows program now. With several slots only the program and what it started end,
+    /// and the app goes back to the bottles (a debugger stays attached). With one slot Wine can't
+    /// be unloaded, so the app ends with it. The run record and the log are completed first.
+    func endSession() {
+        if wi_wine_slot_count() > 1, state == .running {
+            guard !isEnding else { return }
+            isEnding = true
+            RunTracker.userEnded()
+            let run = runNumber
+            DispatchQueue.global(qos: .userInitiated).async {
+                let left = wi_wine_end_session()
+                DiagnosticReport.log("desktop: End Session: \(left == 0 ? "all processes ended" : "\(left) left")")
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 10) {
+                MainActor.assumeIsolated {      // it would not end: only the end screen is left
+                    guard self.runNumber == run, self.state == .running, self.isEnding else { return }
+                    DiagnosticReport.log("desktop: End Session: not over after 10 s, WiniOS has to restart")
+                    self.programEnded()
+                    self.isEnding = false
+                }
+            }
+            return
+        }
         RunTracker.userEnded()
         EndOfProgram.disarm()     // this exit() is the app's own, not the program closing
         exit(0)
@@ -272,9 +295,14 @@ final class WineSession {
     /// of it was unloaded, the app goes back to where the run was started; a crash or an error is
     /// shown first. Otherwise only the end screen is left, as with one slot.
     func sessionFinished(_ result: SessionResult) {
+        let byUser = isEnding
+        var result = result
+        if byUser { result.crashStatus = nil }      // Windows calls it terminated
         finished = (runNumber, result)
+        isEnding = false
         programEnded(crashStatus: result.crashStatus)
         guard state == .ended else { return }
+        if byUser { endNote = nil }         // what Wine says when it is cut off is no news
         canContinue = result.canLaunch
         DiagnosticReport.log("desktop: session over, \(result.canLaunch ? "another program can start" : "WiniOS has to restart")")
         if canContinue, endCrashStatus == nil, endNote == nil { returnToBottles() }

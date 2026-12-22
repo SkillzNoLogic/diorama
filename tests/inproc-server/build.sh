@@ -77,6 +77,7 @@ cat > "${OUT}/exports.txt" <<EOF
 _wineserver_thread_start
 _wineserver_thread_stop
 _wineserver_inproc_new_client
+_wineserver_inproc_kill_all
 _wineserver_inproc_setenv
 _wineserver_inproc_mach_port
 EOF

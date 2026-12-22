@@ -720,6 +720,14 @@ With 0012, 0013 and the merged build (Box64 0001-0051, Wine 0070), same phone, s
 | `notepad.exe`, `notepad.exe`, `winemine.exe`, no JIT | all unloaded, `winemine.exe` relocated |
 | Doom with `-wine-slots=1` | as before |
 
+**End Session** (session menu) ends only the program, not the app; the debugger stays attached. The app calls
+`wineserver_inproc_kill_all()` (Wine mp/0014): every process gets SIGQUIT per thread, the usual reaper does the rest.
+A thread killed inside MoltenVK, Metal, malloc or the app's code could leave a lock behind that the app needs, so
+`wi_slots_end_all()` lets such a thread go on until it is back in Windows or slot code (2 s at most, then forced;
+where it hangs goes to the log). Test: `-wine-end=<s>[,<s>...]`. On the phone: Doom ended in play six times per app run,
+18 of 18 with JIT and lldb, 6 of 6 without JIT (30 ms). **Known cost:** a killed game doesn't destroy its Vulkan
+objects, about 155 MB more per killed Doom (270 to 1050 MB over six). Quitting in the game frees them.
+
 **Sound: cause and fix (0013).** mmdevapi loads the audio driver by name (`__wine_load_unix_lib`), not as the
 unix side of a builtin DLL, and on process exit it doesn't unload it. The teardown only went through the
 builtin DLLs, so it never closed the driver and never called its `__wine_unix_lib_mp_teardown`: its manager

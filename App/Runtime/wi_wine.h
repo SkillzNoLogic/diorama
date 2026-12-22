@@ -72,6 +72,10 @@ void wi_wine_set_ended_callback(bool (*callback)(void));
 bool wi_wine_ended_abnormally(unsigned int *status);
 /// Ends the app after the Windows process has ended.
 void wi_wine_quit(void);
+/// Several slots: ends the program and every process it started; the app goes on. The session
+/// callback reports the end as usual. Blocks for up to 3 s: not on the main thread. Returns the
+/// number of processes still there, or -1 if there is no session that can be ended this way.
+int wi_wine_end_session(void);
 
 /// Programs that can be loaded at a time in this app run: the slots in the bundle, or fewer with
 /// the launch argument -wine-slots=<n>. 1 = the one-launch way; the ended callback is used then

@@ -1,0 +1,109 @@
+From 526d232606e0d03d496519842efeccd957bb4195 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 14:36:50 +1100
+Subject: [PATCH] server: Add wineserver_inproc_kill_all() for hosts that end a
+ session.
+
+---
+ server/inproc.c            | 19 ++++++++++++++++++-
+ server/process.c           |  3 +--
+ server/process.h           |  1 +
+ server/wineserver_inproc.h |  5 +++++
+ 4 files changed, 25 insertions(+), 3 deletions(-)
+
+diff --git a/server/inproc.c b/server/inproc.c
+index 9e794bb..be2e131 100644
+--- a/server/inproc.c
++++ b/server/inproc.c
+@@ -64,7 +64,7 @@ extern void unmap_session_blocks(void);  /* mapping.c */
+ extern void release_server_mach_port(void);  /* mach.c */
+ #endif
+ 
+-enum inproc_cmd_type { INPROC_CMD_NEW_CLIENT, INPROC_CMD_STOP };
++enum inproc_cmd_type { INPROC_CMD_NEW_CLIENT, INPROC_CMD_KILL_ALL, INPROC_CMD_STOP };
+ 
+ struct inproc_cmd
+ {
+@@ -187,6 +187,12 @@ static void inproc_control_poll_event( struct fd *fd, int event )
+         status = inproc_add_client( cmd.fd );
+         write_full( ack_pipe[1], &status, sizeof(status) );
+         break;
++    case INPROC_CMD_KILL_ALL:
++        if (debug_level) fprintf( stderr, "wineserver: killing all processes\n" );
++        kill_all_processes();
++        status = 0;
++        write_full( ack_pipe[1], &status, sizeof(status) );
++        break;
+     case INPROC_CMD_STOP:
+         if (debug_level) fprintf( stderr, "wineserver: stop requested\n" );
+         flush_registry();
+@@ -313,6 +319,17 @@ INPROC_API int wineserver_inproc_new_client( int *client_fd_out )
+     return 0;
+ }
+ 
++INPROC_API int wineserver_inproc_kill_all( void )
++{
++    struct inproc_cmd cmd = { .type = INPROC_CMD_KILL_ALL, .fd = -1 };
++    int ret, status = -1;
++
++    pthread_mutex_lock( &inproc_mutex );
++    ret = send_command( &cmd, &status );
++    pthread_mutex_unlock( &inproc_mutex );
++    return ret ? -1 : status;
++}
++
+ INPROC_API unsigned int wineserver_inproc_mach_port( void )
+ {
+ #ifdef USE_MACH
+diff --git a/server/process.c b/server/process.c
+index 28afcb5..2aecc77 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -418,7 +418,6 @@ static unsigned int next_free_ptid;         /* next free entry */
+ static unsigned int last_free_ptid;         /* last free entry */
+ static unsigned int num_free_ptids;         /* number of free ptids */
+ 
+-static void kill_all_processes(void);
+ 
+ #define PTID_OFFSET 8  /* offset for first ptid value */
+ 
+@@ -909,7 +908,7 @@ restart:
+ }
+ 
+ /* kill all processes */
+-static void kill_all_processes(void)
++void kill_all_processes(void)
+ {
+     struct list *ptr;
+ 
+diff --git a/server/process.h b/server/process.h
+index df52f15..5a36291 100644
+--- a/server/process.h
++++ b/server/process.h
+@@ -121,6 +121,7 @@ extern void remove_process_thread( struct process *process,
+ extern void suspend_process( struct process *process );
+ extern void resume_process( struct process *process );
+ extern void kill_process( struct process *process, int violent_death );
++extern void kill_all_processes(void);
+ extern void kill_console_processes( struct thread *renderer, int exit_code );
+ extern void detach_debugged_processes( struct debug_obj *debug_obj, int exit_code );
+ extern void enum_processes( int (*cb)(struct process*, void*), void *user);
+diff --git a/server/wineserver_inproc.h b/server/wineserver_inproc.h
+index f0caffb..a5e132a 100644
+--- a/server/wineserver_inproc.h
++++ b/server/wineserver_inproc.h
+@@ -61,6 +61,11 @@ extern int wineserver_thread_start( int *client_fd_out, const char *prefix_dir,
+  * Returns 0 and the client end in *client_fd_out, or -1 on failure. */
+ extern int wineserver_inproc_new_client( int *client_fd_out );
+ 
++/* Terminate every Windows process, like wineserver -k, but keep the server running: their threads
++ * get SIGQUIT or are woken from their server wait. Returns when the server has done that, not
++ * when the threads are gone. Returns 0 or -1. */
++extern int wineserver_inproc_kill_all( void );
++
+ /* Set the environment variables that make ntdll use the in-process server:
+  * WINEINPROCSERVER=1, WINESERVERSOCKET=<client_fd> and WINESERVERMACHPORT=<server port>.
+  * Call before __wine_main(). Returns 0 or -1. */
+-- 
+2.54.0 (Apple Git-157)
+

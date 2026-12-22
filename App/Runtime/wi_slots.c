@@ -5,6 +5,9 @@
 #include <dlfcn.h>
 #include <errno.h>
 #include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <stdatomic.h>
+#include <sys/ucontext.h>
 #include <mach/mach.h>
 #include <pthread.h>
 #include <signal.h>
@@ -118,8 +121,11 @@ int wi_slots_init(const char *unix_dir, int count, const wi_slots_host *host) {
 void wi_slots_set_server_port(unsigned int port) { g_server_port = port; }
 
 // ---- signals: one table of handlers per ntdll.so, chosen by the current thread --------------
+static bool defer_quit(const ucontext_t *uc);
+
 static void router(int sig, siginfo_t *info, void *uc) {
     struct slot *s = pthread_getspecific(g_key);
+    if (sig == SIGQUIT && s && defer_quit(uc)) return;
     if (s && s->act[sig].sa_sigaction) { s->act[sig].sa_sigaction(sig, info, uc); return; }
     // A thread of the app, the server or a reaper: what the app had installed.
     const struct sigaction *p = &g_prev[sig];
@@ -351,6 +357,189 @@ int wi_slots_busy(void) {
         n += g_slots[i].state == SLOT_STARTING || g_slots[i].state == SLOT_RUNNING || g_slots[i].state == SLOT_ENDING;
     unlock_slots(&old);
     return n;
+}
+
+// ---- end all (the user's End Session) -----------------------------------------------------------
+enum code_kind { CODE_WINDOWS, CODE_WAIT, CODE_HOST };
+struct code_range { uintptr_t start, end; enum code_kind kind; };
+static struct code_range *g_code;               // every loaded image while wi_slots_end_all runs
+static int g_code_count;
+static uintptr_t g_cache_start, g_cache_end;    // the dyld shared cache
+static atomic_bool g_quit_deferring;
+#define MAX_DEFERRED 512
+static _Atomic mach_port_t g_deferred[MAX_DEFERRED];    // threads to send SIGQUIT again
+static atomic_int g_deferrals;
+
+extern int __pthread_kill(mach_port_t, int);
+extern const void *_dyld_get_shared_cache_range(size_t *length);
+
+/// Whose code is at this address: the Windows process's (its slot's libraries, PE and JIT code,
+/// which are in no image), the thin system layer that threads block in, or anything else.
+static enum code_kind code_at(uintptr_t pc) {
+    for (int i = 0; i < g_code_count; i++)
+        if (pc >= g_code[i].start && pc < g_code[i].end) return g_code[i].kind;
+    return pc >= g_cache_start && pc < g_cache_end ? CODE_HOST : CODE_WINDOWS;
+}
+
+static uintptr_t strip(uintptr_t p) {       // system libraries sign their return addresses
+    register uintptr_t lr __asm__("x30") = p;
+    __asm__("hint #7" : "+r"(lr));          // xpaclri
+    return lr;
+}
+
+/// Is the interrupted code host code, directly or through the system call it waits in?
+static bool in_host_code(const ucontext_t *uc) {
+    uintptr_t pc = (uintptr_t)__darwin_arm_thread_state64_get_pc(uc->uc_mcontext->__ss);
+    enum code_kind kind = code_at(pc);
+    if (kind != CODE_WAIT) return kind == CODE_HOST;
+    // Who waits? The caller of a system call stub is in lr, the callers of that in the frames.
+    kind = code_at(strip((uintptr_t)__darwin_arm_thread_state64_get_lr(uc->uc_mcontext->__ss)));
+    uintptr_t fp = (uintptr_t)__darwin_arm_thread_state64_get_fp(uc->uc_mcontext->__ss);
+    for (int i = 0; kind == CODE_WAIT && i < 16; i++) {
+        uintptr_t frame[2];
+        vm_size_t got = 0;
+        if (!fp || (fp & 7) || vm_read_overwrite(mach_task_self(), fp, sizeof frame, (vm_address_t)frame, &got)) return true;
+        kind = code_at(strip(frame[1]));
+        if (frame[0] <= fp) break;
+        fp = frame[0];
+    }
+    return kind != CODE_WINDOWS;
+}
+
+/// SIGQUIT handler, thread of a Windows process: true = not now, it will be sent again.
+static bool defer_quit(const ucontext_t *uc) {
+    if (!atomic_load(&g_quit_deferring) || !in_host_code(uc)) return false;
+    mach_port_t self = mach_thread_self();
+    for (int i = 0; i < MAX_DEFERRED; i++) {
+        mach_port_t none = MACH_PORT_NULL;
+        if (!atomic_compare_exchange_strong(&g_deferred[i], &none, self)) continue;
+        atomic_fetch_add(&g_deferrals, 1);
+        return true;
+    }
+    mach_port_deallocate(mach_task_self(), self);
+    return false;
+}
+
+static void quit_deferred(void) {
+    for (int i = 0; i < MAX_DEFERRED; i++) {
+        mach_port_t th = atomic_exchange(&g_deferred[i], MACH_PORT_NULL);
+        if (!th) continue;
+        __pthread_kill(th, SIGQUIT);        // fails if it has ended by itself
+        mach_port_deallocate(mach_task_self(), th);
+    }
+}
+
+/// Again to every thread that is left: a signal can get lost on its way through a debugger.
+static void quit_all(void) {
+    sigset_t old;
+    lock_slots(&old);
+    for (int i = 0; i < g_count; i++)
+        for (int k = 0; g_slots[i].state == SLOT_RUNNING && k < g_slots[i].thread_count; k++)
+            if (thread_alive(g_slots[i].threads[k])) __pthread_kill(g_slots[i].threads[k], SIGQUIT);
+    unlock_slots(&old);
+}
+
+static bool list_code(void) {
+    uint32_t count = _dyld_image_count();
+    struct code_range *list = calloc(count, sizeof *list);
+    if (!list) return false;
+    int n = 0;
+    for (uint32_t i = 0; i < count; i++) {
+        const struct mach_header_64 *mh = (const void *)_dyld_get_image_header(i);
+        const char *name = _dyld_get_image_name(i);
+        if (!mh || !name) continue;
+        const struct load_command *lc = (const void *)(mh + 1);
+        for (uint32_t c = 0; c < mh->ncmds; c++, lc = (const void *)((const char *)lc + lc->cmdsize)) {
+            const struct segment_command_64 *seg = (const void *)lc;
+            if (lc->cmd != LC_SEGMENT_64 || strcmp(seg->segname, "__TEXT")) continue;
+            list[n].start = (uintptr_t)mh;
+            list[n].end = (uintptr_t)mh + seg->vmsize;
+            list[n].kind = CODE_HOST;
+            // (platform: os_sync_wait_on_address, which ntdll waits in; its callers decide, as for the others)
+            if (strstr(name, "/libsystem_kernel.dylib") || strstr(name, "/libsystem_pthread.dylib")
+                || strstr(name, "/libsystem_platform.dylib")) list[n].kind = CODE_WAIT;
+            for (int k = 0; k < g_count; k++) {
+                const char *rest = strstr(name, g_slots[k].dir);
+                if (rest && rest[strlen(g_slots[k].dir)] == '/') list[n].kind = CODE_WINDOWS;
+            }
+            n++;
+            break;
+        }
+    }
+    size_t size = 0;
+    g_cache_start = (uintptr_t)_dyld_get_shared_cache_range(&size);
+    g_cache_end = g_cache_start + size;
+    free(g_code);       // of the last time: no handler looks at it while g_quit_deferring is off
+    g_code = list;
+    g_code_count = n;
+    return true;
+}
+
+/// Where the threads that are left are, for the log.
+static void log_threads_left(const char *when) {
+    sigset_t old;
+    struct { mach_port_t th; int slot; } list[64];
+    int n = 0;
+    lock_slots(&old);
+    for (int i = 0; i < g_count; i++)
+        for (int k = 0; g_slots[i].state != SLOT_FREE && k < g_slots[i].thread_count && n < 64; k++)
+            if (thread_alive(g_slots[i].threads[k])) { list[n].th = g_slots[i].threads[k]; list[n++].slot = i; }
+    unlock_slots(&old);
+    for (int i = 0; i < n; i++) {
+        arm_thread_state64_t st;
+        mach_msg_type_number_t count = ARM_THREAD_STATE64_COUNT;
+        if (thread_get_state(list[i].th, ARM_THREAD_STATE64, (thread_state_t)&st, &count)) continue;
+        char name[64] = "", where[600] = "";
+        pthread_t pt = pthread_from_mach_thread_np(list[i].th);
+        if (pt) pthread_getname_np(pt, name, sizeof name);
+        uintptr_t at = (uintptr_t)__darwin_arm_thread_state64_get_pc(st), fp = (uintptr_t)__darwin_arm_thread_state64_get_fp(st);
+        uintptr_t lr = strip((uintptr_t)__darwin_arm_thread_state64_get_lr(st));
+        for (int f = 0; f < 10; f++) {
+            Dl_info info;
+            const char *image = dladdr((void *)at, &info) && info.dli_fname ? strrchr(info.dli_fname, '/') : NULL;
+            size_t len = strlen(where);
+            if (image) snprintf(where + len, sizeof where - len, " %s:%s+0x%lx", image + 1, info.dli_sname ? info.dli_sname : "?",
+                                (unsigned long)(at - (uintptr_t)(info.dli_sname ? info.dli_saddr : info.dli_fbase)));
+            else snprintf(where + len, sizeof where - len, " 0x%lx", (unsigned long)at);
+            if (!f) { at = lr; continue; }
+            uintptr_t frame[2];
+            vm_size_t got = 0;
+            if (!fp || (fp & 7) || vm_read_overwrite(mach_task_self(), fp, sizeof frame, (vm_address_t)frame, &got)) break;
+            at = strip(frame[1]);
+            fp = frame[0];
+        }
+        slog("ending all: %s: slot %d thread 0x%x \"%s\":%s", when, list[i].slot, list[i].th, name, where);
+    }
+}
+
+int wi_slots_end_all(int (*kill_all)(void), int grace_ms) {
+    static pthread_mutex_t once = PTHREAD_MUTEX_INITIALIZER;
+    if (pthread_mutex_trylock(&once)) return wi_slots_busy();       // already at it
+    int waited = 0, busy = wi_slots_busy();
+    atomic_store(&g_deferrals, 0);
+    atomic_store(&g_quit_deferring, list_code());
+    slog("ending all: %d process(es)", busy);
+    if (kill_all()) slog("ending all: the server did not answer");
+    // A frame is over in 10 to 30 ms. With a debugger attached every signal is a round trip to it.
+    for (int step = 5; (busy = wi_slots_busy()) && waited < grace_ms; waited += step, step = waited < 50 ? 5 : 25) {
+        usleep((useconds_t)step * 1000);
+        quit_deferred();
+        if (waited && waited % 200 == 0) quit_all();
+    }
+    if (busy) log_threads_left("not at a safe point");
+    atomic_store(&g_quit_deferring, false);
+    usleep(1000);               // a handler that is just deciding
+    quit_deferred();
+    for (int more = 0; (busy = wi_slots_busy()) && more < 1000; more += 5) {
+        if (more % 250 == 0) quit_all();
+        usleep(5000);
+        waited += 5;
+    }
+    if (busy) log_threads_left("still there");
+    slog("ending all: %d process(es) left after %d ms, %d time(s) waited for a thread in system code%s", busy, waited,
+         atomic_load(&g_deferrals), waited > grace_ms ? ", then forced" : "");
+    pthread_mutex_unlock(&once);
+    return busy;
 }
 
 // ---- end ---------------------------------------------------------------------------------------

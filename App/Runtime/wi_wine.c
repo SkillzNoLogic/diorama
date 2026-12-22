@@ -873,6 +873,15 @@ static void slot_release(bool toplevel) {
 
 static void slot_log(const char *line) { wi_wine_log("%s", line); }
 
+static int kill_all_processes(void) {
+    // The server is not unloaded while the session is open and this lock is held.
+    pthread_mutex_lock(&g_session_lock);
+    int (*kill_all)(void) = g_session_open && g_server ? (int (*)(void))dlsym(g_server, "wineserver_inproc_kill_all") : NULL;
+    int rc = kill_all ? kill_all() : -1;
+    pthread_mutex_unlock(&g_session_lock);
+    return rc;
+}
+
 /// The session's result goes to the app, once.
 static void finish_session(unsigned serial, bool all_gone) {
     pthread_mutex_lock(&g_session_lock);
@@ -924,6 +933,14 @@ static void session_process_ended(const wi_slot_result *slot, int running) {
     for (int i = 0; i < 100 && wi_slots_busy(); i++) usleep(100000);
     // If they ended, the last one's reaper reports the session (or has done so).
     if (wi_slots_busy()) finish_session(serial, false);
+}
+
+int wi_wine_end_session(void) {
+    pthread_mutex_lock(&g_session_lock);
+    bool open = g_slot_mode && g_session_open;
+    pthread_mutex_unlock(&g_session_lock);
+    if (!open) return -1;
+    return wi_slots_end_all(kill_all_processes, 2000);
 }
 
 /// The part of a launch that differs from the one-program way: server, then the slot.
