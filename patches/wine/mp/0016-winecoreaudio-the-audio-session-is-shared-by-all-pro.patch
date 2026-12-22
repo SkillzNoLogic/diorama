@@ -1,0 +1,111 @@
+From f52d1d248988978766d5a3193f0845244cf83f8d Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 14:39:23 +1100
+Subject: [PATCH 16/18] winecoreaudio: the audio session is shared by all
+ processes of the app
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/winecoreaudio.drv/ios_output.c | 55 +++++++++++++++++++++--------
+ 1 file changed, 41 insertions(+), 14 deletions(-)
+
+diff --git a/dlls/winecoreaudio.drv/ios_output.c b/dlls/winecoreaudio.drv/ios_output.c
+index c80a39d..73dd540 100644
+--- a/dlls/winecoreaudio.drv/ios_output.c
++++ b/dlls/winecoreaudio.drv/ios_output.c
+@@ -43,6 +43,7 @@
+ #include <string.h>
+ #include <stdatomic.h>
+ #include <unistd.h>
++#include <dlfcn.h>
+ #include <objc/runtime.h>
+ #include <objc/message.h>
+ #include <CoreFoundation/CoreFoundation.h>
+@@ -265,6 +266,38 @@ static void register_observers(void)
+ 
+ #endif /* TARGET_OS_IPHONE */
+ 
++/* setActive:, or 0 */
++static int set_session_active(int active)
++{
++#if TARGET_OS_IPHONE
++    id err = NULL;
++    if (active)
++    {
++        if (((signed char (*)(id, SEL, signed char, id *))objc_msgSend)(
++                audio_session(), sel_registerName("setActive:error:"), 1, &err)) return 0;
++        log_error("activating the audio session", err);
++        return call_long(err, "code") ? (int)call_long(err, "code") : -2;
++    }
++    /* let the music app the user was listening to continue */
++    ((signed char (*)(id, SEL, signed char, unsigned long, id *))objc_msgSend)(
++        audio_session(), sel_registerName("setActive:withOptions:error:"), 0, SET_ACTIVE_NOTIFY_OTHERS, NULL);
++#else
++    audio_log("session %s (host test)", active ? "active" : "inactive");
++#endif
++    return 0;
++}
++
++/* The audio session belongs to the app, and several Windows processes can play in it at once, each
++ * with its own copy of this driver. Deactivating it stops the output units of all of them, so the
++ * app counts who plays: it calls set_session_active( 1 ) for each that starts and ( 0 ) when the
++ * last one has stopped. */
++static int use_session(int active)
++{
++    int (*use)(const void *, int, int (*)(int)) = dlsym(RTLD_DEFAULT, "winios_mp_audio_session");
++
++    return use ? use(&unit, active, set_session_active) : set_session_active(active);
++}
++
+ int output_open(void)
+ {
+     AudioComponentDescription desc = { 0 };
+@@ -341,18 +374,12 @@ int output_start(void)
+     if (!unit) return -1;
+     {
+         AUTORELEASE_POOL;
+-#if TARGET_OS_IPHONE
+-        id err = NULL;
+-        if (!((signed char (*)(id, SEL, signed char, id *))objc_msgSend)(
+-                audio_session(), sel_registerName("setActive:error:"), 1, &err))
+-        {
+-            log_error("activating the audio session", err);
+-            return call_long(err, "code") ? (int)call_long(err, "code") : -2;
+-        }
+-#endif
++        int err;
++        if ((err = use_session(1))) return err;
+         if ((sc = AudioOutputUnitStart(unit)))
+         {
+             audio_log("AudioOutputUnitStart failed: %d", (int)sc);
++            use_session(0);
+             return sc;
+         }
+     }
+@@ -365,11 +392,7 @@ void output_stop(void)
+     {
+         AUTORELEASE_POOL;
+         AudioOutputUnitStop(unit);
+-#if TARGET_OS_IPHONE
+-        /* let the music app the user was listening to continue */
+-        ((signed char (*)(id, SEL, signed char, unsigned long, id *))objc_msgSend)(
+-            audio_session(), sel_registerName("setActive:withOptions:error:"), 0, SET_ACTIVE_NOTIFY_OTHERS, NULL);
+-#endif
++        use_session(0);
+     }
+ }
+ 
+@@ -377,6 +400,10 @@ void output_close(void)
+ {
+     if (!unit) return;
+     AudioOutputUnitStop(unit);
++    {
++        AUTORELEASE_POOL;
++        use_session(0);     /* a process that ended while it played */
++    }
+     if (unit_initialized) AudioUnitUninitialize(unit);
+     AudioComponentInstanceDispose(unit);
+     unit = NULL;
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,6 +1,7 @@
 // Executable memory for WiniOS. See wi_jit.h, docs/m2/jit-protocol.md and
 // docs/perf/jit-pool.md (the growing code cache).
 #include "wi_jit.h"
+#include "wi_lock.h"
 #include "winios_runtime.h"
 
 #include <errno.h>
@@ -138,6 +139,27 @@ enum { GROW_INIT, GROW_AHEAD, GROW_BLOCKING, GROW_DETACH };
 // prepares a chunk owns G.growing instead, and the others keep allocating from what is
 // prepared, or wait on g_grow_done if they need the new chunk.
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static sigset_t g_lock_mask;            // of the thread that holds it
+
+// Threads of every Windows process come here, and Wine ends threads with signals (wi_lock.h).
+static void lock_state(void) {
+    sigset_t old = wi_block_signals();
+    pthread_mutex_lock(&g_lock);
+    g_lock_mask = old;
+}
+
+static void unlock_state(void) {
+    sigset_t old = g_lock_mask;
+    pthread_mutex_unlock(&g_lock);
+    wi_restore_signals(old);
+}
+
+/// pthread_cond_wait on g_lock (signals stay blocked).
+static void wait_state(pthread_cond_t *cond) {
+    sigset_t old = g_lock_mask;
+    pthread_cond_wait(cond, &g_lock);
+    g_lock_mask = old;
+}
 static pthread_cond_t g_grow_done = PTHREAD_COND_INITIALIZER;   // G.growing cleared, or state changed
 static pthread_cond_t g_kick = PTHREAD_COND_INITIALIZER;        // work for the primer thread
 static struct {
@@ -312,10 +334,12 @@ static bool grow_locked(size_t end, int why) {
     size_t from = G.primed, n = end - from;
     double trap_s, t0 = now_s();
     char line[400] = "";
+    sigset_t mask = g_lock_mask;    // signals stay blocked: nobody else can clear G.growing
     G.growing = true;
     pthread_mutex_unlock(&g_lock);
     bool ok = grow_range(rx, rw, from, n, &trap_s);
     pthread_mutex_lock(&g_lock);
+    g_lock_mask = mask;
     grow_done(ok, why, from, n, now_s() - t0, trap_s, line, sizeof(line));
     G.growing = false;
     pthread_cond_broadcast(&g_grow_done);
@@ -323,6 +347,7 @@ static bool grow_locked(size_t end, int why) {
     pthread_mutex_unlock(&g_lock);
     if (line[0]) logf_("%s", line);
     pthread_mutex_lock(&g_lock);
+    g_lock_mask = mask;
     return ok;
 }
 
@@ -339,21 +364,21 @@ static void *primer_main(void *arg) {
     for (size_t i = 0; i < sizeof(sync_signals) / sizeof(*sync_signals); i++) sigdelset(&set, sync_signals[i]);
     pthread_sigmask(SIG_BLOCK, &set, NULL);
 
-    pthread_mutex_lock(&g_lock);
+    lock_state();
     while (!G.stop) {
-        if (!ahead_due()) pthread_cond_wait(&g_kick, &g_lock);
-        else if (G.growing) pthread_cond_wait(&g_grow_done, &g_lock);
+        if (!ahead_due()) wait_state(&g_kick);
+        else if (G.growing) wait_state(&g_grow_done);
         else grow_locked(grow_target(G.tail), GROW_AHEAD);
     }
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
     return NULL;
 }
 
 void wi_jit_settle(void) {
-    pthread_mutex_lock(&g_lock);
+    lock_state();
     while (G.init && (G.growing || (G.primer_running && ahead_due())))
-        pthread_cond_wait(&g_grow_done, &g_lock);
-    pthread_mutex_unlock(&g_lock);
+        wait_state(&g_grow_done);
+    unlock_state();
 }
 
 // ------------------------------------------------------------------ init
@@ -397,7 +422,7 @@ static void *reserve_rx(void *hint, size_t n) {
 const char *wi_jit_init_ex(const wi_jit_options *opts) {
     t_err[0] = 0;
     char line[400] = "";
-    pthread_mutex_lock(&g_lock);
+    lock_state();
     const char *err = NULL;
     if (G.init || G.stop) { err = fail("wi_jit_init: already initialized"); goto out; }
     if (!opts || !opts->reserve) { err = fail("wi_jit_init: reserve must be > 0"); goto out; }
@@ -466,31 +491,31 @@ const char *wi_jit_init_ex(const wi_jit_options *opts) {
         if (!G.primer_running) snprintf(line + strlen(line), sizeof(line) - strlen(line), " (no primer thread: grows on demand only)");
     }
 out:
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
     if (line[0]) logf_("%s", line);
     return err;
 }
 
 bool wi_jit_is_initialized(void) {
-    pthread_mutex_lock(&g_lock);
+    lock_state();
     bool init = G.init;
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
     return init;
 }
 
 void wi_jit_shutdown(void) {
-    pthread_mutex_lock(&g_lock);
-    if (!G.init) { pthread_mutex_unlock(&g_lock); return; }
+    lock_state();
+    if (!G.init) { unlock_state(); return; }
     G.init = false;   // allocations fail from here on
     G.stop = true;
-    while (G.growing) pthread_cond_wait(&g_grow_done, &g_lock);
+    while (G.growing) wait_state(&g_grow_done);
     bool join = G.primer_running;
     pthread_t primer = G.primer;
     pthread_cond_broadcast(&g_kick);
     pthread_cond_broadcast(&g_grow_done);
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
     if (join) pthread_join(primer, NULL);
-    pthread_mutex_lock(&g_lock);
+    lock_state();
     // Primed pages can't be mapped over (MAP_FIXED fails), but they can be unmapped.
     munmap(G.rx, G.reserve);
     munmap(G.rw, G.reserve);
@@ -504,7 +529,7 @@ void wi_jit_shutdown(void) {
     G.grows = G.grows_blocking = G.grow_failures = G.waits = 0;
     G.primer_running = G.stop = false;
     pthread_cond_broadcast(&g_grow_done);
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
 }
 
 // ------------------------------------------------------------------ allocator
@@ -532,7 +557,7 @@ wi_jit_block wi_jit_alloc(size_t size, size_t align) {
     if (round_up(size, 16) < size) { fail("wi_jit_alloc: size %zu too big", size); return b; }
     size = round_up(size, 16);
     double wait_from = 0;
-    pthread_mutex_lock(&g_lock);
+    lock_state();
     for (;;) {
         if (!G.init) { fail("wi_jit_alloc: wi_jit_init not called (or failed)"); break; }
         // address-ordered first fit: freed blocks are used before fresh space
@@ -555,7 +580,7 @@ wi_jit_block wi_jit_alloc(size_t size, size_t align) {
                 break;
             }
             if (!wait_from) { wait_from = now_s(); G.waits++; }
-            if (G.growing) { pthread_cond_wait(&g_grow_done, &g_lock); continue; }   // somebody is at it
+            if (G.growing) { wait_state(&g_grow_done); continue; }   // somebody is at it
             if (!grow_locked(grow_target(a + size), GROW_BLOCKING)) break;           // error is set
             continue;   // the lock was released meanwhile: search again
         }
@@ -583,14 +608,14 @@ wi_jit_block wi_jit_alloc(size_t size, size_t align) {
         break;
     }
     if (wait_from) G.wait_s += now_s() - wait_from;
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
     if (line[0]) logf_("%s", line);
     return b;
 }
 
 void wi_jit_free(wi_jit_block b) {
     if (!b.rx || !b.size) return;
-    pthread_mutex_lock(&g_lock);
+    lock_state();
     size_t off = (size_t)((uintptr_t)b.rx - (uintptr_t)G.rx);
     if (!G.init || (uintptr_t)b.rx < (uintptr_t)G.rx || off > G.primed || b.size > G.primed - off) goto out;
     free_node *prev = NULL, *n = G.free;
@@ -614,7 +639,7 @@ void wi_jit_free(wi_jit_block b) {
         if (first < last) advise(first, last, true);
     }
 out:
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
 }
 
 void wi_jit_flush(void *rx, size_t len) { sys_icache_invalidate(rx, len); }
@@ -623,7 +648,7 @@ void wi_jit_flush(void *rx, size_t len) { sys_icache_invalidate(rx, len); }
 
 static void *translate(uintptr_t p, bool to_rx) {
     void *r = NULL;
-    pthread_mutex_lock(&g_lock);
+    lock_state();
     uintptr_t from = to_rx ? (uintptr_t)G.rw : (uintptr_t)G.rx;
     uintptr_t to = to_rx ? (uintptr_t)G.rx : (uintptr_t)G.rw;
     if (G.init && p >= from && p < from + G.primed) { r = (void *)(to + (p - from)); goto out; }
@@ -633,7 +658,7 @@ static void *translate(uintptr_t p, bool to_rx) {
         if (p >= f && p < f + m->len) { r = (void *)(t + (p - f)); goto out; }
     }
 out:
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
     return r;
 }
 
@@ -709,11 +734,11 @@ void *wi_jit_make_executable_at(void *addr, size_t len) {
     }
     double trap_s;
     bool ok = prepare((void *)start, n, &trap_s);   // not under g_lock: the pool stays usable
-    pthread_mutex_lock(&g_lock);
+    lock_state();
     G.prime_s += trap_s;
     G.fixed_s += trap_s;
     if (ok) G.fixed_bytes += n;
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
     if (!ok) goto out;
     uintptr_t rw = make_alias(start, n, 0);
     if (!rw) goto out;
@@ -724,13 +749,13 @@ void *wi_jit_make_executable_at(void *addr, size_t len) {
     }
     sys_icache_invalidate((void *)start, n);
 
-    pthread_mutex_lock(&g_lock);
+    lock_state();
     if (G.nmaps == G.capmaps) {
         G.capmaps = G.capmaps ? G.capmaps * 2 : 16;
         G.maps = realloc(G.maps, G.capmaps * sizeof(alias_map));
     }
     G.maps[G.nmaps++] = (alias_map){ start, rw, n };
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
     result = (void *)(rw + ((uintptr_t)addr - start));
 out:
     if (!result && replaced) {
@@ -751,7 +776,7 @@ bool wi_jit_release_alias(void *addr) {
     uintptr_t p = (uintptr_t)addr;
     bool found = false;
     alias_map m = { 0 };
-    pthread_mutex_lock(&g_lock);
+    lock_state();
     for (size_t i = 0; i < G.nmaps; i++) {
         if (p >= G.maps[i].rx && p < G.maps[i].rx + G.maps[i].len) {
             m = G.maps[i];
@@ -760,7 +785,7 @@ bool wi_jit_release_alias(void *addr) {
             break;
         }
     }
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
     if (found) vm_deallocate(mach_task_self(), m.rw, m.len);
     else fail("release_alias: %p is not a make_executable_at range", addr);
     return found;
@@ -769,35 +794,36 @@ bool wi_jit_release_alias(void *addr) {
 // ------------------------------------------------------------------ detach, status
 
 bool wi_jit_detach(bool prime_rest) {
+    WI_SIGNALS_WAIT;        // this thread owns G.growing for a while
     t_err[0] = 0;
     char line[400] = "";
-    pthread_mutex_lock(&g_lock);
-    if (atomic_load(&g_detached)) { pthread_mutex_unlock(&g_lock); return true; }
+    lock_state();
+    if (atomic_load(&g_detached)) { unlock_state(); return true; }
     // Own G.growing from here to the end: no chunk can be in flight, or start, while the
     // debugger is told to leave.
-    while (G.growing) pthread_cond_wait(&g_grow_done, &g_lock);
+    while (G.growing) wait_state(&g_grow_done);
     G.growing = true;
     uint8_t *rx = G.rx, *rw = G.rw;
     size_t from = G.primed, n = G.init && prime_rest ? G.reserve - G.primed : 0;
     bool init = G.init;
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
 
     bool ok = debugger_ready();
     if (ok && n) {
         double trap_s, t0 = now_s();
         ok = grow_range(rx, rw, from, n, &trap_s);
-        pthread_mutex_lock(&g_lock);
+        lock_state();
         grow_done(ok, GROW_DETACH, from, n, now_s() - t0, trap_s, line, sizeof(line));
-        pthread_mutex_unlock(&g_lock);
+        unlock_state();
     }
     if (ok) {
         wi_jit_dbg_detach();
         atomic_store(&g_detached, true);
     }
-    pthread_mutex_lock(&g_lock);
+    lock_state();
     G.growing = false;
     pthread_cond_broadcast(&g_grow_done);
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
     if (line[0]) logf_("%s", line);
     if (ok && init) logf_("detached: the code cache stays at %zu KB prepared", (from + n) >> 10);
     return ok;
@@ -833,9 +859,9 @@ static void fill_status(wi_jit_status *s) {   // caller holds g_lock
 
 wi_jit_status wi_jit_get_status(void) {
     wi_jit_status s;
-    pthread_mutex_lock(&g_lock);
+    lock_state();
     fill_status(&s);
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
     s.cs_debugged = wi_process_is_debugged();
     s.traced = wi_jit_debugger_attached();
     return s;
@@ -871,7 +897,7 @@ size_t wi_jit_status_line(char *buf, size_t len) {
 const char *wi_jit_test_check(void) {
     static __thread char msg[200];
     const char *bad = NULL;
-    pthread_mutex_lock(&g_lock);
+    lock_state();
     size_t free_bytes = 0, prev_end = 0, tail = G.reserve, marked = 0;
     bool first = true;
     for (free_node *n = G.free; n && !bad; n = n->next) {
@@ -900,14 +926,14 @@ const char *wi_jit_test_check(void) {
         }
     }
     if (bad) snprintf(msg, sizeof(msg), "%s (range %zu, prepared %zu, used %zu, tail %zu)", bad, G.reserve, G.primed, G.used, G.tail);
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
     return bad ? msg : NULL;
 }
 size_t wi_jit_test_free_nodes(void) {
     size_t n = 0;
-    pthread_mutex_lock(&g_lock);
+    lock_state();
     for (free_node *f = G.free; f; f = f->next) n++;
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
     return n;
 }
 #endif

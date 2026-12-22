@@ -1,0 +1,30 @@
+From 51fa529d39be5be9698373954cceb944cab25a3f Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 14:39:24 +1100
+Subject: [PATCH 18/18] ntdll: CreateProcess without a free slot fails with
+ STATUS_INSUFFICIENT_RESOURCES
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/process.c | 3 ++-
+ 1 file changed, 2 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index 4b98fdb..1895b84 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -420,9 +420,10 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
+         fd = dup( socketfd );
+         if (spawn( fd, argv ))
+         {
++            /* no free slot, most likely: a program can handle that better than "not supported" */
+             close( fd );
+             free( argv );
+-            return STATUS_NOT_SUPPORTED;
++            return STATUS_INSUFFICIENT_RESOURCES;
+         }
+         return STATUS_SUCCESS;  /* argv now belongs to the new process */
+     }
+-- 
+2.54.0 (Apple Git-157)
+

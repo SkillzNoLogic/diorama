@@ -38,12 +38,14 @@ struct wineserver_inproc_options {
     int idle_timeout;
     wineserver_exit_callback on_exit;
     void *context;
+    int keep_desktop;
 };
 typedef int (*wineserver_thread_start_fn)(int *client_fd_out, const char *prefix_dir,
                                           const struct wineserver_inproc_options *options);
 typedef int (*wineserver_inproc_setenv_fn)(int client_fd);
 typedef unsigned int (*wineserver_inproc_mach_port_fn)(void);
 typedef int (*wineserver_thread_stop_fn)(void);
+typedef int (*wineserver_inproc_kill_all_fn)(void);
 typedef void (*wine_main_fn)(int argc, char *argv[]);
 
 static char g_error[512];
@@ -760,6 +762,9 @@ static unsigned g_session_serial;
 static void *g_server;                      // dlopen handle of the server library
 static char **g_saved_env;                  // copy of the environment before the run
 static char g_saved_cwd[1200];
+#ifndef LEFTOVER_SECONDS
+#define LEFTOVER_SECONDS 60                 // see session_process_ended()
+#endif
 
 void wi_wine_set_session_callback(void (*callback)(const wi_wine_session_result *result)) {
     g_session_callback = callback;
@@ -860,16 +865,14 @@ static bool stop_server(void) {
     return status == 0 && !still;
 }
 
-static int slot_prepare(void *ntdll, const char *dir, bool toplevel) {
+static int slot_prepare(void *ntdll, const char *dir, int slot) {
     if (setup_host_hooks(ntdll)) return -1;
-    // One desktop: the launched program has it. A process it starts gets Wine's null driver.
-    if (toplevel && wi_display_install(dir) < 0) { set_error("display driver: %s", wi_display_error()); return -1; }
+    if (wi_display_install(slot, dir) < 0) { set_error("display driver: %s", wi_display_error()); return -1; }
     return 0;
 }
 
-static void slot_release(bool toplevel) {
-    if (toplevel) wi_display_uninstall();
-}
+static void slot_ending(int slot) { wi_display_ending(slot); }
+static void slot_release(int slot) { wi_display_uninstall(slot); }
 
 static void slot_log(const char *line) { wi_wine_log("%s", line); }
 
@@ -928,10 +931,21 @@ static void session_process_ended(const wi_slot_result *slot, int running) {
     pthread_mutex_unlock(&g_session_lock);
     if (!running) { finish_session(serial, true); return; }
     if (!slot->toplevel) return;
-    // The program is gone but something it started runs on, without a display. Give it time.
-    wi_wine_log("the program has ended; waiting up to 10 s for %d process(es) it started", running);
+    // What it started runs on: a launcher that has started its game, or helpers that wait for
+    // something that won't come. The session goes on while there is a window to be seen; without
+    // one the rest is ended, so that another program can start.
+    wi_wine_log("the program has ended; %d process(es) it started run(s) on", running);
+    int idle = 0;       // tenths of a second
+    for (; wi_slots_busy(); usleep(100000)) {
+        if (wi_display_window_count(-1)) idle = 0;
+        else if (++idle > LEFTOVER_SECONDS * 10) break;
+    }
+    if (!wi_slots_busy()) return;       // the last one's reaper reports the session
+    wineserver_inproc_kill_all_fn kill_all =
+        g_server ? (wineserver_inproc_kill_all_fn)dlsym(g_server, "wineserver_inproc_kill_all") : NULL;
+    wi_wine_log("no window for %d s: ending the %d process(es) that are left", LEFTOVER_SECONDS, wi_slots_busy());
+    if (kill_all) kill_all();
     for (int i = 0; i < 100 && wi_slots_busy(); i++) usleep(100000);
-    // If they ended, the last one's reaper reports the session (or has done so).
     if (wi_slots_busy()) finish_session(serial, false);
 }
 
@@ -947,10 +961,11 @@ int wi_wine_end_session(void) {
 static int launch_in_slot(const wi_wine_options *o, const char *prefix_dir, const char *exe,
                           int argc, const char *const *argv, const char *server_path, const char *nls_dir) {
     static const wi_slots_host host = {
-        .prepare = slot_prepare, .release = slot_release, .ended = session_process_ended, .log = slot_log,
+        .prepare = slot_prepare, .ending = slot_ending, .release = slot_release, .ended = session_process_ended, .log = slot_log,
     };
     char unix_dir[1200];
     bundle_path(unix_dir, sizeof unix_dir, UNIXDIR_REL);
+    wi_display_set_slot_lookup(wi_slots_current);
     if (wi_slots_init(unix_dir, wi_wine_slot_count(), &host)) { set_error("slots: %s", wi_slots_error()); return -1; }
     g_server = dlopen(server_path, RTLD_NOW | RTLD_LOCAL);
     if (!g_server) { set_error("dlopen server: %s", dlerror()); return -1; }
@@ -960,6 +975,7 @@ static int launch_in_slot(const wi_wine_options *o, const char *prefix_dir, cons
     struct wineserver_inproc_options so = {
         .size = sizeof so, .nls_dir = nls_dir, .debug_level = o->server_debug,
         .idle_timeout = 0, .on_exit = server_exited, .context = NULL,
+        .keep_desktop = 1,      // there is no explorer.exe: a program made the desktop window
     };
     int client_fd = -1;
     if (start(&client_fd, prefix_dir, &so) != 0) {
@@ -1042,7 +1058,7 @@ int wi_wine_launch_ex(const wi_wine_options *o, const char *prefix_dir,
         {
             char unix_dir[1200];
             bundle_path(unix_dir, sizeof unix_dir, UNIXDIR_REL);
-            if (wi_display_install(unix_dir) < 0) { set_error("display driver: %s", wi_display_error()); return -1; }
+            if (wi_display_install(0, unix_dir) < 0) { set_error("display driver: %s", wi_display_error()); return -1; }
         }
     }
 
@@ -1074,6 +1090,7 @@ int wi_wine_launch_ex(const wi_wine_options *o, const char *prefix_dir,
     struct wineserver_inproc_options so = {
         .size = sizeof so, .nls_dir = nls_dir, .debug_level = o->server_debug,
         .idle_timeout = 0, .on_exit = server_exited, .context = NULL,
+        .keep_desktop = 1,      // there is no explorer.exe: a program made the desktop window
     };
     int client_fd = -1;
     if (start(&client_fd, prefix_dir, &so) != 0) {

@@ -137,6 +137,8 @@ Windows program (x64 via box64ec, or ARM64)
   compositor's window data + `monitor_rect`) and visibility (hidden, minimized, detached);
   `present` reports a frame. Without the host functions or without `vkCreateMetalSurfaceEXT`
   `VulkanInit` says "not implemented" and win32u renders to headless surfaces (nothing shown).
+- (Since MP-3 the interface is version 2, driver and app must match, and the compositor is in the app:
+  docs/m5/multiprocess.md.)
 - **Host interface** (`include/wine/winios_display.h`, version 1, grows by size): four optional
   function pointers at the end of `struct winios_display_host`. `__wine_uikit_set_host` takes
   any table of at least `WINIOS_DISPLAY_HOST_SIZE_V1` bytes (an app built with the old header

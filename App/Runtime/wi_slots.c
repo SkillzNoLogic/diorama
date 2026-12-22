@@ -1,6 +1,7 @@
 // Slots: several Windows processes in one Unix process. See wi_slots.h; the Mac harness that
 // this follows is tests/mp0/mp0_launch.c, the test of this file is tests/mp-app.
 #include "wi_slots.h"
+#include "wi_lock.h"
 
 #include <dlfcn.h>
 #include <errno.h>
@@ -81,6 +82,18 @@ static void unlock_slots(const sigset_t *old) {
 }
 
 static int index_of(const struct slot *s) { return (int)(s - g_slots); }
+
+int wi_slots_current(void) {
+    const struct slot *s = g_count ? pthread_getspecific(g_key) : NULL;
+    return s ? index_of(s) : -1;
+}
+
+/// A new thread starts with its creator's signal mask, and creators here have signals blocked.
+static void allow_signals(void) {
+    sigset_t none;
+    sigemptyset(&none);
+    pthread_sigmask(SIG_SETMASK, &none, NULL);
+}
 
 // ---- the bundle's slots --------------------------------------------------------------------
 static bool is_file(const char *dir, const char *name) {
@@ -224,6 +237,31 @@ EXPORT void winios_mp_cwd_lock(int lock) {
     }
 }
 
+// ---- the audio session is one for all processes -------------------------------------------------
+// `id`: the audio driver of a process. set_active() is called with 1 whenever one starts to play and
+// with 0 when the last one has stopped, never by two threads at once. Returns what it returned.
+EXPORT int winios_mp_audio_session(const void *id, int active, int (*set_active)(int)) {
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    static const void *playing[MAX_SLOTS];
+    int mine = -1, empty = -1, others = 0, rc = 0;
+    WI_SIGNALS_WAIT;
+    pthread_mutex_lock(&lock);
+    for (int i = 0; i < MAX_SLOTS; i++) {
+        if (playing[i] == id) mine = i;
+        else if (playing[i]) others++;
+        else if (empty < 0) empty = i;
+    }
+    if (active) {
+        rc = set_active(1);
+        if (!rc && mine < 0 && empty >= 0) playing[empty] = id;
+    } else if (mine >= 0) {
+        playing[mine] = NULL;
+        if (!others) rc = set_active(0);
+    }
+    pthread_mutex_unlock(&lock);
+    return rc;
+}
+
 // ---- start -------------------------------------------------------------------------------------
 static int slot_images(const struct slot *s, bool print) {
     int n = 0;
@@ -251,6 +289,7 @@ static void *process_thread(void *arg) {
     struct slot *s = arg;
     pthread_setspecific(g_key, s);      // it can end before ntdll announces it
     pthread_setname_np(s->result.toplevel ? "wine-main" : "wine-child");
+    allow_signals();
     s->main(s->argc, s->argv, s->server_fd, g_server_port);
     slog("slot %d: __wine_main_inproc returned (unexpected)", index_of(s));
     return NULL;
@@ -267,10 +306,20 @@ static int start_process(int server_fd, char *const *argv, bool toplevel) {
     char path[1300];
     struct slot *s = NULL;
     sigset_t old;
-    lock_slots(&old);
-    for (int i = 0; i < g_count && !s; i++) if (g_slots[i].state == SLOT_FREE) s = &g_slots[i];
-    if (s) s->state = SLOT_STARTING;
-    unlock_slots(&old);
+    // A process that has just ended gives its slot back in some milliseconds: wait for that. For one
+    // that was terminated the parent knows first and its slot still counts as running.
+    for (int waited = 0; !s; waited += 5) {
+        bool ending = false;
+        lock_slots(&old);
+        for (int i = 0; i < g_count && !s; i++) {
+            if (g_slots[i].state == SLOT_FREE) s = &g_slots[i];
+            ending |= g_slots[i].state == SLOT_ENDING;
+        }
+        if (s) s->state = SLOT_STARTING;
+        unlock_slots(&old);
+        if (s || waited >= (ending ? THREADS_GONE_MS : 500)) break;
+        usleep(5000);
+    }
     const char *program = argv[0] && argv[1] ? argv[1] : "?";
     if (!s) {
         snprintf(g_error, sizeof g_error, "all %d slots are in use", g_count);
@@ -298,7 +347,7 @@ static int start_process(int server_fd, char *const *argv, bool toplevel) {
         goto failed;
     }
     s->base = info.dli_fbase;
-    if (g_host.prepare && g_host.prepare(s->ntdll, s->dir, toplevel)) {
+    if (g_host.prepare && g_host.prepare(s->ntdll, s->dir, index_of(s))) {
         snprintf(g_error, sizeof g_error, "the app could not set up slot %d", index_of(s));
         goto failed;
     }
@@ -316,18 +365,14 @@ static int start_process(int server_fd, char *const *argv, bool toplevel) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setstacksize(&attr, 16u << 20);
-    // A new process starts with no signal blocked; the parent's thread may have some blocked.
-    sigset_t none;
-    sigemptyset(&none);
     lock_slots(&old);
     s->state = SLOT_RUNNING;
-    pthread_sigmask(SIG_SETMASK, &none, NULL);
     int rc = s->argv ? pthread_create(&s->thread, &attr, process_thread, s) : ENOMEM;
     unlock_slots(&old);
     pthread_attr_destroy(&attr);
     if (!rc) return 0;
     snprintf(g_error, sizeof g_error, "no thread for the process: %s", strerror(rc));
-    if (g_host.release) g_host.release(toplevel);
+    if (g_host.release) g_host.release(index_of(s));
     free_argv(s);
 
 failed:
@@ -344,7 +389,14 @@ int wi_slots_start(int server_fd, char *const *argv) { return start_process(serv
 
 /// CreateProcess in a Windows program (ntdll's spawn_process), on the parent's thread.
 EXPORT int winios_mp_spawn(int fd, char **argv) {
-    if (start_process(fd, argv, false)) return -1;     // ntdll closes fd and frees argv
+    // The parent's thread can be ended by a signal at any time (TerminateProcess), but not while it
+    // holds dyld's lock or a half-started slot. The wait for a slot is part of that; it is short.
+    sigset_t all, old;
+    sigfillset(&all);
+    pthread_sigmask(SIG_BLOCK, &all, &old);
+    int rc = start_process(fd, argv, false);
+    pthread_sigmask(SIG_SETMASK, &old, NULL);
+    if (rc) return -1;                                 // ntdll closes fd and frees argv
     free(argv);                                        // one block with the strings (build_argv)
     return 0;
 }
@@ -557,6 +609,7 @@ static void *reaper(void *arg) {
     sigset_t old;
 
     pthread_setname_np("wine-reaper");
+    allow_signals();
     pthread_join(s->thread, NULL);
     // Every thread that ran in the slot must be gone before its memory and code go.
     for (;; waited += 2) {
@@ -574,7 +627,7 @@ static void *reaper(void *arg) {
         slog("slot %d: %d thread(s) of the ended process still running after %d ms; the slot stays loaded",
              k, alive, waited);
     } else {
-        if (g_host.release) g_host.release(r->toplevel);
+        if (g_host.release) g_host.release(k);
         wine_mp_teardown_fn teardown = (wine_mp_teardown_fn)dlsym(s->ntdll, "__wine_mp_teardown");
         bool ok = teardown && teardown(r->teardown, sizeof r->teardown) == 0;
         if (!ok) strlcpy(r->teardown, teardown ? "refused by ntdll.so" : "no __wine_mp_teardown", sizeof r->teardown);
@@ -616,14 +669,13 @@ EXPORT void winios_mp_process_exit(int status) {
     if (!s) return;             // ntdll then ends its thread; can't happen on a thread of ours
     pthread_t th;
     pthread_attr_t attr;
-    sigset_t old, none;
-    sigemptyset(&none);
+    sigset_t old;
+    if (g_host.ending) g_host.ending(index_of(s));
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
     lock_slots(&old);
     s->result.exit_code = status;
     s->state = SLOT_ENDING;
-    pthread_sigmask(SIG_SETMASK, &none, NULL);      // not this thread's mask for the reaper
     int rc = pthread_create(&th, &attr, reaper, s);
     unlock_slots(&old);
     pthread_attr_destroy(&attr);

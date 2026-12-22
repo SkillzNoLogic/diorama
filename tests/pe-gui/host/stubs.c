@@ -3,8 +3,8 @@
  * The driver's Unix sources are compiled for macOS and linked with this file, which stands
  * in for win32u/ntdll: a table of fake windows, surfaces that are plain pixel buffers, and
  * a recorder for injected input. compositor_test() then plays what win32u does for a few
- * windows (create surface, WindowPosChanged, flush) and checks the image the driver hands
- * to the host, pixel by pixel. No Wine runs here; it covers only the driver's own logic.
+ * windows (create surface, WindowPosChanged, flush) and checks the image that the app
+ * (App/Runtime/wi_display.c) composes, pixel by pixel. No Wine runs here.
  */
 #include <stdarg.h>
 #include <stdio.h>
@@ -23,6 +23,7 @@
 #include "wine/gdi_driver.h"
 #include "wine/unixlib.h"
 #include "wine/winios_display.h"
+#include "unixlib.h"
 
 #define EXPORT __attribute__((visibility("default")))
 
@@ -116,6 +117,11 @@ ULONG_PTR WINAPI NtUserCallHwndParam( HWND hwnd, DWORD_PTR param, DWORD code )
     }
     abort();
 }
+
+/* ---- win32u: not reached here ---- */
+ULONG_PTR WINAPI NtUserCallHwnd( HWND hwnd, DWORD code ) { abort(); }
+BOOL WINAPI NtUserPostMessage( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp ) { abort(); }
+void *client_surface_create( const struct client_surface_funcs *funcs, HWND hwnd, int format, BOOL raw ) { return NULL; }
 
 LRESULT WINAPI NtUserMessageCall( HWND hwnd, UINT msg, WPARAM wp, LPARAM lp, void *info, DWORD type, BOOL ansi ) { return 0; }
 
@@ -291,15 +297,17 @@ EXPORT int compositor_test( const UINT32 *(*pixels)(void), int width, int height
 {
     struct test_window desktop = { DESKTOP }, a = { (HWND)0x10030 }, b = { (HWND)0x10040 }, c = { (HWND)0x10050 },
                        d = { (HWND)0x10060 }, big = { (HWND)0x10070 }, e = { (HWND)0x10080 };
-    struct desktop_init_params { UINT64 hwnd; UINT width; UINT height; } init = { (UINT_PTR)DESKTOP };
+    struct init_params start = {0};
+    struct input_init_params init = { .created_desktop = TRUE };
     NTSTATUS status;
 
     get_pixels = pixels;
     desk_w = width;
     desk_h = height;
 
-    if ((status = __wine_unix_call_funcs[0]( NULL ))) { printf( "FAIL init %#x\n", (int)status ); return 1; }
+    if ((status = __wine_unix_call_funcs[uikitdrv_unix_func_init]( &start ))) { printf( "FAIL init %#x\n", (int)status ); return 1; }
     if (!drv) { printf( "FAIL no driver registered\n" ); return 1; }
+    if (!start.create_desktop) { failures++; printf( "FAIL the first process must create the desktop\n" ); }
     check_pixel( "initial fill", 5, 5, 0x3a6ea5, 0 );
 
     /* desktop window */
@@ -396,11 +404,11 @@ EXPORT int compositor_test( const UINT32 *(*pixels)(void), int width, int height
     snapshot( "3-final" );
 
     /* input: refused before the desktop thread is up, then delivered in order */
-    if (pointer( 10, 10, WINIOS_POINTER_MOVE, 0 ) != -1) { failures++; printf( "FAIL pointer event accepted before desktop_init\n" ); }
-    if ((status = __wine_unix_call_funcs[1]( &init )) || init.width != width || init.height != height)
+    if (pointer( 10, 10, WINIOS_POINTER_MOVE, 0 ) != -1) { failures++; printf( "FAIL pointer event accepted before input_init\n" ); }
+    if ((status = __wine_unix_call_funcs[uikitdrv_unix_func_input_init]( &init )) || init.width != width || init.height != height)
     {
         failures++;
-        printf( "FAIL desktop_init %#x %ux%u\n", (int)status, init.width, init.height );
+        printf( "FAIL input_init %#x %ux%u\n", (int)status, init.width, init.height );
     }
     if (pointer( 100, 200, WINIOS_POINTER_MOVE | WINIOS_POINTER_LEFT_DOWN, 0 )) { failures++; printf( "FAIL pointer event refused\n" ); }
     pointer( 5000, -3, WINIOS_POINTER_MOVE | WINIOS_POINTER_LEFT_UP, 0 );

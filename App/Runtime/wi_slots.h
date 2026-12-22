@@ -10,8 +10,9 @@
 // This file knows slots, threads, signals and the current directory. What a Windows program
 // needs from the app (host hooks, display, server, log) is wi_wine.c's, through wi_slots_host.
 //
-// ntdll.so finds its side of the interface with dlsym(RTLD_DEFAULT): winios_mp_spawn,
-// winios_mp_process_exit, winios_mp_sigaction, winios_mp_thread_init, winios_mp_cwd_lock.
+// The unix libraries find their side of the interface with dlsym(RTLD_DEFAULT): winios_mp_spawn,
+// winios_mp_process_exit, winios_mp_sigaction, winios_mp_thread_init, winios_mp_cwd_lock (ntdll.so),
+// winios_mp_audio_session (winecoreaudio.so).
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -38,10 +39,12 @@ typedef struct {
 
 typedef struct {
     /// Before a process starts in a freshly loaded ntdll.so. Returns 0, or -1: not started.
-    int (*prepare)(void *ntdll, const char *slot_dir, bool toplevel);
+    int (*prepare)(void *ntdll, const char *slot_dir, int slot);
+    /// The process in the slot has ended; its last threads may still be on their way out.
+    void (*ending)(int slot);
     /// All threads of the process are gone and its libraries are about to be unloaded: drop every
     /// pointer into them.
-    void (*release)(bool toplevel);
+    void (*release)(int slot);
     /// After the slot was dealt with. Reaper thread, no lock held. `running` = processes left.
     void (*ended)(const wi_slot_result *result, int running);
     void (*log)(const char *line);
@@ -66,6 +69,8 @@ int wi_slots_end_all(int (*kill_all)(void), int grace_ms);
 int wi_slots_busy(void);
 /// Records the NTSTATUS of an abnormal end for the calling thread's process.
 void wi_slots_note_terminated(unsigned int ntstatus);
+/// The slot of the calling thread's Windows process, -1 for other threads.
+int wi_slots_current(void);
 const char *wi_slots_error(void);
 
 #ifdef __cplusplus

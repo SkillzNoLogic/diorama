@@ -770,5 +770,88 @@ and no `still loaded` line.
    of the window below 8 GB. The log line `mem (...)` shows it per run. The size of the reserved areas goes up and down between
    runs (six Dooms: 4221, 2241, 3194, 3747, 2884, 1313 MB); the free space below 8 GB stays the same.
 4. MoltenVK objects of an ended program are not freed (MoltenVK is shared and stays loaded).
-5. Child processes get no display (null driver) and there is no permanent system slot (MP-3, MP-4).
+5. Child processes get no display (null driver): done, see MP-3 below. There is no permanent system slot (MP-4).
 6. A fatal error inside ntdll (`exit(1)`) still ends the app.
+
+## MP-3 status (2026-12-22)
+
+On branch `mp3-work` (Wine: `mp3/work`, patches 0015-0018). A program and the processes it starts run at the
+same time, with windows on one desktop, input, Vulkan and sound. **Mac only so far; the iOS side is compiled
+only** (Wine's unix libraries, the server, the app without signing). The test for the phone is at the end.
+
+| What | State |
+|---|---|
+| Pipes, inherited handles, exit codes, `TerminateProcess`, a crashing child, abandoned mutex, own directory and environment, a grandchild that outlives its parent, 10 children in a row, all slots in use | worked already in MP-2 apart from the last (it now waits for a slot that is being freed; error 1450 instead of "not supported"). Mac: ARM64, x86-64, and x86-64 without JIT |
+| Windows of several processes on one desktop, Z order across them | Mac, same three |
+| Clicks and keys reach the right process; a tap still arrives after the first program has ended | Mac, same three |
+| Vulkan in two processes at once, one cut out where the other's window covers it | Mac with MoltenVK: frames counted, layers and masks checked. **Nobody has seen the layers on a screen** |
+| Sound from two processes, one ends and the other plays on | Mac: both streams play out, the session is closed once. The `AVAudioSession` calls are compiled only |
+| 20 children terminated at any moment while they draw and play | Mac: nothing stuck, every slot clean |
+
+**Design: a driver copy per slot, one desktop image in the app; no owner process.** The compositor moved from
+`wineuikit.drv` to `App/Runtime/wi_display.c`. Each driver reports the content and position of its windows and the
+Z order of all top-level windows. Why not one owner process:
+- A launcher that starts its game and ends would take the desktop with it. An owner that never ends would be a
+  process of its own: one more slot, its memory and start time, also for the programs that need only one.
+- Pixels would have to go from one process to the other. Here every driver writes to the app's memory directly.
+- A driver can go away at any time: the app owns all that is left behind (windows, surfaces, cursor clip) and
+  knows whose it is.
+
+How the parts work:
+- **Desktop window.** The first process creates it (`claim_desktop`; the claim is passed on if that process dies
+  first). It stays when its process ends, the server keeps it. There is no explorer.exe. The server closes a
+  desktop on which only the owner of the desktop window is left; that is off now (`keep_desktop`).
+- **Input.** The server finds the window for an event in whatever process it is, so any driver can hand events
+  in. Every process with a window runs an input thread; the app uses one until its process ends, then another.
+- **Z order.** Two processes can report at the same time. Each takes a ticket before it asks the server; a list
+  with an older ticket than the current one is refused and its sender asks again.
+- **Vulkan.** The layers lie above the desktop image, so `wi_display.c` works out what of each can be seen and
+  `wi_vulkan.m` masks the rest. No mask while nothing covers the layer. `WINIOS_VK_COVER=hide` brings back the
+  old rule (a partly covered layer disappears), should masks turn out slow or wrong on the phone.
+- **Cursor** state (hidden, clipped, moved) is kept in the app and undone when the process that set it ends.
+- **Sound.** Deactivating the audio session stops the output of all processes. The app counts who plays
+  (`winios_mp_audio_session`) and the last one deactivates it.
+- **Locks.** Wine ends and suspends threads with signals. Locks of the app that such threads take now hold signals
+  back (`wi_lock.h`), also around `nextDrawable` and Core Animation's flush, which take locks the UI needs.
+- **Session.** It goes on while a process runs. When the first program has ended and no window has been visible for
+  60 s, the rest is ended and another program can start (before: 10 s, then the app had to be restarted).
+
+**Slots.** 7.5 MB each in the bundle, 2.4 MB compressed; one per process. 3 (the default) is enough for a
+launcher and its game. Steam needs 2 processes for the login with a single-process web helper and 3 with a game, plus
+short-lived helpers: `WINE_SLOTS=6` (23 MB more than now, 7 MB compressed). With CEF's normal process model it is 6 or more that
+stay: 10 to 12. Address space and memory will be the limit there before the slots are (docs/m5/steam.md).
+
+**Tests on the Mac**
+- `tests/mp-app/run.sh`: 56 of 56, now with the phone's display driver and MoltenVK. `tests/mp0/run.sh`: 16 of 16.
+- `tests/pe-gui/host/run.sh`: 39 checks of the compositor as before (it did not link any more, repaired) and 27
+  for two processes without Wine, among them 800 threads killed inside the host functions.
+- `tests/gfx-host/run.sh`: also the mask.
+- `tests/pe-multiproc`: the Windows program for all of this, `multiproc.exe [console|gui|all|stress|leftover]`.
+
+**On the phone**
+
+```
+tests/pe-multiproc/build.sh
+WINE_SLOTS=3 scripts/stage-all.sh --x64 --apps --dotnet && scripts/device-build.sh $U <team>
+SHOT_NAME=mp3 SHOTS="15 20 25 30 35 40 45 50 55 60 65 70" WAIT=150 scripts/device-jit-test.sh $U $B \
+  -wine-hello -wine-gui -wine-exe=multiproc-x86_64.exe -wine-timeout=140 "-wine-tap=201,640@50;201,640@60;201,640@70;201,640@80;201,640@90"
+```
+The same with `--no-debugger` first, then with `-wine-env=MULTIPROC_PART=stress` (no taps). The program is x86-64: the
+ARM64 build is not signed and needs JIT. Expected in `build/wine.log`: no `[multiproc] FAIL`,
+`[multiproc] PASS all: 37 passed, 0 failed`, `[multiproc] PASS orphan: 3 passed, 0 failed` (2 and a `SKIP` line if no tap hit),
+`display: slot <n> delivers the input now`, `vulkan: surface <n> is partly covered`, `session over: ... another program can start`,
+and no `NOT CLEAN` or `still loaded`. With `stress`: `PASS stress: 2 passed, 0 failed`.
+
+Needs eyes: `LOOK 2` in a screenshot (blue, and cyan over its lower right part; the Vulkan layers are not in the app's own
+desktop images). Needs ears: `LISTEN` (two tones, then only the higher one). `LOOK 1`, `3` and `4` are also in the desktop images.
+
+**Open**
+1. All of it on the phone, above all: two RemoteIO units in one app, the cost of the layer masks.
+2. A thread that is ended inside MoltenVK, Metal or malloc can still leave a lock behind, and with several
+   processes the others need it at once. 40 kills on the Mac did not hit it. The waiting that the app's End Session
+   does for such threads should be used for every process that is terminated while others run.
+3. MoltenVK objects of a process that was terminated are not freed (about 60 MB footprint after 20 of them).
+4. `WaitForInputIdle` can return early: the input thread of the driver counts as idle.
+5. Chromium's sandbox puts its processes on a desktop of its own; not handled (`--no-sandbox`). Services and
+   `explorer.exe` (tray icons, `ShellExecute` through it) are MP-4.
+6. `tests/pe-gui/host/run-wine.sh` and `tests/pe-input/host` still use the driver interface before MP-3.
