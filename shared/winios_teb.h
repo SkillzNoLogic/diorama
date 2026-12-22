@@ -1,4 +1,5 @@
-/* WiniOS: how Windows-side ARM64/ARM64EC code finds its TEB on iOS.
+/* SPDX-License-Identifier: MIT (shared/LICENSE.md)
+ * WiniOS: how Windows-side ARM64/ARM64EC code finds its TEB on iOS.
  *
  * iOS zeroes x18 on every kernel entry (docs/spikes/M2-x18-results.md), so the
  * Windows convention "x18 = TEB" can't be used. Instead every thread that runs

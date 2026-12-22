@@ -16,7 +16,7 @@ struct AboutView: View {
                 LabeledContent("Wine runtime", value: Runtime.isInstalled ? "Wine 12.0-rc3 (iOS port)" : "Not bundled in this build")
                 LabeledContent("Runs without JIT", value: Runtime.hasSignedCode ? "Yes (signed code, x64 interpreter)" : "No")
             } footer: {
-                Text("WiniOS runs Windows programs with Wine and translates x86-64 code with Box64. It is not affiliated with Microsoft, CodeWeavers or the Wine project.")
+                Text("WiniOS runs Windows programs with Wine and translates x86-64 code with Box64. It is not affiliated with Microsoft, CodeWeavers or the Wine project.\n\nWiniOS is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License, version 3 or (at your option) any later version. It comes with ABSOLUTELY NO WARRANTY; see the licence under Acknowledgements.")
             }
             Section {
                 ForEach(Acknowledgement.components) { item in
@@ -60,6 +60,11 @@ struct Acknowledgement: Identifiable {
 
     static let components: [Acknowledgement] = [
         Acknowledgement(
+            name: "WiniOS",
+            license: "GNU GPL 3.0 or later",
+            about: "Copyright (c) 2026 the WiniOS contributors. The app, its runtime and scripts. The Wine changes (patches/wine) are LGPL 2.1 or later like Wine, the Box64 changes (patches/box64) MIT like Box64. This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.",
+            files: ["WiniOS-GPL-3.0"]),
+        Acknowledgement(
             name: "Wine",
             license: "GNU LGPL 2.1 or later",
             about: "Wine 12.0-rc3, ported to iOS: ntdll, the in-process wineserver, win32u, the Windows DLLs and the UIKit display driver. Copyright (c) 1993-2026 the Wine project authors. Wine includes third-party libraries under their own licences (zlib, libpng, libjpeg, libtiff, lcms2, libxml2, libxslt, FAudio, mpg123, vkd3d and others: see libs/ in the Wine source).",
@@ -98,6 +103,29 @@ struct Acknowledgement: Identifiable {
             name: "LLVM and mingw-w64 runtime",
             license: "Apache 2.0 with LLVM exceptions; ZPL 2.1 and public domain",
             about: "The Windows-side code is compiled with llvm-mingw. Pieces of LLVM's compiler-rt and of the mingw-w64 runtime are linked into those DLLs."),
+        Acknowledgement(
+            name: "MoltenVK",
+            license: "Apache License 2.0",
+            about: "Vulkan on Apple's Metal, used for Vulkan and Direct3D. Copyright (c) The Brenwill Workshop Ltd. and contributors.",
+            files: ["MoltenVK-Apache-2.0"]),
+        Acknowledgement(
+            name: "GnuTLS, Nettle, GMP, libtasn1",
+            license: "GNU LGPL 2.1 or later (GnuTLS, libtasn1); LGPL 3 or later / GPL 2 or later (Nettle, GMP)",
+            about: "TLS for Windows programs' HTTPS (schannel), in Frameworks/GnuTLS.framework when the build includes it. GnuTLS: copyright the Free Software Foundation and the GnuTLS authors. Nettle: copyright Niels Möller and others. GMP: copyright the Free Software Foundation. libtasn1: copyright the Free Software Foundation.",
+            files: ["Wine-LGPL-2.1", "LGPL-3.0", "WiniOS-GPL-3.0"]),
+        Acknowledgement(
+            name: "OpenAL Soft",
+            license: "GNU LGPL 2 or later",
+            about: "OpenAL for Windows games (openal32.dll), when the build includes it. Copyright (c) Chris Robinson and contributors.",
+            files: ["OpenAL-Soft-COPYING"]),
+        Acknowledgement(
+            name: "Wine Mono",
+            license: "MIT, LGPL and others (see the Wine Mono source)",
+            about: "The .NET runtime for Windows programs, when the build includes it. Based on Mono and Microsoft's .NET reference source; each part keeps its own licence: https://github.com/wine-mono/wine-mono"),
+        Acknowledgement(
+            name: "Mozilla root certificates",
+            license: "Mozilla Public License 2.0",
+            about: "The list of trusted certificate authorities given to every bottle (wine/share/wine/ca-certificates.crt), from Mozilla's NSS via curl's mk-ca-bundle. Licence: https://mozilla.org/MPL/2.0/"),
     ]
 
     /// Finds a licence text by base name in the two places they can be.

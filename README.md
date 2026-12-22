@@ -35,6 +35,7 @@ Windows environments that each have their own `C:` drive, like CrossOver on the 
 12. [Building from source (developers)](#building-from-source-developers)
 13. [Project layout and docs](#project-layout-and-docs)
 14. [Rules and legal](#rules-and-legal)
+15. [License](#license)
 
 ---
 
@@ -480,4 +481,29 @@ Docs to read:
 
   The app's **About** screen lists the licences. Windows is a trademark of Microsoft; WiniOS is
   not affiliated with Microsoft, Valve, CodeWeavers or Apple.
-- This repository has no licence file yet.
+
+## License
+
+WiniOS is free software, licensed under the **GNU General Public License v3.0 or later**
+([`LICENSE`](LICENSE)). You may use, change and share it. If you share a changed version, or an
+app built from it, you must share its source under the same licence. It comes with **no
+warranty**.
+
+Some parts keep the licence of the project they change or come from:
+
+| Part | Licence | Notice |
+|---|---|---|
+| Everything not listed below: `App/`, `scripts/`, `tests/`, `docs/` | GPL-3.0-or-later | [`LICENSE`](LICENSE) |
+| `patches/wine/` (changes to Wine) | LGPL-2.1-or-later | [`patches/wine/LICENSE.md`](patches/wine/LICENSE.md) |
+| `patches/box64/`, `patches/box64-wow64/` (changes to Box64) | MIT | [`patches/box64/LICENSE.md`](patches/box64/LICENSE.md) |
+| `patches/openal-soft/` (changes to OpenAL Soft) | LGPL-2.0-or-later | [`patches/openal-soft/LICENSE.md`](patches/openal-soft/LICENSE.md) |
+| `shared/` (headers used by the app, Wine and Box64) | MIT | [`shared/LICENSE.md`](shared/LICENSE.md) |
+| `App/Runtime/winios_{host,display,input}.h` (copies of Wine headers) | LGPL-2.1-or-later | header of each file |
+| `scripts/root-certs/cacert-*.pem` (Mozilla's root certificates) | MPL-2.0 | [`scripts/root-certs/LICENSE.md`](scripts/root-certs/LICENSE.md) |
+
+The app's **About** screen shows WiniOS's licence and every bundled component's licence.
+
+Anyone who gives others a built WiniOS app must also offer the matching source: this repository,
+plus Wine 12.0-rc3 and Box64 with the patches here.
+
+Contributions are accepted under the licence of the folder they change.
