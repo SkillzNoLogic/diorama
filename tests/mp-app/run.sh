@@ -23,6 +23,17 @@ cp -cR "$RT/wine/share/wine" "$B/wine/share/"
 mkdir "$B/wine/prefix-template"; cp -cR "$RT/prefix-template/." "$B/wine/prefix-template/"   # (/.: the contents, also through a link)
 cp -cR "$RT/tests" "$B/tests"
 for so in "$BLD"/dlls/*/*.so; do [[ $so == */winemac.so ]] || cp "$so" "$U/"; done   # (Objective-C; not in the app)
+# the audio driver of the phone, built for the Mac (as tests/audio/run.sh does: the default output
+# unit instead of RemoteIO, no AVAudioSession); its output is muted (WINIOS_AUDIO_MUTE)
+DRV="$SRC/dlls/winecoreaudio.drv"
+"${CC[@]}" -std=gnu23 -dynamiclib -install_name @rpath/winecoreaudio.so -Wl,-headerpad_max_install_names \
+  -Wl,-rpath,@loader_path/ -o "$U/winecoreaudio.so" -I"$DRV" -I"$BLD/include" -I"$ROOT/build/wine-host/include" -I"$SRC/include" \
+  -D__WINESRC__ -DWINE_UNIX_LIB -D__WINIOS__ -DWINIOS_AUDIO_HOST_TEST -fvisibility=hidden \
+  -fno-stack-protector -fno-strict-aliasing -O2 -g -w \
+  "$DRV/ios_audio.c" "$DRV/ios_mixer.c" "$DRV/ios_output.c" "$BLD/dlls/ntdll/ntdll.so" \
+  -framework Foundation -framework AudioToolbox -framework CoreFoundation
+"$ROOT/vendor/llvm-mingw/bin/aarch64-w64-mingw32-clang" -O1 -Wall -Wl,--section-alignment,0x10000 \
+  -o "$OUT/reload-audio.exe" tests/mp-app/reload.c -lole32 -luuid
 WINE_RUNTIME="$B" scripts/stage-signed-dll-code.sh --macos -q
 for f in "$U"/winedllcode-*.so; do codesign -f -s - "$f" 2>/dev/null; done
 WINE_RUNTIME="$B" scripts/stage-slots.sh "$N"
@@ -36,7 +47,7 @@ for p in a b; do
   cp -cR "$B/wine/prefix-template" "$OUT/prefix-$p"
   [[ ! -L "$OUT/prefix-$p" ]] || { echo "prefix-$p is a link" >&2; exit 2; }
   mkdir -p "$OUT/prefix-$p/drive_c/mp"
-  cp "$ROOT"/build/mp0-run/pe/*.exe "$B"/tests/*.exe "$OUT/prefix-$p/drive_c/mp/"
+  cp "$ROOT"/build/mp0-run/pe/*.exe "$B"/tests/*.exe "$OUT/reload-audio.exe" "$OUT/prefix-$p/drive_c/mp/"
   printf '\n[Software\\\\Wine\\\\Drivers] 1797752453\n"Graphics"="null"\n' >> "$OUT/prefix-$p/user.reg"
 done
 
@@ -69,6 +80,11 @@ run crash 0 jit "$A" 'C:\mp\crash-aarch64-64k.exe' "$A" 'C:\mp\hello-aarch64-64k
 check "the crash is reported with its status" 'out | grep -q "run 1.*abnormal 0xc0000005"'
 run child 0 jit "$A" 'C:\mp\mp_parent.exe' "$A" 'C:\mp\hello-aarch64-64k.exe'
 check "parent and child in the first session" 'out | grep -q "run 1.*2 process(es), can launch again"'
+export WINIOS_AUDIO_MUTE=1
+run sound 0 jit "$A" 'C:\mp\wasapi-aarch64.exe' "$P" 'C:\mp\wasapi-aarch64.exe' "$A" 'C:\mp\reload-audio.exe' "$A" 'C:\mp\hello-aarch64-64k.exe'
+for n in 1 2; do check "program $n really played (the output unit called the driver)" "log $n | grep -q '\[wasapi\] ok' && log $n | grep -qE 'audio: output .* [1-9][0-9]* callbacks'"; done
+check "the driver goes away within a process, three times" '[[ $(log 3 | grep -c "audio: stream 1: opened") -eq 4 ]] && log 3 | grep -q "reload-audio ok 3"'
+check "everything unloaded after sound" '[[ $(out | grep -c "can launch again") -eq 4 ]] && ! cat "$OUT/$CUR"/run-*.log | grep -q "still loaded"'
 run one-slot 0 -wine-slots=1 jit "$A" 'C:\mp\hello-aarch64-64k.exe'
 check "one slot: the app ends with the program, as before" 'log 1 | grep -q "ended callback" && ! out | grep -q "run 1:"'
 echo; echo "mp-app (Mac only): $((count - fails)) of $count checks passed"

@@ -1,7 +1,8 @@
 #!/bin/bash
 # Host tests of the WiniOS audio driver (docs/m4/audio.md).
 #
-#   tests/audio/run.sh            mixer tests (conversion, downmix, volume, resampler, meter)
+#   tests/audio/run.sh            mixer tests (conversion, downmix, volume, resampler, meter) and
+#                                 unloading the output code after it has played (almost silent)
 #   tests/audio/run.sh --wine     also: build the driver for macOS against the host Wine
 #                                 (build/wine-host, read only) and run the aarch64 test programs
 #                                 of tests/pe-audio through the real mmdevapi / winmm / dsound /
@@ -30,6 +31,23 @@ mkdir -p "$OUT"
 echo "== mixer"
 clang -O2 -Wall -Wextra -Wno-unused-parameter -I"$DRV" -o "$OUT/mixer_test" "$ROOT/tests/audio/mixer_test.c" "$DRV/ios_mixer.c" -lm
 "$OUT/mixer_test"
+
+# dyld must be able to unload the output code after it has played (several Windows programs in one
+# app run). Twice: the Mac's build, and the iPhone's code path (AVAudioSession, RemoteIO,
+# notification observers) as Mac Catalyst.
+echo "== play, tear down, unload"
+SDK="$(xcrun --sdk macosx --show-sdk-path)"
+for v in macos catalyst; do
+  if [ $v = catalyst ]; then
+    T=(-target arm64-apple-ios17.0-macabi -isysroot "$SDK" -iframework "$SDK/System/iOSSupport/System/Library/Frameworks"); X=(-framework AVFAudio)
+  else T=(-target arm64-apple-macos14 -isysroot "$SDK"); X=(-framework AudioToolbox); fi
+  xcrun clang "${T[@]}" -O2 -Wall -Wno-deprecated-declarations -D__WINIOS__ -DWINIOS_AUDIO_HOST_TEST -DUNLOAD_LIB -fvisibility=hidden \
+    -include objc/objc.h -I"$DRV" -dynamiclib -install_name "$OUT/unload-$v.dylib" -o "$OUT/unload-$v.dylib" \
+    "$ROOT/tests/audio/unload_test.c" "$DRV/ios_output.c" \
+    -framework Foundation -framework AudioToolbox -framework CoreFoundation "${X[@]}" -lobjc
+  xcrun clang "${T[@]}" -O2 -Wall -o "$OUT/unload_test-$v" "$ROOT/tests/audio/unload_test.c"
+  "$OUT/unload_test-$v" "$OUT/unload-$v.dylib"
+done
 
 [ $WINE_RUN = 1 ] || exit 0
 

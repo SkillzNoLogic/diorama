@@ -1,0 +1,42 @@
+From 24decdebca03850831312bdda822653f7415b36c Mon Sep 17 00:00:00 2001
+From: winios <winios@localhost>
+Date: Tue, 22 Dec 2026 13:44:46 +1100
+Subject: [PATCH] ntdll: Start builtin programs that didn't get their preferred
+ base on iOS.
+
+virtual_map_main_module only cleared STATUS_IMAGE_NOT_AT_BASE for programs that are not builtins, so
+notepad.exe fell back to start.exe when another windowed program of the same app run had left
+something at 0x140000000.
+---
+ dlls/ntdll/unix/virtual.c | 13 +++++++------
+ 1 file changed, 7 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 67142dc..9f6932f 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -4742,14 +4742,15 @@ NTSTATUS virtual_map_main_module( HANDLE mapping, USHORT machine )
+         status = virtual_map_image( mapping, &main_module, &size, 0, limit_high, 0,
+                                     pe_mapping, machine, FALSE, 0 );
+         virtual_fill_image_information( &pe_mapping->image, &main_image_info );
++    }
+ #ifdef __WINIOS__
+-        /* Without server ASLR, and with most of the low address space taken by the
+-         * dyld shared region, the main EXE often can't get its preferred base. It
+-         * has been relocated (native: here, emulated: by the PE loader), so that's
+-         * not an error; callers treat any non-zero status as failure. */
+-        if (status == STATUS_IMAGE_NOT_AT_BASE) status = STATUS_SUCCESS;
++    /* Without server ASLR, and with most of the low address space taken by the
++     * dyld shared region, the main EXE often can't get its preferred base. It
++     * has been relocated (native: here, emulated: by the PE loader), so that's
++     * not an error; callers treat any non-zero status as failure. Builtin EXEs
++     * too: notepad.exe after another windowed program in the same app run. */
++    if (status == STATUS_IMAGE_NOT_AT_BASE) status = STATUS_SUCCESS;
+ #endif
+-    }
+     free_pe_mapping_info( pe_mapping );
+     return status;
+ }
+-- 
+2.54.0 (Apple Git-157)
+

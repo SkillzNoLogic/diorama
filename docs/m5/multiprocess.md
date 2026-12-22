@@ -682,3 +682,78 @@ the `__wine_unix_lib_mp_teardown` convention for unix libraries with process sta
 CI gate (`tests/mp0/run.sh` exits non-zero); symbolizing leaks in unloaded copies (`leaks` on a
 get-task-allow-signed launcher + `MP_IMAGES=1` slot addresses); MP-1 alone already lets the app go back
 to the bottle list instead of the end screen and start the next program without a restart.
+
+## MP-2 status (2026-12-22)
+
+Branch `mp2-work` (worktree `build/mp2-repo`). Runs on the phone (table below);
+**the fix for programs with sound (0013) is Mac only and compiled for iOS so far.**
+
+**What there is**
+- `patches/wine/mp` 0001-0013 on winios/apps 5913063. All MP code in ntdll runs only for a process started
+  with `__wine_main_inproc`; a one-slot build still uses `__wine_main` and the environment.
+- `scripts/stage-slots.sh` (`WINE_SLOTS=<n> scripts/stage-all.sh ...`, default 1). Slot 0 is `aarch64-unix/`,
+  slot k is `aarch64-unix/slot<k>/`: real files, own install names, own `mpzone.so`. The existing Xcode phase
+  signs them (`find wine -name '*.so'`). **7.5 MB per extra slot** (14 libraries), 2.4 MB compressed.
+- `App/Runtime/wi_slots.c` (slot table, spawn, exit, signal router, reaper) and the session part of
+  `wi_wine.c`: when the last process of a session has ended, the server is stopped, its library unloaded, the
+  environment and current directory put back, and the app returns to the bottles. A crash or a Wine error is
+  shown first, with "Back to Bottles". If anything could not be unloaded, the old end screen stays.
+- `-run-then=<path>` (`App/RunHook.swift`): programs one after the other in one app run.
+
+**On the phone** (iPhone 18 Pro, 3 slots, before patch 0013)
+
+| Run | Result |
+|---|---|
+| 12 x86-64 console programs in a row, JIT | all unloaded, memory flat at 33-35 MB |
+| a crash in the middle of a sequence | fine, the next program starts |
+| 3 programs without JIT | fine |
+| one-slot mode, x86-64 program | runs and exits |
+| Doom three times, JIT, Vulkan, `-nosound` | all unloaded, 35 fps |
+| Doom with sound | **not unloaded**: `winecoreaudio.so` (and `ntdll.so`, `mpzone.so`, which it links) stayed, the sequence stopped |
+| `notepad.exe` after `notepad.exe` | failed (0x140000000 taken, STATUS_IMAGE_NOT_AT_BASE), fixed by 0012 |
+
+**Sound: cause and fix (0013).** mmdevapi loads the audio driver by name (`__wine_load_unix_lib`), not as the
+unix side of a builtin DLL, and on process exit it doesn't unload it. The teardown only went through the
+builtin DLLs, so it never closed the driver and never called its `__wine_unix_lib_mp_teardown`: its manager
+thread, output unit and notification observers stayed alive too. It has nothing to do with iOS or dyld:
+the Mac shows the same three lines as soon as a program plays sound (`tests/mp-app` had no audio driver).
+ntdll now keeps a list of libraries loaded by name and closes them in the teardown; it also calls the
+library's teardown function when `mmdevapi.dll` is unloaded while the process goes on (since `ios_output.c`
+is plain C, dyld really removes the code then, and the manager thread would have crashed).
+
+**Running it on the phone.** Add `-run-then=<path>` for each further program to a `-run-exe` run. With JIT any
+program works. Without JIT use `hello-x86_64.exe` (Box64's interpreter): `hello-aarch64-64k.exe` is not signed
+as a code page library on the phone, so it can't run without a debugger. Expected for each program:
+`slot 0: teardown: ... unix libs closed`, `all slot libraries unloaded`, `RESULT run: program <i> of <n> ended`,
+and no `still loaded` line.
+
+**Tests on the Mac**
+- `tests/audio/run.sh`: plays through `ios_output.c` and unloads it, three times, as a Mac build and as Mac
+  Catalyst (the iPhone's code path: AVAudioSession, RemoteIO, observers).
+- `tests/mp0/run.sh`: 16 of 16, now through the app's `wi_jit.c` with a fake debugger. `window` and `leak-gui`
+  now check that a real window was created: on this base they first passed with window handle 0.
+- `tests/mp-app/run.sh`: 30 of 30. The app's own launcher code and staged PE DLLs, macOS unix libraries, no
+  display driver: ARM64 and x86-64 programs one after the other in two bottles, with and without JIT, a crash
+  followed by a normal program, a parent with a child, one-slot mode, and programs that play sound (WASAPI,
+  muted) with the phone's audio driver built for the Mac: exit after and during playback, and unloading
+  `mmdevapi.dll` three times within one process.
+
+**Found on the way**
+- dyld never unloads a library with Objective-C metadata: `winecoreaudio.so` was the only one, its output unit
+  is now plain C (`ios_output.c`).
+- The server left 16 descriptors and about 6 MB behind per session (iOS default limit: 256 descriptors).
+  `wineserver_thread_stop()` now releases them; the server library has its own malloc zone.
+- The first process reserved all free memory below 8 GB. It now keeps half, later ones an eighth of what is
+  left; all can still allocate from what is free.
+
+**Open**
+1. The phone: programs with sound, with patch 0013.
+2. Wine ends threads with a signal wherever they are. One that dies holding a lock of a shared library
+   (MoltenVK, Metal, libc) can block the next program. Our own locks are safe, theirs are not.
+3. Memory primed by a debugger may not be mappable again after teardown, so each run with JIT may use up part
+   of the window below 8 GB. The log line `mem (...)` shows it per run. In the three Doom runs without sound the
+   reserved areas shrank from 3005 to 2514 to 1279 MB; not explained yet, longer sequences have to show
+   whether that goes on.
+4. MoltenVK objects of an ended program are not freed (MoltenVK is shared and stays loaded).
+5. Child processes get no display (null driver) and there is no permanent system slot (MP-3, MP-4).
+6. A fatal error inside ntdll (`exit(1)`) still ends the app.

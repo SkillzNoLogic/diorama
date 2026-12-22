@@ -1,0 +1,201 @@
+From ed50770b3444d8bc01bafac313a3887f4fa76aa7 Mon Sep 17 00:00:00 2001
+From: winios <winios@localhost>
+Date: Tue, 22 Dec 2026 13:53:49 +1100
+Subject: [PATCH] ntdll, winecoreaudio.drv: Close unix libraries loaded by name
+ at MP teardown.
+
+mmdevapi loads the audio driver by name, and doesn't unload it when the process
+just exits. ntdll didn't know about it, so the driver, and with it ntdll.so,
+stayed loaded, its manager thread and output unit alive. Keep a list of these
+libraries, and end what runs a library's own code before every last unload.
+---
+ dlls/ntdll/unix/virtual.c          | 97 ++++++++++++++++++++++++++++--
+ dlls/winecoreaudio.drv/ios_audio.c | 10 +--
+ 2 files changed, 98 insertions(+), 9 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 9f6932f..cf03f9f 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -131,6 +131,16 @@ struct builtin_module
+ 
+ static struct list builtin_modules = LIST_INIT( builtin_modules );
+ 
++/* unix libraries loaded by name (mmdevapi's audio driver): not tied to a builtin module */
++struct named_unixlib
++{
++    struct list  entry;
++    unsigned int refcount;  /* one dlopen reference each */
++    void        *handle;
++};
++
++static struct list named_unixlibs = LIST_INIT( named_unixlibs );
++
+ struct file_view
+ {
+     struct wine_rb_entry entry;  /* entry in global view tree */
+@@ -823,6 +833,77 @@ static NTSTATUS get_unixlib_funcs( void *so_handle, BOOL wow, const void **funcs
+ }
+ 
+ 
++/***********************************************************************
++ *           teardown_unixlib
++ *
++ * Optional function of a unix library, called before it is unloaded: ends what would still
++ * run its code (threads of its own, system callbacks) and cleans up what is outside our views.
++ */
++static void teardown_unixlib( void *so_handle )
++{
++    void (*lib_teardown)(void) = dlsym( so_handle, "__wine_unix_lib_mp_teardown" );
++    if (lib_teardown) lib_teardown();
++}
++
++
++/***********************************************************************
++ *           add_named_unixlib
++ *
++ * Remember a library loaded by name. A process that just exits never unloads it.
++ */
++static NTSTATUS add_named_unixlib( void *so_handle )
++{
++    struct named_unixlib *lib, *new_lib = malloc( sizeof(*new_lib) );
++    sigset_t sigset;
++
++    if (!new_lib) return STATUS_NO_MEMORY;
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    LIST_FOR_EACH_ENTRY( lib, &named_unixlibs, struct named_unixlib, entry )
++    {
++        if (lib->handle != so_handle) continue;
++        lib->refcount++;
++        free( new_lib );
++        new_lib = NULL;
++        break;
++    }
++    if (new_lib)
++    {
++        new_lib->handle = so_handle;
++        new_lib->refcount = 1;
++        list_add_tail( &named_unixlibs, &new_lib->entry );
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    return STATUS_SUCCESS;
++}
++
++
++/***********************************************************************
++ *           unload_named_unixlib
++ */
++static NTSTATUS unload_named_unixlib( void *so_handle )
++{
++    struct named_unixlib *lib, *last = NULL;
++    BOOL found = FALSE;
++    sigset_t sigset;
++
++    server_enter_uninterrupted_section( &virtual_mutex, &sigset );
++    LIST_FOR_EACH_ENTRY( lib, &named_unixlibs, struct named_unixlib, entry )
++    {
++        if (lib->handle != so_handle) continue;
++        found = TRUE;
++        if (--lib->refcount) break;
++        list_remove( &lib->entry );
++        last = lib;
++        break;
++    }
++    server_leave_uninterrupted_section( &virtual_mutex, &sigset );
++    if (!found) return STATUS_INVALID_HANDLE;
++    if (last) teardown_unixlib( so_handle );
++    free( last );
++    return dlclose( so_handle ) ? STATUS_INVALID_HANDLE : STATUS_SUCCESS;
++}
++
++
+ /***********************************************************************
+  *           load_builtin_unixlib
+  */
+@@ -4536,6 +4617,7 @@ void virtual_mp_teardown( struct mp_teardown_info *info )
+ {
+     char *kuser = (char *)user_shared_data, *kuser_end = kuser + granularity_mask + 1;
+     struct builtin_module *builtin, *next_builtin;
++    struct named_unixlib *lib, *next_lib;
+     struct file_view *view;
+     unsigned int i;
+ 
+@@ -4545,9 +4627,7 @@ void virtual_mp_teardown( struct mp_teardown_info *info )
+     {
+         if (builtin->unix_handle)
+         {
+-            /* optional per-library cleanup of process state kept outside our views */
+-            void (*lib_teardown)(void) = dlsym( builtin->unix_handle, "__wine_unix_lib_mp_teardown" );
+-            if (lib_teardown) lib_teardown();
++            teardown_unixlib( builtin->unix_handle );
+             if (!dlclose( builtin->unix_handle )) info->unix_libs++;
+         }
+         if (builtin->handle) dlclose( builtin->handle );
+@@ -4555,6 +4635,14 @@ void virtual_mp_teardown( struct mp_teardown_info *info )
+         free( builtin->unix_path );
+         free( builtin );
+     }
++    LIST_FOR_EACH_ENTRY_SAFE( lib, next_lib, &named_unixlibs, struct named_unixlib, entry )
++    {
++        teardown_unixlib( lib->handle );
++        while (lib->refcount--) dlclose( lib->handle );
++        info->unix_libs++;
++        list_remove( &lib->entry );
++        free( lib );
++    }
+ 
+ #ifdef __WINIOS__
+     /* give the code cache blocks back to the app (Box64's and ntdll's), then forget the primed
+@@ -7378,6 +7466,7 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
+                     res[1] = (UINT_PTR)funcs;
+                     if (entry) status = entry();
+                 }
++                if (!status) status = add_named_unixlib( handle );
+                 if (status) dlclose( handle );
+                 else memcpy( buffer, res, min( len, sizeof(res) ));
+                 return status;
+@@ -7389,7 +7478,7 @@ NTSTATUS WINAPI NtQueryVirtualMemory( HANDLE process, LPCVOID addr,
+             {
+                 const unixlib_module_t *handle = addr;
+ 
+-                if (!dlclose( (void *)(UINT_PTR)*handle )) return STATUS_SUCCESS;
++                return unload_named_unixlib( (void *)(UINT_PTR)*handle );
+             }
+             return STATUS_INVALID_HANDLE;
+ 
+diff --git a/dlls/winecoreaudio.drv/ios_audio.c b/dlls/winecoreaudio.drv/ios_audio.c
+index 84a1017..7cc41af 100644
+--- a/dlls/winecoreaudio.drv/ios_audio.c
++++ b/dlls/winecoreaudio.drv/ios_audio.c
+@@ -643,9 +643,10 @@ static void at_exit(void)
+     if (next_stream_id > 1) report_summary("exit");
+ }
+ 
+-/* Several Windows processes in the app, each in its own copy of this library: called by ntdll's
+- * __wine_mp_teardown when this process has ended and its threads are gone, before the library is
+- * unloaded. End everything that would still run code from it. Host thread, no Wine calls. */
++/* Called by ntdll before this library is unloaded: when mmdevapi.dll is unloaded, or when the
++ * process has ended and its threads are gone (__wine_mp_teardown; several Windows processes in
++ * the app, each in its own copy of this library). End everything that would still run code from
++ * it. Possibly a host thread: no Wine calls. dlclose runs at_exit afterwards. */
+ __attribute__((visibility("default"))) void __wine_unix_lib_mp_teardown(void)
+ {
+     if (mgr_started)
+@@ -655,13 +656,12 @@ __attribute__((visibility("default"))) void __wine_unix_lib_mp_teardown(void)
+         pthread_cond_signal(&mgr_cond);
+         pthread_mutex_unlock(&mgr_mutex);
+         pthread_join(mgr_thread, NULL);
+-        mgr_started = FALSE;
++        mgr_started = mgr_quit = FALSE;
+     }
+     if (output_running) output_stop();
+     if (output_opened) output_close();
+     output_running = output_opened = FALSE;
+     output_unregister();
+-    at_exit();
+ }
+ 
+ /* ---- unix calls ---------------------------------------------------------------------- */
+-- 
+2.54.0 (Apple Git-157)
+
