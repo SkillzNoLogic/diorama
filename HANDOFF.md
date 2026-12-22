@@ -123,7 +123,10 @@ is what the phone runs.
   row. `docs/m5/multiprocess.md`, MP-2 status.
 - **Changed code ran from old translations** (Box64 0050/0051, Wine 0070; `tests/pe-smc`): this was Steam's web
   helper restarting on the Mac. It now stays up (10 min, Mac only). `docs/m5/exception-loop.md` section 12.
-- Next: MP-3 (a child process with a window), then steamcmd and Steam in the app.
+- MP-3 done 2026-12-22, run on the phone: several Windows processes at once on one desktop, with input, Vulkan and sound
+  (docs/m5/multiprocess.md, "MP-3 on the phone"). End Session ends only the Windows program; WiniOS and the debugger stay.
+  Known: about 155 MB stay per Doom ended that way (its Vulkan objects); quitting in the game frees them.
+- Next: steamcmd, then Steam in the app (`WINE_SLOTS=6`).
 
 ### Phone test queue for the next session (in this order)
 1. Install the staged build. Regression: Notepad++ x64 (no JIT and JIT), dnhello, wasapi, input
