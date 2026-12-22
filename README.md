@@ -182,8 +182,8 @@ freshly made code **while a debugger is attached**. That is what "JIT" means her
 3. Back in WiniOS, **Debugger attached** should say **Yes**.
 4. Do this **every time** you open WiniOS.
 
-> StikDebug attaches to WiniOS. So far every JIT run of a Windows program has used a debugger on
-> the Mac, so running x64 programs with JIT through StikDebug alone has not been verified yet.
+> ✅ JIT through StikDebug alone, with no Mac, works on the phone. The owner tested it on
+> 2026-12-21/22. Timing comparisons with the Mac debugger have not been made yet.
 
 The JIT screen also has a **JIT test** and the **Run hello (ARM64 / x64)** test programs.
 

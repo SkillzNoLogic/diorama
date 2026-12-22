@@ -358,7 +358,7 @@ first in PATH (scripts handle it). The current `vendor/` checkouts already have 
   - Mac lldb sometimes segfaults; the script retries.
   - Only one agent may use the phone at a time.
 - Sideloadly IPA: `scripts/package-ipa.sh` → `build/WiniOS.ipa`.
-- StikDebug 3.4.0 is installed and attaches to WiniOS; the JIT protocol through it is **not yet tested** (needs the user at the phone).
+- StikDebug 3.4.0 is installed and attaches to WiniOS. **The owner reports (2026-12-22) that JIT through StikDebug alone works on the phone.** The phone logs held no Windows program run after 23:11 on 2026-12-21, which was a Mac-debugger run, so a hello or Doom log made under StikDebug JIT is still worth reading (`mode:` line in `wine.log`), along with its priming speed.
 
 ## Working conventions (the user's preferences)
 - **Name every sub-agent after its job** (e.g. Display-Driver, Font-Builder) and report by that name.
