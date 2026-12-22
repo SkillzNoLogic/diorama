@@ -55,6 +55,14 @@ final class MetalLayerHost: NSObject {
         if Self.current === self || Self.current == nil { wi_vulkan_attach(nil) }
     }
 
+    /// The largest visible Vulkan surface, in the coordinates of `view`. nil: none is shown there.
+    static func gameFrame(in view: UIView) -> CGRect? {
+        guard let host = current, host.view === view else { return nil }
+        let shown = (host.container.sublayers ?? []).filter { !$0.isHidden && $0.opacity > 0 && !$0.bounds.isEmpty }
+        guard let game = shown.max(by: { $0.bounds.width * $0.bounds.height < $1.bounds.width * $1.bounds.height }) else { return nil }
+        return host.container.convert(game.frame, to: view.layer)
+    }
+
     /// Container = desktop image rectangle; its sublayers are placed in desktop pixels.
     private func layout() {
         guard let view else { return }

@@ -365,7 +365,7 @@ first in PATH (scripts handle it). The current `vendor/` checkouts already have 
   - Mac lldb sometimes segfaults; the script retries.
   - Only one agent may use the phone at a time.
 - Sideloadly IPA: `scripts/package-ipa.sh` → `build/WiniOS.ipa`.
-- StikDebug 3.4.0 is installed and attaches to WiniOS. **The owner reports (2026-12-22) that JIT through StikDebug alone works on the phone.** Confirmed by a log the same day: `suspend_context` passes under StikDebug alone, 8 MB of code cache prepared in 0.017 s (lldb over USB: 0.22 to 0.38 s). Doom under StikDebug has no log yet.
+- StikDebug 3.4.0 is installed and attaches to WiniOS. **The owner reports (2026-12-22) that JIT through StikDebug alone works on the phone.** Confirmed by a log the same day: `suspend_context` passes under StikDebug alone, 8 MB of code cache prepared in 0.017 s (lldb over USB: 0.22 to 0.38 s). Doom under StikDebug alone (2026-12-22, 72 s, played by the owner with the touch controls): steady 35 fps, 8 MB of code cache prepared in 0.014 s, 4.1 MB used; stick, Fire and Strafe are in the input log, Use was not pressed. The session menu ("...") has a **crosshair** per program with a height setting (`App/Views/Crosshair.swift`; `-crosshair` turns it on for a test run).
 
 ## Working conventions (the user's preferences)
 - **Name every sub-agent after its job** (e.g. Display-Driver, Font-Builder) and report by that name.

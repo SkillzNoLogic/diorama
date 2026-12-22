@@ -73,6 +73,21 @@ final class WineSession {
     private(set) var statusText = "Starting Windows…"
     /// The iOS keyboard is up over the desktop (set by the desktop view's DesktopKeyboard).
     var softwareKeyboardShown = false
+    /// The crosshair over the game (Views/Crosshair.swift), remembered per program.
+    private(set) var crosshair = false
+    private(set) var crosshairHeight = 0.0
+
+    func setCrosshair(_ on: Bool) {
+        crosshair = on
+        CrosshairSetting.set(on, for: request)
+        DiagnosticReport.log("crosshair: \(on ? "on" : "off") (session menu)")
+    }
+
+    func moveCrosshair(down steps: Double) {
+        let height = crosshairHeight + steps * CrosshairSetting.heightStep
+        crosshairHeight = min(max((height * 100).rounded() / 100, -0.4), 0.4)
+        CrosshairSetting.setHeight(crosshairHeight, for: request)
+    }
     /// With `.ended`: the error line of the log, if the program didn't just close.
     private(set) var endNote: String?
     /// With `.ended`: the NTSTATUS if Windows ended the program abnormally (a crash).
@@ -94,6 +109,8 @@ final class WineSession {
         request.stayAfterEnd = EndScreenPolicy.staysUp(requested: request.stayAfterEnd,
                                                        launchArguments: ProcessInfo.processInfo.arguments)
         self.request = request
+        crosshair = CrosshairSetting.isOn(for: request)
+        crosshairHeight = CrosshairSetting.height(for: request)
         // gamepad block into the environment, the program's touch-control profile (App/Input)
         InputSystem.shared.sessionWillStart(bottleID: request.record?.bottleID, programPath: request.record?.programPath ?? request.program,
                                             title: request.title)
@@ -245,6 +262,7 @@ final class WineSession {
         demo.title = "Demo"
         demo.screen = screen
         request = demo
+        crosshair = CrosshairSetting.isOn(for: demo)
         state = .running
         isPresented = true
     }

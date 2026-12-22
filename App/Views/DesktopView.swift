@@ -92,7 +92,7 @@ struct DesktopScreen: View {
 }
 
 /// The desktop's own controls: a small capsule at the top (drag it out of the way) with a
-/// keyboard button, which shows and hides the iOS keyboard, and a menu of three actions.
+/// keyboard button, which shows and hides the iOS keyboard, and a menu of four actions.
 /// Touch and hardware-keyboard handling stay in WineDesktopUIView.
 private struct SessionMenu: View {
     @Environment(WineSession.self) private var session
@@ -173,6 +173,20 @@ private struct SessionMenu: View {
                 session.sendCloseWindow()
             }
             Divider()
+            action("Crosshair", "scope", checked: session.crosshair) {
+                expanded = false
+                session.setCrosshair(!session.crosshair)
+            }
+            if session.crosshair {
+                HStack(spacing: 0) {
+                    Text("Height").font(.subheadline).foregroundStyle(.secondary)
+                    Spacer(minLength: 0)
+                    nudge("chevron.up", "Move crosshair up", -1)
+                    nudge("chevron.down", "Move crosshair down", 1)
+                }
+                .padding(.leading, 14).padding(.trailing, 6).padding(.bottom, 4)
+            }
+            Divider()
             action("Hide Desktop", "rectangle.on.rectangle") {
                 expanded = false
                 session.hideDesktop()
@@ -187,16 +201,31 @@ private struct SessionMenu: View {
         .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 12))
     }
 
-    private func action(_ title: String, _ symbol: String, destructive: Bool = false,
+    private func nudge(_ symbol: String, _ label: String, _ steps: Double) -> some View {
+        Button { session.moveCrosshair(down: steps) } label: {
+            Image(systemName: symbol).font(.system(size: 14, weight: .semibold))
+                .frame(width: 44, height: 36).contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .buttonRepeatBehavior(.enabled)
+        .accessibilityLabel(label)
+    }
+
+    /// `checked`: an on/off entry, with a check mark while it is on.
+    private func action(_ title: String, _ symbol: String, destructive: Bool = false, checked: Bool? = nil,
                         _ run: @escaping () -> Void) -> some View {
         Button(role: destructive ? .destructive : nil, action: run) {
-            Label(title, systemImage: symbol)
-                .frame(maxWidth: .infinity, alignment: .leading)
+            HStack {
+                Label(title, systemImage: symbol)
+                Spacer(minLength: 0)
+                if checked == true { Image(systemName: "checkmark").font(.footnote.weight(.semibold)) }
+            }
                 .padding(.horizontal, 14).padding(.vertical, 11)
                 .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .foregroundStyle(destructive ? Color.red : Color.primary)
+        .accessibilityValue(checked.map { $0 ? "On" : "Off" } ?? "")
     }
 }
 
@@ -296,6 +325,8 @@ final class WineDesktopUIView: UIView {
     var onLayout: ((CGSize) -> Void)?
     private var displayLink: CADisplayLink?
     private var filterKey = CGSize.zero
+    private let crosshair = CrosshairLayer()        // the session menu's crosshair (Crosshair.swift)
+    private var crosshairLogged = false
     private var framesWithoutImage = 0
     /// Posted when something else (a dialog) had the keyboard focus and gave it up.
     static let refocus = Notification.Name("WineDesktopUIView.refocus")
@@ -331,6 +362,7 @@ final class WineDesktopUIView: UIView {
             MainActor.assumeIsolated { if self?.window != nil { self?.becomeFirstResponder() } }
         }
         keyboard.attach(to: self)
+        layer.addSublayer(crosshair)
         MetalLayerHost.attach(to: self)     // Vulkan/Direct3D output of Windows programs (docs/m4/graphics.md)
         keyboard.onVisibilityChange = { shown in WineSession.shared.softwareKeyboardShown = shown }
         NotificationCenter.default.addObserver(forName: Self.toggleKeyboard, object: nil, queue: .main) { [weak self] _ in
@@ -401,8 +433,30 @@ final class WineDesktopUIView: UIView {
         layer.minificationFilter = whole ? .linear : .trilinear
     }
 
+    /// In the middle of the game's picture: its Direct3D/Vulkan surface if it has one (a game in a
+    /// window need not be in the middle of the desktop), else the whole desktop.
+    private func updateCrosshair() {
+        let session = WineSession.shared
+        let show = session.crosshair && session.state == .running
+        if crosshair.isHidden == show { crosshair.isHidden = !show }
+        guard show else { crosshairLogged = false; return }
+        let surface = MetalLayerHost.gameFrame(in: self)
+        let size = wi_display_size()
+        let fit = size.width > 0 && size.height > 0 ? min(bounds.width / size.width, bounds.height / size.height) : 0
+        let desktop = bounds.insetBy(dx: (bounds.width - size.width * fit) / 2, dy: (bounds.height - size.height * fit) / 2)
+        let area = surface ?? desktop
+        let center = CGPoint(x: area.midX, y: area.midY + area.height * session.crosshairHeight)
+        if crosshair.position != center { crosshair.position = center; crosshairLogged = false }
+        if !crosshairLogged {
+            crosshairLogged = true
+            DiagnosticReport.log(String(format: "crosshair: on at %.1f,%.1f in a view of %.0fx%.0f pt (middle of the %@)",
+                                        center.x, center.y, bounds.width, bounds.height, surface == nil ? "desktop" : "game's surface"))
+        }
+    }
+
     @objc private func tick() {
         DesktopDiagnostics.shared.tick(view: self)
+        updateCrosshair()
         if layer.contents == nil {
             // A view that joins a running desktop (the cover was closed and reopened) has
             // to fetch the image itself: nothing may change on the Windows side for a while.

@@ -176,3 +176,14 @@ single runs.
 link was opened; `suspend_context` with `EXC_ROUNDS=1500`: 1500 samples, 0 bad Rsp, 12.2 s, clean exit.
 StikDebug prepared the 8 MB code cache in 0.017 s (0.22 to 0.38 s with lldb over USB). Suspends cost about
 8 ms each here too. `suspend_state` and `suspend_set` were not run with StikDebug.
+
+### Doom with StikDebug and touch; crosshair (2026-12-22)
+
+| Test | Result |
+|---|---|
+| Doom, StikDebug only, owner playing by touch, 72 s | steady 35 fps, frame interval mean 28.6 max about 30 ms, code cache prepared in 0.014 s, no growth needed (4.1 of 8 MB). Stick, Fire, Strafe logged; Use not pressed |
+| Crosshair in Doom (`-crosshair`, lldb) | drawn at the middle of the 3D view (screenshot), 35 fps with 0 ms drawable wait as without it |
+
+The crosshair is an app layer over the picture: the middle of the largest Vulkan surface, else of the desktop,
+plus a height per program (Doom starts 8 % up because of its status bar). Not tested on the phone: the menu
+entry and the height buttons (need fingers), remembering it between runs, a game in a window.
