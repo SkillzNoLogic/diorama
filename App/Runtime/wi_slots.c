@@ -26,10 +26,12 @@ typedef int (*wine_mp_teardown_fn)(char *report, size_t size);
 #define MAX_SLOTS 32
 #define THREADS_GONE_MS 5000
 
+static uint64_t g_quit_grace;       // QUIT_GRACE_MS in mach time
 typedef enum { SLOT_FREE, SLOT_STARTING, SLOT_RUNNING, SLOT_ENDING, SLOT_BROKEN } slot_state;
 
 struct slot {
     slot_state state;
+    uint64_t quit_at;           // mach time of the last thread that the server ended; 0: none
     char dir[1100];                 // folder of its libraries
     void *ntdll;
     const void *base;               // image base of its ntdll.so
@@ -121,11 +123,14 @@ int wi_slots_count(const char *unix_dir, int limit) {
     return n;
 }
 
+static bool start_quitter(void);
+
 int wi_slots_init(const char *unix_dir, int count, const wi_slots_host *host) {
     if (g_count) return 0;
     if (count < 2 || count > MAX_SLOTS) { snprintf(g_error, sizeof g_error, "%d slots", count); return -1; }
     if (pthread_key_create(&g_key, NULL)) { snprintf(g_error, sizeof g_error, "no thread key"); return -1; }
     for (int i = 0; i < count; i++) slot_dir(g_slots[i].dir, sizeof g_slots[i].dir, unix_dir, i);
+    if (!start_quitter()) { snprintf(g_error, sizeof g_error, "no quitter thread"); return -1; }
     g_host = *host;
     g_count = count;
     return 0;
@@ -313,9 +318,10 @@ static int start_process(int server_fd, char *const *argv, bool toplevel) {
         lock_slots(&old);
         for (int i = 0; i < g_count && !s; i++) {
             if (g_slots[i].state == SLOT_FREE) s = &g_slots[i];
-            ending |= g_slots[i].state == SLOT_ENDING;
+            ending |= g_slots[i].state == SLOT_ENDING
+                || (g_slots[i].state == SLOT_RUNNING && g_slots[i].quit_at && mach_absolute_time() - g_slots[i].quit_at < 2 * g_quit_grace);
         }
-        if (s) s->state = SLOT_STARTING;
+        if (s) { s->state = SLOT_STARTING; s->quit_at = 0; }
         unlock_slots(&old);
         if (s || waited >= (ending ? THREADS_GONE_MS : 500)) break;
         usleep(5000);
@@ -411,25 +417,71 @@ int wi_slots_busy(void) {
     return n;
 }
 
-// ---- end all (the user's End Session) -----------------------------------------------------------
+// ---- killed threads end at a safe point ----------------------------------------------------------
+// Wine ends the threads of a process with SIGQUIT, wherever they are. One that is inside MoltenVK,
+// Metal, malloc or the app's own code can hold a lock that the app or another process needs (seen on
+// the phone: _os_unfair_lock_corruption_abort in the next Metal call). Such a thread goes on until
+// it is out of there; the quitter thread sends the signal again until then, QUIT_GRACE_MS at most.
 enum code_kind { CODE_WINDOWS, CODE_WAIT, CODE_HOST };
-struct code_range { uintptr_t start, end; enum code_kind kind; };
-static struct code_range *g_code;               // every loaded image while wi_slots_end_all runs
-static int g_code_count;
-static uintptr_t g_cache_start, g_cache_end;    // the dyld shared cache
-static atomic_bool g_quit_deferring;
+#define QUIT_GRACE_MS 2000
+#define MAX_CODE 1024
 #define MAX_DEFERRED 512
-static _Atomic mach_port_t g_deferred[MAX_DEFERRED];    // threads to send SIGQUIT again
+/// Images outside the dyld shared cache that are not a slot's, and the thin system layer that
+/// threads block in. Written by dyld's callbacks (which don't overlap), read by signal handlers.
+static struct code_range { _Atomic uintptr_t start, end; enum code_kind kind; } g_code[MAX_CODE];
+static atomic_int g_code_count;
+static uintptr_t g_cache_start, g_cache_end;    // the dyld shared cache
+static struct deferred {
+    _Atomic mach_port_t thread;     // 0: free
+    uint64_t since;                 // mach time of the first signal
+    atomic_int state;               // DEFER_...
+} g_deferred[MAX_DEFERRED];
+enum { DEFER_NEW, DEFER_PENDING, DEFER_SENT, DEFER_DONE };
 static atomic_int g_deferrals;
+static semaphore_t g_quit_wake;
 
 extern int __pthread_kill(mach_port_t, int);
 extern const void *_dyld_get_shared_cache_range(size_t *length);
 
-/// Whose code is at this address: the Windows process's (its slot's libraries, PE and JIT code,
-/// which are in no image), the thin system layer that threads block in, or anything else.
+static void image_added(const struct mach_header *header, intptr_t slide) {
+    (void)slide;
+    const struct mach_header_64 *mh = (const void *)header;
+    Dl_info info;
+    if (!dladdr(mh, &info) || !info.dli_fname) return;
+    const char *name = info.dli_fname;
+    // (platform: os_sync_wait_on_address, which ntdll waits in; the callers decide, as for the others)
+    bool wait = strstr(name, "/libsystem_kernel.dylib") || strstr(name, "/libsystem_pthread.dylib")
+        || strstr(name, "/libsystem_platform.dylib");
+    if (!wait && (uintptr_t)mh >= g_cache_start && (uintptr_t)mh < g_cache_end) return;
+    const char *rest = strstr(name, g_slots[0].dir);        // the other slots are below slot 0's folder
+    if (rest && rest[strlen(g_slots[0].dir)] == '/') return;
+    const struct load_command *lc = (const void *)(mh + 1);
+    for (uint32_t c = 0; c < mh->ncmds; c++, lc = (const void *)((const char *)lc + lc->cmdsize)) {
+        const struct segment_command_64 *seg = (const void *)lc;
+        if (lc->cmd != LC_SEGMENT_64 || strcmp(seg->segname, "__TEXT")) continue;
+        int n = atomic_load(&g_code_count), i = 0;
+        while (i < n && atomic_load(&g_code[i].end)) i++;       // reuse the place of a removed one
+        if (i == MAX_CODE) return;
+        g_code[i].kind = wait ? CODE_WAIT : CODE_HOST;
+        atomic_store(&g_code[i].start, (uintptr_t)mh);
+        atomic_store(&g_code[i].end, (uintptr_t)mh + seg->vmsize);
+        if (i == n) atomic_store(&g_code_count, n + 1);
+        return;
+    }
+}
+
+static void image_removed(const struct mach_header *mh, intptr_t slide) {
+    (void)slide;
+    for (int i = 0; i < atomic_load(&g_code_count); i++)
+        if (atomic_load(&g_code[i].start) == (uintptr_t)mh) atomic_store(&g_code[i].end, 0);
+}
+
+/// Whose code is at this address: the Windows process's (its slot's libraries, PE and JIT code: in
+/// none of the lists), the system layer that threads block in, or anything else.
 static enum code_kind code_at(uintptr_t pc) {
-    for (int i = 0; i < g_code_count; i++)
-        if (pc >= g_code[i].start && pc < g_code[i].end) return g_code[i].kind;
+    int n = atomic_load(&g_code_count);
+    for (int i = 0; i < n; i++)
+        if (pc >= atomic_load(&g_code[i].start) && pc < atomic_load(&g_code[i].end)) return g_code[i].kind;
     return pc >= g_cache_start && pc < g_cache_end ? CODE_HOST : CODE_WINDOWS;
 }
 
@@ -458,75 +510,99 @@ static bool in_host_code(const ucontext_t *uc) {
     return kind != CODE_WINDOWS;
 }
 
-/// SIGQUIT handler, thread of a Windows process: true = not now, it will be sent again.
-static bool defer_quit(const ucontext_t *uc) {
-    if (!atomic_load(&g_quit_deferring) || !in_host_code(uc)) return false;
-    mach_port_t self = mach_thread_self();
-    for (int i = 0; i < MAX_DEFERRED; i++) {
+/// The thread's entry, a new one if it has none; takes over a reference to the port. NULL: no room.
+static struct deferred *quit_entry(mach_port_t thread, bool create) {
+    for (int i = 0; i < MAX_DEFERRED; i++)
+        if (atomic_load(&g_deferred[i].thread) == thread) {
+            mach_port_deallocate(mach_task_self(), thread);     // the entry has a reference already
+            return &g_deferred[i];
+        }
+    for (int i = 0; create && i < MAX_DEFERRED; i++) {
         mach_port_t none = MACH_PORT_NULL;
-        if (!atomic_compare_exchange_strong(&g_deferred[i], &none, self)) continue;
-        atomic_fetch_add(&g_deferrals, 1);
-        return true;
+        if (!atomic_compare_exchange_strong(&g_deferred[i].thread, &none, thread)) continue;
+        g_deferred[i].since = mach_absolute_time();
+        return &g_deferred[i];
     }
-    mach_port_deallocate(mach_task_self(), self);
-    return false;
+    mach_port_deallocate(mach_task_self(), thread);
+    return NULL;
 }
 
-static void quit_deferred(void) {
-    for (int i = 0; i < MAX_DEFERRED; i++) {
-        mach_port_t th = atomic_exchange(&g_deferred[i], MACH_PORT_NULL);
-        if (!th) continue;
-        __pthread_kill(th, SIGQUIT);        // fails if it has ended by itself
-        mach_port_deallocate(mach_task_self(), th);
-    }
-}
-
-/// Again to every thread that is left: a signal can get lost on its way through a debugger.
-static void quit_all(void) {
+/// The server ends a thread (server/mach.c, on the server's thread): the quitter sends the signals.
+EXPORT int winios_mp_quit_thread(mach_port_t thread) {
+    if (mach_port_mod_refs(mach_task_self(), thread, MACH_PORT_RIGHT_SEND, 1)) { errno = ESRCH; return -1; }
     sigset_t old;
     lock_slots(&old);
     for (int i = 0; i < g_count; i++)
-        for (int k = 0; g_slots[i].state == SLOT_RUNNING && k < g_slots[i].thread_count; k++)
-            if (thread_alive(g_slots[i].threads[k])) __pthread_kill(g_slots[i].threads[k], SIGQUIT);
+        for (int k = 0; k < g_slots[i].thread_count; k++)
+            if (g_slots[i].threads[k] == thread) g_slots[i].quit_at = mach_absolute_time();
     unlock_slots(&old);
+    struct deferred *d = quit_entry(thread, true);
+    if (!d) return __pthread_kill(thread, SIGQUIT);
+    atomic_store(&d->state, DEFER_PENDING);
+    semaphore_signal(g_quit_wake);
+    return 0;
 }
 
-static bool list_code(void) {
-    uint32_t count = _dyld_image_count();
-    struct code_range *list = calloc(count, sizeof *list);
-    if (!list) return false;
-    int n = 0;
-    for (uint32_t i = 0; i < count; i++) {
-        const struct mach_header_64 *mh = (const void *)_dyld_get_image_header(i);
-        const char *name = _dyld_get_image_name(i);
-        if (!mh || !name) continue;
-        const struct load_command *lc = (const void *)(mh + 1);
-        for (uint32_t c = 0; c < mh->ncmds; c++, lc = (const void *)((const char *)lc + lc->cmdsize)) {
-            const struct segment_command_64 *seg = (const void *)lc;
-            if (lc->cmd != LC_SEGMENT_64 || strcmp(seg->segname, "__TEXT")) continue;
-            list[n].start = (uintptr_t)mh;
-            list[n].end = (uintptr_t)mh + seg->vmsize;
-            list[n].kind = CODE_HOST;
-            // (platform: os_sync_wait_on_address, which ntdll waits in; its callers decide, as for the others)
-            if (strstr(name, "/libsystem_kernel.dylib") || strstr(name, "/libsystem_pthread.dylib")
-                || strstr(name, "/libsystem_platform.dylib")) list[n].kind = CODE_WAIT;
-            for (int k = 0; k < g_count; k++) {
-                const char *rest = strstr(name, g_slots[k].dir);
-                if (rest && rest[strlen(g_slots[k].dir)] == '/') list[n].kind = CODE_WINDOWS;
-            }
-            n++;
-            break;
-        }
-    }
-    size_t size = 0;
-    g_cache_start = (uintptr_t)_dyld_get_shared_cache_range(&size);
-    g_cache_end = g_cache_start + size;
-    free(g_code);       // of the last time: no handler looks at it while g_quit_deferring is off
-    g_code = list;
-    g_code_count = n;
+/// SIGQUIT handler, thread of a Windows process: true = not now, it will be sent again.
+static bool defer_quit(const ucontext_t *uc) {
+    bool host = in_host_code(uc);
+    struct deferred *d = quit_entry(mach_thread_self(), host);
+    if (!d) return false;
+    if (!host || mach_absolute_time() - d->since > g_quit_grace) { atomic_store(&d->state, DEFER_DONE); return false; }
+    atomic_store(&d->state, DEFER_PENDING);
+    atomic_fetch_add(&g_deferrals, 1);
+    semaphore_signal(g_quit_wake);
     return true;
 }
 
+/// Sends SIGQUIT to the threads that have to end, until each has taken it.
+static void *quitter(void *arg) {
+    (void)arg;
+    pthread_setname_np("wine-quitter");
+    for (;;) {
+        semaphore_wait(g_quit_wake);
+        // A frame is over in 10 to 30 ms. With a debugger attached every signal is a round trip to it.
+        for (int left = 1, waited = 0, step; left; waited += step) {
+            step = !waited ? 0 : waited < 50 ? 5 : 25;
+            usleep((useconds_t)step * 1000);
+            if (!waited) waited = 5;
+            left = 0;
+            for (int i = 0; i < MAX_DEFERRED; i++) {
+                struct deferred *d = &g_deferred[i];
+                mach_port_t th = atomic_load(&d->thread);
+                int pending = DEFER_PENDING;
+                if (!th || atomic_load(&d->state) == DEFER_NEW) continue;
+                if (atomic_load(&d->state) == DEFER_DONE || !thread_alive(th)) {
+                    atomic_store(&d->thread, MACH_PORT_NULL);
+                    mach_port_deallocate(mach_task_self(), th);
+                    continue;
+                }
+                left++;
+                // SENT for 100 ms: lost on its way through a debugger
+                if (atomic_compare_exchange_strong(&d->state, &pending, DEFER_SENT) || (waited >= 50 && waited % 100 == 0)) __pthread_kill(th, SIGQUIT);
+            }
+        }
+    }
+    return NULL;
+}
+
+static bool start_quitter(void) {
+    mach_timebase_info_data_t tb;
+    pthread_t th;
+    size_t size = 0;
+    mach_timebase_info(&tb);
+    g_quit_grace = (uint64_t)QUIT_GRACE_MS * 1000000 * tb.denom / tb.numer;
+    g_cache_start = (uintptr_t)_dyld_get_shared_cache_range(&size);
+    g_cache_end = g_cache_start + size;
+    if (semaphore_create(mach_task_self(), &g_quit_wake, SYNC_POLICY_FIFO, 0)) return false;
+    _dyld_register_func_for_add_image(image_added);         // at once for those that are loaded
+    _dyld_register_func_for_remove_image(image_removed);
+    if (pthread_create(&th, NULL, quitter, NULL)) return false;
+    pthread_detach(th);
+    return true;
+}
+
+// ---- end all (the user's End Session) -----------------------------------------------------------
 /// Where the threads that are left are, for the log.
 static void log_threads_left(const char *when) {
     sigset_t old;
@@ -564,32 +640,18 @@ static void log_threads_left(const char *when) {
     }
 }
 
-int wi_slots_end_all(int (*kill_all)(void), int grace_ms) {
+int wi_slots_end_all(int (*kill_all)(void)) {
     static pthread_mutex_t once = PTHREAD_MUTEX_INITIALIZER;
     if (pthread_mutex_trylock(&once)) return wi_slots_busy();       // already at it
-    int waited = 0, busy = wi_slots_busy();
-    atomic_store(&g_deferrals, 0);
-    atomic_store(&g_quit_deferring, list_code());
+    int waited = 0, busy = wi_slots_busy(), before = atomic_load(&g_deferrals);
     slog("ending all: %d process(es)", busy);
     if (kill_all()) slog("ending all: the server did not answer");
-    // A frame is over in 10 to 30 ms. With a debugger attached every signal is a round trip to it.
-    for (int step = 5; (busy = wi_slots_busy()) && waited < grace_ms; waited += step, step = waited < 50 ? 5 : 25) {
-        usleep((useconds_t)step * 1000);
-        quit_deferred();
-        if (waited && waited % 200 == 0) quit_all();
-    }
-    if (busy) log_threads_left("not at a safe point");
-    atomic_store(&g_quit_deferring, false);
-    usleep(1000);               // a handler that is just deciding
-    quit_deferred();
-    for (int more = 0; (busy = wi_slots_busy()) && more < 1000; more += 5) {
-        if (more % 250 == 0) quit_all();
+    for (; (busy = wi_slots_busy()) && waited < QUIT_GRACE_MS + 1000; waited += 5) {
         usleep(5000);
-        waited += 5;
     }
     if (busy) log_threads_left("still there");
-    slog("ending all: %d process(es) left after %d ms, %d time(s) waited for a thread in system code%s", busy, waited,
-         atomic_load(&g_deferrals), waited > grace_ms ? ", then forced" : "");
+    slog("ending all: %d process(es) left after %d ms, %d time(s) waited for a thread in system code", busy, waited,
+         atomic_load(&g_deferrals) - before);
     pthread_mutex_unlock(&once);
     return busy;
 }

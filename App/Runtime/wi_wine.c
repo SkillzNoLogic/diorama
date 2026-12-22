@@ -45,7 +45,6 @@ typedef int (*wineserver_thread_start_fn)(int *client_fd_out, const char *prefix
 typedef int (*wineserver_inproc_setenv_fn)(int client_fd);
 typedef unsigned int (*wineserver_inproc_mach_port_fn)(void);
 typedef int (*wineserver_thread_stop_fn)(void);
-typedef int (*wineserver_inproc_kill_all_fn)(void);
 typedef void (*wine_main_fn)(int argc, char *argv[]);
 
 static char g_error[512];
@@ -941,12 +940,8 @@ static void session_process_ended(const wi_slot_result *slot, int running) {
         else if (++idle > LEFTOVER_SECONDS * 10) break;
     }
     if (!wi_slots_busy()) return;       // the last one's reaper reports the session
-    wineserver_inproc_kill_all_fn kill_all =
-        g_server ? (wineserver_inproc_kill_all_fn)dlsym(g_server, "wineserver_inproc_kill_all") : NULL;
     wi_wine_log("no window for %d s: ending the %d process(es) that are left", LEFTOVER_SECONDS, wi_slots_busy());
-    if (kill_all) kill_all();
-    for (int i = 0; i < 100 && wi_slots_busy(); i++) usleep(100000);
-    if (wi_slots_busy()) finish_session(serial, false);
+    if (wi_slots_end_all(kill_all_processes)) finish_session(serial, false);
 }
 
 int wi_wine_end_session(void) {
@@ -954,7 +949,7 @@ int wi_wine_end_session(void) {
     bool open = g_slot_mode && g_session_open;
     pthread_mutex_unlock(&g_session_lock);
     if (!open) return -1;
-    return wi_slots_end_all(kill_all_processes, 2000);
+    return wi_slots_end_all(kill_all_processes);
 }
 
 /// The part of a launch that differs from the one-program way: server, then the slot.

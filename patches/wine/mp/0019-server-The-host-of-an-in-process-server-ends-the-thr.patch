@@ -1,0 +1,42 @@
+From 9b3cc10677229d3ad792a8ce1c564d33c9cf165f Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 15:09:57 +1100
+Subject: [PATCH] server: The host of an in-process server ends the threads
+ (winios_mp_quit_thread)
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ server/mach.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/server/mach.c b/server/mach.c
+index d515c55..5a786fa 100644
+--- a/server/mach.c
++++ b/server/mach.c
+@@ -25,6 +25,7 @@
+ #include <errno.h>
+ #include <stdio.h>
+ #include <signal.h>
++#include <dlfcn.h>
+ #include <stdarg.h>
+ #include <sys/types.h>
+ #include <unistd.h>
+@@ -595,7 +596,14 @@ int send_thread_signal( struct thread *thread, int sig )
+ 
+         if (MACH_PORT_VALID(port))
+         {
+-            ret = __pthread_kill( port, sig );
++            /* the host of an in-process server can see to it that the thread ends: a signal can get lost
++             * in a debugger, and the thread may be at a point where it must not end */
++            static int (*host_quit)( mach_port_t );
++            static int looked;
++
++            if (inproc_server && !looked++) host_quit = dlsym( RTLD_DEFAULT, "winios_mp_quit_thread" );
++            if (sig == SIGQUIT && host_quit) ret = host_quit( port );
++            else ret = __pthread_kill( port, sig );
+             put_thread_mach_port( port );
+         }
+         else errno = ESRCH;
+-- 
+2.54.0 (Apple Git-157)
+

@@ -61,10 +61,9 @@ void wi_slots_set_server_port(unsigned int port);
 /// `server_fd` is a client connection of the in-process server. argv is copied. 0 or -1.
 int wi_slots_start(int server_fd, char *const *argv);
 /// Ends every process: `kill_all` has the server send SIGQUIT to their threads. A thread that is
-/// inside MoltenVK, Metal, malloc or the app's own code can hold a lock the app needs, so it goes
-/// on until it is out of there, for `grace_ms` at most. Returns the number of processes that are
-/// still there after that and another second. Not on the main thread, which may hold such locks.
-int wi_slots_end_all(int (*kill_all)(void), int grace_ms);
+/// inside system code ends when it is out of there (wi_slots.c, "safe point"). Returns the number
+/// of processes that are still there after 3 s. Not on the main thread.
+int wi_slots_end_all(int (*kill_all)(void));
 /// Processes running or being torn down.
 int wi_slots_busy(void);
 /// Records the NTSTATUS of an abnormal end for the calling thread's process.
