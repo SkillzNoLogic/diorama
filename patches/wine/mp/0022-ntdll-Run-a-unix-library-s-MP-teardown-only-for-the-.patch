@@ -1,0 +1,37 @@
+From 3b88630bb74081069189695cc697603850a05f95 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 16:06:19 +1100
+Subject: [PATCH] ntdll: Run a unix library's MP teardown only for the library
+ itself
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/virtual.c | 12 +++++++++++-
+ 1 file changed, 11 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index e576d0a..e1dc88d 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -842,7 +842,17 @@ static NTSTATUS get_unixlib_funcs( void *so_handle, BOOL wow, const void **funcs
+ static void teardown_unixlib( void *so_handle )
+ {
+     void (*lib_teardown)(void) = dlsym( so_handle, "__wine_unix_lib_mp_teardown" );
+-    if (lib_teardown) lib_teardown();
++    Dl_info info;
++    void *owner;
++
++    /* dlsym() also looks in the libraries that this one links to: winevulkan.so has no such function and
++     * would find win32u.so's, which then ran twice and deleted a pthread key that another process had
++     * been given in the meantime. */
++    if (!lib_teardown || !dladdr( lib_teardown, &info )) return;
++    if (!(owner = dlopen( info.dli_fname, RTLD_LAZY | RTLD_NOLOAD ))) return;
++    dlclose( owner );
++    if (((UINT_PTR)owner ^ (UINT_PTR)so_handle) & ~(UINT_PTR)3) return;  /* the low bits are flags */
++    lib_teardown();
+ }
+ 
+ 
+-- 
+2.54.0 (Apple Git-157)
+

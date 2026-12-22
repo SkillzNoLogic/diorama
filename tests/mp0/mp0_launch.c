@@ -395,6 +395,10 @@ static void *reaper( void *arg )
             dlclose( zh );
         }
     }
+    /* the next copy can be loaded at this very address: slot_of() must not find this slot for it */
+    pthread_mutex_lock( &lock );
+    s->base = NULL;
+    pthread_mutex_unlock( &lock );
     dlclose( s->handle );
     while ((left = slot_images( s, 0 )) && n++ < 16) dlclose( s->handle );
     left = slot_images( s, 0 );

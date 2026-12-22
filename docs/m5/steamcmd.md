@@ -205,3 +205,31 @@ with `/usr/bin/time -l`, and a process sample every 0.5 s (pid, RSS, CPU time, t
 processes whose working folder is under `build/steamcmd-scout`. Sampling slows short runs by 1 to
 3 s. steamcmd's own logs are in `<prefix>/drive_c/steamcmd/logs/` (`bootstrap_log.txt`,
 `connection_log.txt`, `content_log.txt`, `console_log.txt`).
+
+## 9. On the phone (iPhone 18 Pro, iOS 27.0.1), 2026-12-22
+
+Anonymous login, download of app 1007 (68 MB). With StikDebug-style JIT and without.
+
+| Test | Result |
+|---|---|
+| Self-update, then steamcmd starts itself again | works (JIT) |
+| Download, JIT | works, 3 of 3 |
+| Download, no JIT (interpreter) | works, 3 of 3 |
+
+Highest memory of the app (`phys_footprint`, `-wine-mem-log=25`) during the same download:
+
+| Mode | Before | After |
+|---|---|---|
+| JIT | 554 MB | 264 to 269 MB (258 to 259 MB in two later runs) |
+| No JIT | 420 MB | 149 to 156 MB |
+
+What made the difference:
+
+| Change | Where |
+|---|---|
+| Debug data stripped from `xtajit64.dll` | `scripts/stage-wine-runtime.sh` |
+| Compact jump table in Box64 (`SAVE_MEM`); geometric mean of the speed tests 0.989, worst 0.95 | `patches/box64/0052` |
+| DLLs mapped from a cache of ready-made files, so their pages are clean | `patches/wine/mp/0021`; off with `-wine-image-cache=off` |
+| No full-screen surface for an empty desktop | `patches/wine/mp/0020`, `wi_display.c` |
+
+Not tested: a login with an account (the owner's to do) and starting a downloaded game.

@@ -695,6 +695,11 @@ static void *reaper(void *arg) {
         bool ok = teardown && teardown(r->teardown, sizeof r->teardown) == 0;
         if (!ok) strlcpy(r->teardown, teardown ? "refused by ntdll.so" : "no __wine_mp_teardown", sizeof r->teardown);
         slog("slot %d: teardown: %s", k, r->teardown);
+        // Once unloaded, the next process's ntdll.so can be loaded at this very address: from here on
+        // slot_of_address() must not find this slot for it.
+        lock_slots(&old);
+        s->base = NULL;
+        unlock_slots(&old);
         r->images_left = unload(s);
         if (r->images_left) slot_images(s, true);
         r->clean = ok && !r->images_left;

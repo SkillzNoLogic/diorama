@@ -187,3 +187,16 @@ StikDebug prepared the 8 MB code cache in 0.017 s (0.22 to 0.38 s with lldb over
 The crosshair is an app layer over the picture: the middle of the largest Vulkan surface, else of the desktop,
 plus a height per program (Doom starts 8 % up because of its status bar). Not tested on the phone: the menu
 entry and the height buttons (need fingers), remembering it between runs, a game in a window.
+
+### steamcmd, memory, and two slot faults (2026-12-22, afternoon)
+
+steamcmd results and the memory table: `docs/m5/steamcmd.md` section 9. The Mac tests found two faults
+when several processes start and end at the same time:
+
+| Fault | Seen as | Cause | Fix |
+|---|---|---|---|
+| A new process crashes while starting (Mac: 3 of 11 stress runs) | `NtCurrentTeb()` is NULL in `init_first_thread` | Closing `winevulkan.so` ran `win32u.so`'s cleanup as well (`dlsym` also looks in linked libraries), so a pthread key was deleted twice; the second time it already belonged to another process | `patches/wine/mp/0022` |
+| Cleanup of the wrong process (Mac, `tests/mp0` burst: 5 of 8 runs) | crash in `virtual_mp_teardown` | A freed slot kept its old load address, and the next `ntdll.so` was loaded there. That was in the test launcher; the app had the same fault in a much shorter window, never seen to happen | `mp0_launch.c`, `wi_slots.c` |
+
+After both fixes. Mac: stress 20 of 20, burst 20 of 20, mp0 16 of 16, mp-app 56 of 56. Phone, build with
+6 slots, JIT and no JIT: stress 2 of 2, multiproc 37 of 37, orphan 3 of 3; steamcmd download with JIT.

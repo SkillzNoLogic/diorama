@@ -19,6 +19,11 @@ The staged build already contains it: Wine `ab1322f` on `vendor/wine` `winios/ap
 with 22 patches in `build/box64-ios-perf-lto-a12`. **The phone still has the build from
 `5654c50`.** So the first job with the phone is the test queue below, regression first.
 
+**Update 2026-12-22 afternoon:** MP-3 (several Windows processes at once) and steamcmd run on the phone;
+memory for a steamcmd download is halved (`docs/m5/steamcmd.md` section 9). Now: the Steam client, up to
+its login window (`docs/m5/steam.md`). Build with `WINE_SLOTS=6 scripts/stage-all.sh --x64 --apps --dotnet`.
+The list below is from the morning; its items 1 and 3 and the two Steam blockers in item 2 are done.
+
 **Order of work for the next session:**
 1. **If the phone is plugged in:** run the "Phone test queue" below, in order.
    - Compare against `build/box64-ios-baseline-0010/box64ec.dll` when something looks slower or
