@@ -25,6 +25,13 @@ import os
 ///   -run-box64=<settings>        save the program's own Box64 settings first and use them, e.g.
 ///                                "BOX64_DYNAREC_BIGBLOCK=3 BOX64_DYNAREC_STRONGMEM=1"; empty clears
 ///                                them (PerformanceProfiles; -wine-env= still wins for one run)
+///   -run-then=<path>             (repeatable) when the program has ended, start this one in the same
+///                                app run: needs a build with several slots (WINE_SLOTS=<n>
+///                                scripts/stage-all.sh). Same options, no arguments. One
+///                                "RESULT run: program <i> of <n> …" line each (slot, how it ended,
+///                                what was unloaded), then "RESULT run: sequence …", then the app ends
+///   -run-then-args=<text>        arguments for the programs of -run-then
+///   -wine-slots=<n>              use at most n slots; 1 = one program per app run, as without slots
 ///   -run-stay                    when the program closes, stay up and show the end screen as a
 ///                                run from the UI does (default: the app ends with the program,
 ///                                which is what the scripts wait for). Also for -wine-hello.
@@ -178,9 +185,15 @@ enum RunHook {
         options.scale = Double(arg("wine-scale") ?? "") ?? 0
         options.dpi = Int(arg("wine-dpi") ?? "") ?? 0
         options.mirrorLogTo = DiagnosticReport.wineLog
+        // Programs to start one after the other in this app run.
+        let followers = args.filter { $0.hasPrefix("-run-then=") }.map { String($0.dropFirst("-run-then=".count)) }
+        if !followers.isEmpty, wi_wine_slot_count() < 2 {
+            log("RESULT run: -run-then needs a build with 2 or more slots (this one has \(wi_wine_slot_count())): WINE_SLOTS=3 scripts/stage-all.sh")
+            return
+        }
         // The scripts wait for the process to end with the program; -run-stay (read by
         // WineSession) asks for the UI's end screen instead.
-        options.stayAfterEnd = false
+        options.stayAfterEnd = !followers.isEmpty
         if let text = arg("run-box64") {
             onMain { BottleStore.shared.setBox64Settings(text, for: program, in: bottle) }
             options.box64Settings = text
@@ -218,6 +231,12 @@ enum RunHook {
             + "WINEDEBUG=\(options.winedebug ?? RunStarter.defaultWinedebug)); log Documents/wine.log")
 
         let timeout = Double(arg("wine-timeout") ?? "") ?? 90
+        if !followers.isEmpty {
+            var next = options
+            next.arguments = arg("run-then-args").map(ArgumentSplitter.split) ?? []
+            runSequence(first: program.windowsPath, then: followers, in: bottle, options: next, timeout: timeout)
+            return
+        }
         let start = Date()
         var announced = false
         while Date().timeIntervalSince(start) < timeout {
@@ -245,5 +264,60 @@ enum RunHook {
             }
         }
         log("RESULT run: still running after \(Int(timeout)) s (-wine-timeout); the hook stops watching")
+    }
+
+    /// -run-then: waits for the program that was just started, then starts the others one by one.
+    /// Ends the app when all are done; returns only if one doesn't end or can't start.
+    private static func runSequence(first: String, then followers: [String], in bottle: Bottle, options: RunOptions, timeout: Double) {
+        let total = followers.count + 1
+        var name = first
+        var crashed = 0
+        for index in 1...total {
+            if index > 1 {
+                let spec = followers[index - 2]
+                guard let relative = WindowsPath.relative(from: spec),
+                      let program = Runtime.includedProgram(atRelativePath: relative)
+                        ?? onMain({ BottleStore.shared.program(atRelativePath: relative, inBottle: bottle.id) }) else {
+                    log("RESULT run: program \(index) of \(total): \(spec) is not in the bottle, or not a Windows program")
+                    return
+                }
+                name = program.windowsPath
+                if let obstacle = onMain({ RunStarter.start(program, in: bottle, options: options) }) {
+                    log("RESULT run: program \(index) of \(total) can't start: \(obstacle)")
+                    return
+                }
+                log("run: program \(index) of \(total) started in the same app run (pid \(getpid())): \(name)")
+            }
+            let run = onMain { WineSession.shared.currentRun }
+            let start = Date()
+            var result: WineSession.SessionResult?
+            while result == nil {
+                guard Date().timeIntervalSince(start) < timeout else {
+                    log("RESULT run: program \(index) of \(total) still running after \(Int(timeout)) s (-wine-timeout); the sequence stops")
+                    return
+                }
+                usleep(200_000)
+                let (state, finished) = onMain { (WineSession.shared.state, WineSession.shared.finished) }
+                if case .failed(let message) = state {
+                    log("RESULT run: program \(index) of \(total) launch failed: \(message)")
+                    return
+                }
+                if let finished, finished.run == run { result = finished.result }
+            }
+            guard let result else { return }
+            let how = result.crashStatus.map { "crashed (\(ProgramCrash.code($0)))" } ?? "ended with exit code \(result.exitCode)"
+            if result.crashStatus != nil { crashed += 1 }
+            log(String(format: "RESULT run: program %d of %d %@ after %.1f s: %@; %d process(es); %@; memory %.0f MB", index, total, how,
+                       Date().timeIntervalSince(start), name, result.processes, result.detail, footprintMB()))
+            guard result.canLaunch else {
+                log("RESULT run: sequence stopped after program \(index) of \(total): not everything could be unloaded")
+                return
+            }
+            onMain { WineSession.shared.returnToBottles() }     // the end screen of a crash or an error
+            sleep(1)                                            // the desktop goes away, as for a person
+        }
+        log("RESULT run: sequence done, \(total) of \(total) programs ran in one app run (pid \(getpid())), \(crashed) crashed")
+        onMain { EndOfProgram.disarm() }
+        wi_wine_quit()
     }
 }

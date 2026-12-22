@@ -145,6 +145,10 @@ if [[ "${WINE_GNUTLS:-0}" == 1 ]]; then
   FT_STATE="${FT_STATE} gnutls $(cat "${ROOT}/build/tls-gnutls-ios/VERSION")"
 fi
 
+# Room in the Mach-O headers for the longer install names of the slot copies (several Windows
+# processes in one app, docs/m5/multiprocess.md; scripts/stage-slots.sh renames the libraries).
+HEADERPAD="-Wl,-headerpad_max_install_names"
+
 mkdir -p "${OUT}"
 cd "${OUT}"
 
@@ -169,7 +173,7 @@ if [[ ! -f Makefile || "${SRC}/configure" -nt Makefile || "$(cat .winios-freetyp
     CC="${IOSCC} -target ${IOS_TARGET} -isysroot ${SDK}" \
     CXX="${IOSCXX} -target ${IOS_TARGET} -isysroot ${SDK}" \
     CFLAGS="-O2 -g" \
-    LDFLAGS="-target ${IOS_TARGET} -isysroot ${SDK}" \
+    LDFLAGS="-target ${IOS_TARGET} -isysroot ${SDK} ${HEADERPAD}" \
     > configure.log 2>&1 || { tail -25 configure.log; echo "error: configure failed (see ${OUT}/configure.log)" >&2; exit 1; }
   echo "${FT_STATE}" > .winios-freetype
   grep -A30 '^configure: Finished' configure.log || true
@@ -188,6 +192,9 @@ if [[ -n "${WINE_CPU}" ]]; then
     CPU_ARGS+=("${var}=${cur} -mcpu=${WINE_CPU}")
   done
 fi
+# Same for a build dir configured before HEADERPAD existed (used by whatever this run links).
+cur="$(sed -n "s/^LDFLAGS = //p" Makefile | head -1)"
+[[ "${cur}" == *headerpad* ]] || CPU_ARGS+=("LDFLAGS=${cur} ${HEADERPAD}")
 rc=0
 make ${JOBS} ${CPU_ARGS[@]+"${CPU_ARGS[@]}"} ${TARGETS[@]+"${TARGETS[@]}"} > build.log 2>&1 || rc=$?
 if [[ ${rc} -ne 0 ]]; then

@@ -42,7 +42,7 @@ export WINEDLLOVERRIDES="wineboot.exe,winemenubuilder.exe=d;winemac.drv=d"
 export WINEPREFIX="${WORK}/prefix-${TAG}"
 unset DISPLAY
 rm -rf "${WINEPREFIX}"
-cp -Rc "${ROOT}/build/prefix-template" "${WINEPREFIX}"
+mkdir -p "${WINEPREFIX}"; cp -Rc "${ROOT}/build/prefix-template/." "${WINEPREFIX}/"
 cp "${BOX64EC}" "${WINEPREFIX}/drive_c/windows/system32/box64ec.dll"
 cp "${EXE}" "${WINEPREFIX}/drive_c/atomics.exe"
 stop_server() { "${WB}/server/wineserver" -k 2>/dev/null || true; "${WB}/server/wineserver" -w 2>/dev/null || true; }

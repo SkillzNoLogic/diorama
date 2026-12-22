@@ -45,6 +45,8 @@ void wi_vulkan_surface_destroy(void *layer);
 /// The layer (a CALayer *) the Metal layers become sublayers of. Its coordinate space must be
 /// desktop pixels (bounds = desktop size, scaled to the view by a transform). NULL detaches.
 void wi_vulkan_attach(void *container);
+/// Any thread: the Windows process is gone; removes the surfaces it left behind.
+void wi_vulkan_reset(void);
 /// Main thread: one line in the Wine log ("vulkan: host: <text>"), for the Swift side.
 void wi_vulkan_note(const char *text);
 /// Applies what the Wine side changed since the last call. Call once per display frame.

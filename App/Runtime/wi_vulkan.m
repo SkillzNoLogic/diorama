@@ -435,6 +435,20 @@ void wi_vulkan_surface_destroy(void *handle) { @autoreleasepool {
     wi_wine_log("vulkan: surface %u destroyed after %lu frames", layer->wi_id, layer->wi_frames);
 }}
 
+// The program that made the surfaces has ended and none of its threads is left. Most programs
+// don't destroy their surfaces on the way out, so drop Wine's reference here.
+void wi_vulkan_reset(void) { @autoreleasepool {
+    NSMutableArray<WIMetalLayer *> *left = [NSMutableArray array];
+    os_unfair_lock_lock(&g_lock);
+    for (WIMetalLayer *l in g_layers) if (!l->wi_removed) [left addObject:l];
+    os_unfair_lock_unlock(&g_lock);
+    for (WIMetalLayer *l in left) wi_vulkan_surface_destroy((__bridge void *)l);
+    os_unfair_lock_lock(&g_lock);
+    memset(&g_stats, 0, sizeof g_stats);
+    os_unfair_lock_unlock(&g_lock);
+    if (left.count) wi_wine_log("vulkan: %lu surface(s) of the ended program removed", (unsigned long)left.count);
+}}
+
 // ---- main thread ----------------------------------------------------------------------------
 void wi_vulkan_note(const char *text) { wi_wine_log("vulkan: host: %s", text); }
 

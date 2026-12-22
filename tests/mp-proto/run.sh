@@ -86,7 +86,7 @@ for ((k = 0; k < N; k++)); do
 done
 SLOTS=(); for ((k = 0; k < N; k++)); do SLOTS+=("$OUT/slot$k"); done
 fresh_prefix() {
-  rm -rf "$OUT/prefix"; cp -R "$ROOT/build/prefix-template" "$OUT/prefix"; mkdir -p "$OUT/prefix/drive_c/mp"
+  rm -rf "$OUT/prefix"; mkdir -p "$OUT/prefix"; cp -R "$ROOT/build/prefix-template/." "$OUT/prefix/"; mkdir -p "$OUT/prefix/drive_c/mp"
   cp "$OUT"/pe/*.exe "$ROOT/tests/pe-hello/build/hello-aarch64.exe" "$OUT/prefix/drive_c/mp/"
 }
 run() {  # name exe [env...]

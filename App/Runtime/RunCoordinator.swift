@@ -39,7 +39,8 @@ enum RunStarter {
             return "This build has no Wine runtime bundled (scripts/stage-all.sh)."
         }
         if session.isRunning {
-            return "\(session.request?.title ?? "A Windows program") is running. WiniOS runs one Windows program at a time: end it first (the menu on the desktop), then open WiniOS again."
+            let next = wi_wine_slot_count() > 1 ? "close it first, then start this one." : "end it first (the menu on the desktop), then open WiniOS again."
+            return "\(session.request?.title ?? "A Windows program") is running. WiniOS runs one Windows program at a time: \(next)"
         }
         guard session.canStart else {
             return "A Windows program already ran in this session. Close WiniOS (swipe it away in the app switcher) and open it again to run another one."
@@ -179,12 +180,29 @@ private func wineProgramEnded() -> Bool {
     return true
 }
 
+/// The launcher's session callback (wi_wine.h; several slots): the program and the processes it
+/// started have ended. Background thread, the app is not exiting.
+private func wineSessionOver(_ result: UnsafePointer<wi_wine_session_result>?) {
+    guard var r = result?.pointee else { return }
+    let detail = withUnsafeBytes(of: &r.detail) { String(decoding: $0.prefix(while: { $0 != 0 }), as: UTF8.self) }
+    let status: UInt32? = r.abnormal ? r.ntstatus : nil
+    appendRunEvent(.exit, status.map(ProgramCrash.eventText) ?? "")
+    let over = WineSession.SessionResult(canLaunch: r.can_launch, crashStatus: status, exitCode: r.exit_code,
+                                         processes: r.processes, detail: detail)
+    guard staysUpAfterEnd else {        // a scripted run: the Mac waits for the app to go
+        DiagnosticReport.log("run: \(detail)")
+        exit(0)
+    }
+    DispatchQueue.main.async { MainActor.assumeIsolated { WineSession.shared.sessionFinished(over) } }
+}
+
 /// What the app does when the Windows program closes (EndScreenPolicy says which).
 enum EndOfProgram {
     /// Before Wine starts, on the launch thread.
     static func install(stay: Bool) {
         staysUpAfterEnd = stay
         wi_wine_set_ended_callback(wineProgramEnded)
+        wi_wine_set_session_callback(wineSessionOver)
     }
 
     /// Before an exit() of the app's own (End Session): that must end the app.

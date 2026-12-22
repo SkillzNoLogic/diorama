@@ -1,7 +1,7 @@
-From f8292e06149a53b1d668b539c2938ec282af6ad3 Mon Sep 17 00:00:00 2001
+From 6e671242b831236cdc9cd5fbaab0c1dcc9ddf3c8 Mon Sep 17 00:00:00 2001
 From: winios <winios@localhost>
 Date: Tue, 22 Dec 2026 01:20:14 +1100
-Subject: [PATCH 5/6] ntdll, win32u: Let unix libraries release per-process
+Subject: [PATCH 05/11] ntdll, win32u: Let unix libraries release per-process
  state at MP teardown; win32u deletes its pthread key (Mac only).
 
 __wine_mp_teardown calls an optional __wine_unix_lib_mp_teardown export of each unix library
@@ -13,10 +13,10 @@ leave one pthread key allocated, and the unix process has only PTHREAD_KEYS_MAX 
  2 files changed, 15 insertions(+), 1 deletion(-)
 
 diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
-index 48cb607..e69fc67 100644
+index a92e1ac..2132468 100644
 --- a/dlls/ntdll/unix/virtual.c
 +++ b/dlls/ntdll/unix/virtual.c
-@@ -3575,7 +3575,13 @@ void virtual_mp_teardown( struct mp_teardown_info *info )
+@@ -4485,7 +4485,13 @@ void virtual_mp_teardown( struct mp_teardown_info *info )
       * copy of ntdll.so and keep it loaded until they are closed */
      LIST_FOR_EACH_ENTRY_SAFE( builtin, next_builtin, &builtin_modules, struct builtin_module, entry )
      {

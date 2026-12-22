@@ -215,10 +215,11 @@ CA_BUNDLE="${CA_BUNDLE:-$(ls "$ROOT"/scripts/root-certs/cacert-*.pem | sort | ta
 cp "$CA_BUNDLE" "$OUT/wine/share/wine/ca-certificates.crt"
 
 # ---- in-process wineserver -------------------------------------------------------------
-LIB="$ROOT/build/inproc-server-test/ios/libwineserver_inproc.a"
+LIB="${INPROC_SERVER_LIB:-$ROOT/build/inproc-server-test/ios/libwineserver_inproc.a}"
 [ -f "$LIB" ] || "$ROOT/tests/inproc-server/build.sh" ios
 "${CC[@]}" -dynamiclib -install_name @rpath/libwineserver_inproc.dylib \
-  -Wl,-all_load "$LIB" -o "$OUT/Frameworks/libwineserver_inproc.dylib"
+  -fvisibility=hidden "$ROOT/shared/slots/mp_slot_zone.c" \
+  -Wl,-all_load "$LIB" -o "$OUT/Frameworks/libwineserver_inproc.dylib"   # (its memory goes when it is unloaded)
 git -C "$ROOT/vendor/wine" show "$NTDLL_BRANCH:server/wineserver_inproc.h" > "$OUT/include/wineserver_inproc.h"
 echo "server: $LIB -> libwineserver_inproc.dylib" >> "$MAN"
 # Host-hooks header (agent A, docs/m2/ntdll-host-hooks.md). The app compiles against its own
@@ -269,7 +270,8 @@ if [ $GUI = 1 ]; then
   done
 fi
 if [ $PREFIX_TEMPLATE = 1 ] && [ -d "$ROOT/build/prefix-template/drive_c" ]; then
-  cp -R "$ROOT/build/prefix-template" "$OUT/prefix-template"
+  mkdir -p "$OUT/prefix-template"
+  cp -R "$ROOT/build/prefix-template/." "$OUT/prefix-template/"   # the contents, also when it is a link
   echo "prefix template: build/prefix-template" >> "$MAN"
 fi
 

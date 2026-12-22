@@ -29,7 +29,7 @@
 #   boot             normal session start: hello -> wineboot -> services -> winedevice
 #
 # Inputs (not modified): build/wine-host (macOS host Wine: PE DLLs, nls), build/prefix-template,
-# tests/pe-hello/build/hello-aarch64.exe, vendor/wine commits (worktree), patches/wine/mp/*.patch.
+# tests/pe-hello/build/hello-aarch64.exe, vendor/wine branch winios/apps + patches/wine/mp/*.patch.
 # Own dirs: build/mp0-wine-src (worktree, branch mp0/host), build/mp0-wine-host (build),
 # build/mp0-run (slots, prefix, logs).
 set -o pipefail  # (no -u: bash 3.2 treats empty arrays as unset)
@@ -45,12 +45,14 @@ die() { echo "SETUP FAILED: $*"; exit 2; }
 [[ -d "$ROOT/build/prefix-template" ]] || die "needs build/prefix-template"
 [[ -f "$ROOT/tests/pe-hello/build/hello-aarch64.exe" ]] || die "needs tests/pe-hello/build/hello-aarch64.exe"
 
-# ---- 1. Wine worktree: winios/prefix-host + the in-process server commits + patches/wine/mp
-if [[ ! -d "$SRC" ]]; then
-  git -C "$ROOT/vendor/wine" worktree add --detach "$SRC" winios/prefix-host >/dev/null 2>&1 || die "worktree"
-  for c in 212f637 f1c871f 7ae80a3 512b4e1 d316324 5822050 4738ab8; do
-    git -C "$SRC" -c user.name=winios -c user.email=winios@localhost cherry-pick -x "$c" >/dev/null || die "cherry-pick $c"
-  done
+# ---- 1. Wine source: a checkout with patches/wine/mp applied on top of winios/apps
+#    (MP_WINE_SRC, e.g. vendor/wine itself once the series is merged), or a worktree made here
+if [[ -n "$MP_WINE_SRC" ]]; then
+  SRC="$MP_WINE_SRC"
+elif grep -q __wine_mp_teardown "$ROOT/vendor/wine/dlls/ntdll/unix/loader.c"; then
+  SRC="$ROOT/vendor/wine"
+elif [[ ! -d "$SRC" ]]; then
+  git -C "$ROOT/vendor/wine" worktree add --detach "$SRC" winios/apps >/dev/null 2>&1 || die "worktree"
   git -C "$SRC" -c user.name=winios -c user.email=winios@localhost am -q "$ROOT"/patches/wine/mp/*.patch || die "git am"
 fi
 # ---- 2. unix libraries, linked with -headerpad_max_install_names (room for per-slot install names)
@@ -66,7 +68,7 @@ if [[ ! -f "$BLD/Makefile" ]]; then
     LDFLAGS="-Wl,-headerpad_max_install_names" > configure.log 2>&1) || die "configure (see $BLD/configure.log)"
 fi
 LIBS=($(cd "$HOST" && find dlls -maxdepth 2 -name '*.so' | sort))
-make -C "$BLD" -j8 "${LIBS[@]}" > "$BLD/unixlibs-build.log" 2>&1 || die "unix libs build (see $BLD/unixlibs-build.log)"
+make -C "$BLD" -j"${JOBS:-4}" "${LIBS[@]}" > "$BLD/unixlibs-build.log" 2>&1 || die "unix libs build (see $BLD/unixlibs-build.log)"
 # ---- 3. in-process wineserver object
 CC=(xcrun --sdk macosx clang -arch arm64)
 CFLAGS=(-std=gnu23 -I"$SRC/server" -I"$BLD/include" -I"$SRC/include" -D__WINESRC__ -DWINE_UNIX_LIB
@@ -82,10 +84,10 @@ if [[ ! -f "$OUT/server/wineserver_inproc.o" ]]; then
     -o "$OUT/server/wineserver_inproc.o" || die "server link"
 fi
 # ---- 4. launcher and test programs
-"${CC[@]}" -g -O1 -Wall -Wno-deprecated-declarations -I"$SRC/server" -o "$OUT/mp0_launch" \
-  "$ROOT/tests/mp0/mp0_launch.c" "$OUT/server/wineserver_inproc.o" || die "launcher"
+"${CC[@]}" -g -O1 -Wall -Wno-deprecated-declarations -DWI_JIT_HOST_TEST -I"$SRC/server" -I"$ROOT/App/Runtime" \
+  -o "$OUT/mp0_launch" "$ROOT/tests/mp0/mp0_launch.c" "$ROOT/App/Runtime/wi_jit.c" "$OUT/server/wineserver_inproc.o" || die "launcher"
 "${CC[@]}" -O2 -Wall -dynamiclib -Wl,-reexport-lSystem -install_name @rpath/mpzone.dylib \
-  -o "$OUT/mpzone.dylib" "$ROOT/tests/mp0/mp_slot_zone.c" || die "mpzone.dylib"
+  -o "$OUT/mpzone.dylib" "$ROOT/shared/slots/mp_slot_zone.c" || die "mpzone.dylib"
 "$MINGW" -O1 -o "$OUT/pe/mp_parent.exe" "$ROOT/tests/mp0/pe/mp_parent.c" -luser32 || die "mp_parent.exe"
 "$MINGW" -O1 -o "$OUT/pe/mp_child.exe" "$ROOT/tests/mp0/pe/mp_child.c" || die "mp_child.exe"
 # ---- 5. slots: $OUT/slots/slot<k> mirrors build/wine-host (PE side, nls: symlinks); every unix
@@ -94,7 +96,9 @@ fi
 #    MP0_ZONE=1 (default): libSystem is replaced by the slot's mpzone.dylib (re-exports
 #    libSystem, own malloc zone per slot, destroyed when the slot is unloaded).
 MP0_ZONE=${MP0_ZONE:-1}
-rm -rf "$OUT/slots"
+SLOT_STAMP="$NSLOTS $MP0_ZONE $(cd "$BLD" && stat -f "%m%z" "${LIBS[@]}" "$ROOT/shared/slots/mp_slot_zone.c" | md5)"
+if [[ "$(cat "$OUT/slots.stamp" 2>/dev/null)" != "$SLOT_STAMP" ]]; then   # (slow: about 200 signed files)
+rm -rf "$OUT/slots" "$OUT/slots.stamp"
 for ((k = 0; k < NSLOTS; k++)); do
   S="$OUT/slots/slot$k"; mkdir -p "$S/dlls"
   if ((MP0_ZONE)); then
@@ -119,11 +123,13 @@ for ((k = 0; k < NSLOTS; k++)); do
     codesign -f -s - "$S/$so" 2>/dev/null || die "codesign $so"
   done
 done
+echo "$SLOT_STAMP" > "$OUT/slots.stamp"
+fi
 SLOTS=(); for ((k = 0; k < NSLOTS; k++)); do SLOTS+=("$OUT/slots/slot$k"); done
 
 # ---- tests
 fresh_prefix() {
-  rm -rf "$OUT/prefix"; cp -R "$ROOT/build/prefix-template" "$OUT/prefix"; mkdir -p "$OUT/prefix/drive_c/mp"
+  rm -rf "$OUT/prefix"; mkdir -p "$OUT/prefix"; cp -R "$ROOT/build/prefix-template/." "$OUT/prefix/" && [[ ! -L "$OUT/prefix" ]] || die "prefix copy"; mkdir -p "$OUT/prefix/drive_c/mp"
   cp "$OUT"/pe/*.exe "$ROOT/tests/pe-hello/build/hello-aarch64.exe" "$OUT/prefix/drive_c/mp/"
   printf '\n[Software\\\\Wine\\\\Drivers] 1797752453\n"Graphics"="null"\n' >> "$OUT/prefix/user.reg"
 }
@@ -250,6 +256,7 @@ if sel window; then
   begin window "MP-1 with a GUI program: 5 runs of a window program (explorer.exe stays in its slot)"
   NOBOOT=1 launch window 120 -c 5 -p 'C:\mp\mp_child.exe window'
   check "5 runs exited with 44" '[[ $(E | cnt "unix exit code 44") -eq 5 ]]'
+  check "5 real windows created" '[[ $(O | grep "window [0-9A-F]* created" | grep -vc "window 0* created") -eq 5 ]]'
   check "5 GUI slots unloaded" '[[ $(E | cnt "all slot images unloaded") -eq 5 ]]'
   check "no slot left loaded" '! E | grep -q "STILL LOADED\|FAIL"'
   end
@@ -281,12 +288,14 @@ if sel leak; then
   end
 fi
 if sel leak-gui; then
-  begin leak-gui "footprint after 20 start/exit cycles of a window program, teardown on"
-  leak leak-gui 20 -p 'C:\mp\mp_child.exe window'
+  begin leak-gui "footprint after 60 start/exit cycles of a window program, teardown on"
+  # (60: the footprint grows in single steps of up to 1 MB, which 20 cycles cannot tell from a leak)
+  leak leak-gui 60 -p 'C:\mp\mp_child.exe window'
   check "footprint growth < 64 KB per cycle" '((LEAK_KB < 64))'
   check "no fd leak" '((LEAK_FD <= 0))'
+  check "60 real windows created" '[[ $(O | grep "window [0-9A-F]* created" | grep -vc "window 0* created") -eq 60 ]]'
   check "no pthread key leak (win32u's key deleted)" '((LEAK_KEY <= 0))'
-  check "no VM region leak (< 1 per cycle)" '((LEAK_RG < 18))'
+  check "no VM region leak (< 1 per cycle)" '((LEAK_RG < 58))'
   end
 fi
 if sel leak-noteardown; then

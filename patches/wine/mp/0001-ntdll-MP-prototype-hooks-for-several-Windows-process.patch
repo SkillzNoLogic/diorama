@@ -1,37 +1,49 @@
-From a80514d0adc3d15f69a846308be6d93487c1aa9b Mon Sep 17 00:00:00 2001
+From 34dc6cc2cc637ec88d957dcba3f61375d8c19910 Mon Sep 17 00:00:00 2001
 From: winios <winios@localhost>
 Date: Tue, 22 Dec 2026 00:31:03 +1100
-Subject: [PATCH 1/6] ntdll: MP prototype hooks for several Windows processes
+Subject: [PATCH 01/11] ntdll: MP prototype hooks for several Windows processes
  in one unix process (Mac only).
-
 
 Unchanged from tests/mp-proto/ntdll-mp-proto.diff (Multi-process-design agent, 2026-12-21):
 spawn through the host (winios_mp_spawn), exit through the host (winios_mp_process_exit),
 per-copy signal registration (winios_mp_sigaction, winios_mp_thread_init), KUSER_SHARED_DATA
 taken over from a sibling, WINIOS_MP_NO_WINEBOOT. Experimental, not part of the app's series.
 ---
- dlls/ntdll/unix/env.c          |  2 +-
+ dlls/ntdll/unix/env.c          |  8 ++++++--
  dlls/ntdll/unix/process.c      | 22 +++++++++++++++++++++-
  dlls/ntdll/unix/server.c       | 16 +++++++++++++++-
  dlls/ntdll/unix/signal_arm64.c | 24 ++++++++++++++++++++++++
  dlls/ntdll/unix/thread.c       |  8 ++++++++
  dlls/ntdll/unix/unix_private.h |  2 ++
  dlls/ntdll/unix/virtual.c      |  9 +++++++++
- 7 files changed, 80 insertions(+), 3 deletions(-)
+ 7 files changed, 85 insertions(+), 4 deletions(-)
 
 diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
-index 78de98f..b5b5a67 100644
+index 1de2792..a274c68 100644
 --- a/dlls/ntdll/unix/env.c
 +++ b/dlls/ntdll/unix/env.c
-@@ -1950,7 +1950,7 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
+@@ -35,6 +35,9 @@
+ #include <sys/ioctl.h>
+ #include <sys/stat.h>
+ #include <unistd.h>
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
+ #ifdef HAVE_SYS_PRCTL_H
+ # include <sys/prctl.h>
+ #endif
+@@ -1950,8 +1953,9 @@ static RTL_USER_PROCESS_PARAMETERS *build_initial_params(void)
      set_env_var( &env, &env_pos, &env_size, bootstrapW, ARRAY_SIZE(bootstrapW), valueW );
      is_prefix_bootstrap = TRUE;
      env[env_pos] = 0;
+-#ifndef __WINIOS__  /* no second process on iOS: bottles are made from a prebuilt prefix template */
 -    run_wineboot( env, env_pos );
++#if !defined(__WINIOS__) || !TARGET_OS_IPHONE  /* no session start on iOS yet: bottles are made from a prebuilt prefix template */
 +    if (!getenv( "WINIOS_MP_NO_WINEBOOT" )) run_wineboot( env, env_pos );
- 
-     /* reload environment now that wineboot has run */
-     set_env_var( &env, &env_pos, &env_size, pathW, 4, path );  /* reset PATH */
++    else virtual_init_user_shared_data();
+ #else
+     /* run_wineboot() also fills in the CPU part of KUSER_SHARED_DATA. Without it every
+      * IsProcessorFeaturePresent() was FALSE and box64ec used no LSE atomics, AES, CRC32, ... */
 diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
 index a1e129d..a386aff 100644
 --- a/dlls/ntdll/unix/process.c
@@ -128,7 +140,7 @@ index 7d3a12a..aa3eb3f 100644
      reply_pipe = init_thread_pipe( data );
      close( reply_pipe );
 diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
-index 7d869c9..60aa82d 100644
+index a273fb0..70f7bd3 100644
 --- a/dlls/ntdll/unix/signal_arm64.c
 +++ b/dlls/ntdll/unix/signal_arm64.c
 @@ -30,6 +30,7 @@
@@ -139,7 +151,7 @@ index 7d869c9..60aa82d 100644
  #include <stdlib.h>
  #include <stdarg.h>
  #include <stdio.h>
-@@ -1747,9 +1748,31 @@ void signal_free_thread( TEB *teb )
+@@ -1770,9 +1771,31 @@ void signal_free_thread( TEB *teb )
  /**********************************************************************
   *		signal_init_process
   */
@@ -171,7 +183,7 @@ index 7d869c9..60aa82d 100644
  
      alloc_syscall_frame( sizeof(struct syscall_frame) );
      signal_alloc_thread( teb );
-@@ -1786,6 +1809,7 @@ void signal_init_process( TEB *teb )
+@@ -1809,6 +1832,7 @@ void signal_init_process( TEB *teb )
      perror("sigaction");
      exit(1);
  }
@@ -180,10 +192,10 @@ index 7d869c9..60aa82d 100644
  
  /***********************************************************************
 diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
-index 7a53e9b..3d7e54a 100644
+index 0ca83a1..dc4e7e6 100644
 --- a/dlls/ntdll/unix/thread.c
 +++ b/dlls/ntdll/unix/thread.c
-@@ -1541,11 +1541,19 @@ void abort_thread( int status )
+@@ -1544,6 +1544,13 @@ void abort_thread( int status )
  }
  
  
@@ -197,14 +209,16 @@ index 7a53e9b..3d7e54a 100644
  /***********************************************************************
   *           abort_process
   */
- void abort_process( int status )
- {
+@@ -1561,6 +1568,7 @@ void abort_process( int status )
+             winios_get_hooks()->process_terminated( status );
+     }
+ #endif
 +    if (is_inproc_server()) process_exit_wrapper( get_unix_exit_code( status ));
      _exit( get_unix_exit_code( status ));
  }
  
 diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
-index d45dc17..1b6e3d2 100644
+index e2eda19..457e573 100644
 --- a/dlls/ntdll/unix/unix_private.h
 +++ b/dlls/ntdll/unix/unix_private.h
 @@ -252,6 +252,8 @@ extern NTSTATUS load_start_exe( UNICODE_STRING *nt_name );
@@ -217,10 +231,10 @@ index d45dc17..1b6e3d2 100644
  extern unsigned int server_call_unlocked( void *req_ptr );
  extern void server_enter_uninterrupted_section( pthread_mutex_t *mutex, sigset_t *sigset );
 diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
-index 98a3cc6..ee8a5b2 100644
+index 970ba67..1ebb9a8 100644
 --- a/dlls/ntdll/unix/virtual.c
 +++ b/dlls/ntdll/unix/virtual.c
-@@ -3994,6 +3994,15 @@ struct thread_data *virtual_alloc_first_thread_data(void)
+@@ -4917,6 +4917,15 @@ struct thread_data *virtual_alloc_first_thread_data(void)
  
      /* reserve space for shared user data */
      status = map_view( &view, user_shared_data, page_size, 0, VPROT_READ | VPROT_COMMITTED, 0, 0, 0 );

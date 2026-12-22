@@ -1,7 +1,7 @@
-From f51c3fb11342ff92a3a29547978772aae46cf58e Mon Sep 17 00:00:00 2001
+From 4491c0ff72755e33c6e2689f66802b4f95013040 Mon Sep 17 00:00:00 2001
 From: winios <winios@localhost>
 Date: Tue, 22 Dec 2026 01:02:06 +1100
-Subject: [PATCH 4/6] ntdll: Don't spawn the macOS main thread for processes
+Subject: [PATCH 04/11] ntdll: Don't spawn the macOS main thread for processes
  started by an in-process host; free the NLS tables at teardown (Mac only).
 
 The app's main thread belongs to none of the Windows processes of the unix process; the
@@ -15,10 +15,10 @@ read at startup (~70 KB) are freed in __wine_mp_teardown.
  4 files changed, 36 insertions(+), 2 deletions(-)
 
 diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
-index b5b5a67..484fdf2 100644
+index a274c68..e3ce5dc 100644
 --- a/dlls/ntdll/unix/env.c
 +++ b/dlls/ntdll/unix/env.c
-@@ -91,6 +91,8 @@ const WCHAR system_dir[] = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','
+@@ -94,6 +94,8 @@ const WCHAR system_dir[] = {'\\','?','?','\\','C',':','\\','w','i','n','d','o','
                              's','y','s','t','e','m','3','2','\\',0};
  
  static CPTABLEINFO unix_cp = { CP_UTF8, 4, '?', 0xfffd, '?', '?' };
@@ -27,7 +27,7 @@ index b5b5a67..484fdf2 100644
  
  static char *get_nls_file_path( UINT type, UINT id )
  {
-@@ -309,7 +311,11 @@ static void init_unix_codepage(void)
+@@ -312,7 +314,11 @@ static void init_unix_codepage(void)
                  void *data;
  
                  snprintf( buffer, sizeof(buffer), "c_%03u.nls", charset_names[pos].cp );
@@ -40,7 +40,7 @@ index b5b5a67..484fdf2 100644
              }
              return;
          }
-@@ -821,6 +827,26 @@ static void init_locale(void)
+@@ -824,6 +830,26 @@ static void init_locale(void)
  }
  
  
@@ -67,7 +67,7 @@ index b5b5a67..484fdf2 100644
  /***********************************************************************
   *              init_environment
   */
-@@ -833,6 +859,7 @@ void init_environment(void)
+@@ -836,6 +862,7 @@ void init_environment(void)
  
      if ((case_table = read_nls_file( "l_intl.nls" )))
      {
@@ -76,10 +76,10 @@ index b5b5a67..484fdf2 100644
          lctable = case_table + case_table[1] + 2;
      }
 diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
-index 7022672..f64c096 100644
+index 01c70dd..6c91f31 100644
 --- a/dlls/ntdll/unix/loader.c
 +++ b/dlls/ntdll/unix/loader.c
-@@ -2172,6 +2172,7 @@ DECLSPEC_EXPORT int __wine_mp_teardown( char *report, size_t size )
+@@ -2184,6 +2184,7 @@ DECLSPEC_EXPORT int __wine_mp_teardown( char *report, size_t size )
      if (!is_inproc_server() || !process_ended) return -1;
      server_mp_teardown( &info );
      virtual_mp_teardown( &info );
@@ -106,7 +106,7 @@ index cffb887..ccdec4c 100644
  #endif
  
 diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
-index 6ff7a99..c749300 100644
+index b698eea..8088408 100644
 --- a/dlls/ntdll/unix/unix_private.h
 +++ b/dlls/ntdll/unix/unix_private.h
 @@ -265,6 +265,7 @@ struct mp_teardown_info

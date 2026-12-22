@@ -1,0 +1,344 @@
+From ef05483ea3238737406e6e52994d349d81fc2515 Mon Sep 17 00:00:00 2001
+From: winios <winios@localhost>
+Date: Tue, 22 Dec 2026 13:31:53 +1100
+Subject: [PATCH 10/11] ntdll, win32u, server: Several processes at once, and a
+ server that can be replaced.
+
+ntdll: search free memory from the app's image up, and leave most of the scarce low
+range to other processes. win32u: the in-process desktop is for iOS only, a Mac build
+starts explorer. server: wineserver_thread_stop() releases the descriptors, mappings
+and Mach port, so that a host can unload the library and start the next server.
+---
+ dlls/ntdll/unix/virtual.c | 49 +++++++++++++++++++++++++++++++++++++++
+ dlls/win32u/winstation.c  | 15 ++++++++----
+ server/fd.c               | 33 ++++++++++++++++++++++++++
+ server/inproc.c           | 31 +++++++++++++++++++++++++
+ server/mach.c             |  9 +++++++
+ server/mapping.c          | 20 +++++++++++++++-
+ server/object.c           |  8 +++++++
+ server/object.h           |  1 +
+ 8 files changed, 161 insertions(+), 5 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 9728601..67142dc 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -93,6 +93,10 @@
+ #endif
+ #endif
+ 
++#ifdef __WINIOS__
++# include <mach-o/dyld.h>
++#endif
++
+ #include "ntstatus.h"
+ #include "windef.h"
+ #include "winnt.h"
+@@ -2529,6 +2533,11 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+         }
+         else if (start > address_space_start || end < host_addr_space_limit || top_down)
+         {
++#ifdef __WINIOS__
++            /* Nothing can be mapped below the app's own image (4 GB plus its slide), and
++             * try_map_free_area() gives up there instead of looking further. */
++            if (is_mp_process()) start = max( start, (void *)_dyld_get_image_header( 0 ));
++#endif
+             if (!(ptr = alloc_free_area( start, end, host_size, top_down, unix_prot, align_mask )))
+                 return STATUS_NO_MEMORY;
+             TRACE( "got mem in free area %p-%p\n", ptr, (char *)ptr + size );
+@@ -4379,6 +4388,43 @@ done:
+ }
+ 
+ 
++#ifdef __WINIOS__
++/***********************************************************************
++ *           mp_share_low_range
++ *
++ * reserve_area() has just reserved everything that was free in the low range, the only
++ * memory where native code can be primed on iOS. Other Windows processes in this unix
++ * process need some of it too, so give a part back; every process can still allocate from
++ * what is free there. The first one keeps the lower half (which holds the default base of
++ * 64-bit EXEs). One that finds less than 1 GB runs next to others and keeps only an
++ * eighth: with a fixed share the fourth process would find nothing left.
++ */
++static void mp_share_low_range(void)
++{
++    size_t total = 0, excess;
++    unsigned int i;
++
++    for (i = 0; i < mem_areas_count - 1; i++)
++        if (mem_area_state( i ) == AREA_RESERVED) total += (char *)mem_area_end( i ) - (char *)mem_area_base( i );
++    excess = (total >= 0x40000000 ? total / 2 : total - total / 8) & ~granularity_mask;
++
++    while (excess)
++    {
++        char *base, *end;
++
++        for (i = mem_areas_count - 1; i > 0; i--) if (mem_area_state( i - 1 ) == AREA_RESERVED) break;
++        if (!i) break;
++        base = mem_area_base( i - 1 );
++        end = mem_area_end( i - 1 );
++        if (end - base > excess) base = end - excess;
++        excess -= end - base;
++        set_mem_area_state( base, end - base, AREA_FREE );
++        munmap( base, end - base );
++    }
++}
++#endif
++
++
+ /***********************************************************************
+  *           virtual_init
+  */
+@@ -4425,6 +4471,9 @@ void virtual_init(void)
+     else
+     {
+         reserve_area( low_range.start, low_range.end );
++#ifdef __WINIOS__
++        if (is_mp_process()) mp_share_low_range();
++#endif
+         if (!is_win64) reserve_area( high_range.start, high_range.end );
+     }
+ 
+diff --git a/dlls/win32u/winstation.c b/dlls/win32u/winstation.c
+index 8dbd2ff..4361f35 100644
+--- a/dlls/win32u/winstation.c
++++ b/dlls/win32u/winstation.c
+@@ -27,6 +27,13 @@
+ #include <stddef.h>
+ 
+ #include <pthread.h>
++#ifdef __APPLE__
++#include <TargetConditionals.h>
++#endif
++
++#if defined(__WINIOS__) && TARGET_OS_IPHONE  /* a Mac build has no UIKit driver and starts explorer */
++#define WINIOS_INPROC_DESKTOP
++#endif
+ 
+ #include "ntstatus.h"
+ #include "windef.h"
+@@ -796,7 +803,7 @@ BOOL WINAPI NtUserSetObjectInformation( HANDLE handle, INT index, void *info, DW
+     return ret;
+ }
+ 
+-#ifdef __WINIOS__
++#ifdef WINIOS_INPROC_DESKTOP
+ 
+ /* iOS has a single Unix process: explorer.exe can't be started to create the desktop.
+  * Load the UIKit driver into this process instead; it runs the desktop (the desktop
+@@ -842,7 +849,7 @@ static void start_inproc_desktop( struct user_thread_info *thread_info )
+     if (force) ERR_(win)( "the in-process desktop didn't start\n" );
+ }
+ 
+-#else  /* __WINIOS__ */
++#else  /* WINIOS_INPROC_DESKTOP */
+ 
+ #ifdef _WIN64
+ static inline TEB64 *NtCurrentTeb64(void) { return NULL; }
+@@ -850,7 +857,7 @@ static inline TEB64 *NtCurrentTeb64(void) { return NULL; }
+ static inline TEB64 *NtCurrentTeb64(void) { return (TEB64 *)NtCurrentTeb()->GdiBatchCount; }
+ #endif
+ 
+-#endif  /* __WINIOS__ */
++#endif  /* WINIOS_INPROC_DESKTOP */
+ 
+ HWND get_desktop_window(void)
+ {
+@@ -873,7 +880,7 @@ HWND get_desktop_window(void)
+     }
+     SERVER_END_REQ;
+ 
+-#ifdef __WINIOS__
++#ifdef WINIOS_INPROC_DESKTOP
+     if (!thread_info->top_window) start_inproc_desktop( thread_info );
+ #else
+     if (!thread_info->top_window)
+diff --git a/server/fd.c b/server/fd.c
+index 9a49e1a..e73d21e 100644
+--- a/server/fd.c
++++ b/server/fd.c
+@@ -3327,3 +3327,36 @@ DECL_HANDLER(unmount_device)
+ {
+     unmount_device( req->dev );
+ }
++
++#if defined(WINESERVER_LIBRARY) && defined(DEBUG_OBJECTS)
++static void close_unix_fd( struct object *obj )
++{
++    if (obj->ops == &fd_ops)
++    {
++        struct fd *fd = (struct fd *)obj;
++        if (fd->unix_fd != -1) close( fd->unix_fd );
++        fd->unix_fd = -1;
++    }
++    else if (obj->ops == &inode_ops)
++    {
++        struct inode *inode = (struct inode *)obj;
++        struct closed_fd *closed;
++        LIST_FOR_EACH_ENTRY( closed, &inode->closed, struct closed_fd, entry )
++        {
++            if (closed->unix_fd != -1) close( closed->unix_fd );
++            closed->unix_fd = -1;
++        }
++    }
++}
++
++/* The in-process server has stopped for good and its library is about to be unloaded: nothing
++ * uses the objects any more, but their file descriptors belong to the host's process. */
++void close_all_unix_fds(void)
++{
++    for_each_object( close_unix_fd );
++#if defined(HAVE_KQUEUE)
++    if (kqueue_fd != -1) close( kqueue_fd );
++    kqueue_fd = -1;
++#endif
++}
++#endif
+diff --git a/server/inproc.c b/server/inproc.c
+index 9e569a0..9e794bb 100644
+--- a/server/inproc.c
++++ b/server/inproc.c
+@@ -58,6 +58,12 @@ const char *inproc_nls_dir;           /* nls dir given to wineserver_thread_star
+ extern mach_port_t get_server_mach_port(void);
+ #endif
+ 
++extern void close_all_unix_fds(void);    /* fd.c */
++extern void unmap_session_blocks(void);  /* mapping.c */
++#ifdef USE_MACH
++extern void release_server_mach_port(void);  /* mach.c */
++#endif
++
+ enum inproc_cmd_type { INPROC_CMD_NEW_CLIENT, INPROC_CMD_STOP };
+ 
+ struct inproc_cmd
+@@ -416,6 +422,30 @@ failed:
+     return -1;
+ }
+ 
++static void close_fd( int *fd )
++{
++    if (*fd != -1) close( *fd );
++    *fd = -1;
++}
++
++/* The server thread is gone and can't be started again in this copy of the library. A host
++ * that unloads it and loads it again for the next prefix must not lose anything each time:
++ * the descriptors, mappings and Mach port of a normal server go away with its process. */
++static void release_process_resources(void)
++{
++    close_all_unix_fds();
++    ctl_pipe[0] = -1;  /* was the control object's */
++    unmap_session_blocks();
++    close_fd( &ctl_pipe[1] );
++    close_fd( &ack_pipe[0] );
++    close_fd( &ack_pipe[1] );
++    close_fd( &config_dir_fd );
++    close_fd( &server_dir_fd );
++#ifdef USE_MACH
++    release_server_mach_port();
++#endif
++}
++
+ INPROC_API int wineserver_thread_stop( void )
+ {
+     struct inproc_cmd cmd = { .type = INPROC_CMD_STOP };
+@@ -429,6 +459,7 @@ INPROC_API int wineserver_thread_stop( void )
+     if (server_running) send_command( &cmd, NULL );
+     pthread_join( server_thread, NULL );
+     server_joined = 1;
++    release_process_resources();
+     pthread_mutex_unlock( &inproc_mutex );
+     return server_exit_status;
+ }
+diff --git a/server/mach.c b/server/mach.c
+index 002ddcb..d515c55 100644
+--- a/server/mach.c
++++ b/server/mach.c
+@@ -126,6 +126,15 @@ static int is_rosetta( void )
+ extern kern_return_t bootstrap_register2( mach_port_t bp, name_t service_name, mach_port_t sp, uint64_t flags );
+ #endif
+ 
++/* the in-process server has stopped; its task lives on */
++void release_server_mach_port(void)
++{
++    if (server_mach_port == MACH_PORT_NULL) return;
++    mach_port_deallocate( mach_task_self(), server_mach_port );
++    mach_port_mod_refs( mach_task_self(), server_mach_port, MACH_PORT_RIGHT_RECEIVE, -1 );
++    server_mach_port = MACH_PORT_NULL;
++}
++
+ /* initialize the process control mechanism */
+ void init_tracing_mechanism(void)
+ {
+diff --git a/server/mapping.c b/server/mapping.c
+index 86f11bb..979a257 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -226,9 +226,10 @@ static inline mem_size_t round_size( mem_size_t size, mem_size_t mask )
+ }
+ 
+ #ifndef HAVE_GETRANDOM
++static int urandom_fd = -2;
++
+ static ssize_t getrandom( void *buffer, size_t size, unsigned int flags )
+ {
+-    static int urandom_fd = -2;
+ 
+     if (urandom_fd == -2) urandom_fd = open( "/dev/urandom", O_RDONLY );
+     if (urandom_fd == -1) return 0;
+@@ -1879,3 +1880,20 @@ DECL_HANDLER(get_mapping_filename)
+ 
+     release_object( process );
+ }
++
++#ifdef WINESERVER_LIBRARY
++/* the in-process server's library is about to be unloaded */
++void unmap_session_blocks(void)
++{
++    struct session_block *block, *next;
++
++    LIST_FOR_EACH_ENTRY_SAFE( block, next, &session.blocks, struct session_block, entry )
++    {
++        munmap( block->data, block->block_size );
++        list_remove( &block->entry );
++        free( block );
++    }
++    if (urandom_fd >= 0) close( urandom_fd );
++    urandom_fd = -1;
++}
++#endif
+diff --git a/server/object.c b/server/object.c
+index d167a84..33fc2f5 100644
+--- a/server/object.c
++++ b/server/object.c
+@@ -137,6 +137,14 @@ void dump_objects(void)
+     }
+ }
+ 
++/* call a function for every object that exists */
++void for_each_object( void (*func)( struct object *obj ) )
++{
++    struct object *ptr;
++
++    LIST_FOR_EACH_ENTRY( ptr, &object_list, struct object, obj_list ) func( ptr );
++}
++
+ void close_objects(void)
+ {
+     /* release the permanent objects */
+diff --git a/server/object.h b/server/object.h
+index dfd6589..39750c1 100644
+--- a/server/object.h
++++ b/server/object.h
+@@ -203,6 +203,7 @@ extern int set_sd_defaults_from_token( struct object *obj, const struct security
+ #ifdef DEBUG_OBJECTS
+ extern void dump_objects(void);
+ extern void close_objects(void);
++extern void for_each_object( void (*func)( struct object *obj ) );
+ #endif
+ 
+ struct reserve *reserve_obj_associate_apc( struct process *process, obj_handle_t handle, struct object *apc );
+-- 
+2.54.0 (Apple Git-157)
+

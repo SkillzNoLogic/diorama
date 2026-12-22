@@ -52,7 +52,7 @@ trap 'kill ${SPID} 2>/dev/null || true' EXIT
 sleep 0.5
 
 PFX="${WORK}/prefix-${TAG}"
-rm -rf "${PFX}"; cp -Rc "${PREFIX_TEMPLATE:-${ROOT}/build/prefix-template}" "${PFX}"
+rm -rf "${PFX}"; mkdir -p "${PFX}"; cp -Rc "${PREFIX_TEMPLATE:-${ROOT}/build/prefix-template}/." "${PFX}/"
 mkdir -p "${PFX}/drive_c/tls"; cp "${EXE}" "${PFX}/drive_c/tls/"
 [[ -n "${BOX64EC:-}" ]] && cp "${BOX64EC}" "${PFX}/drive_c/windows/system32/box64ec.dll"
 export WINEPREFIX="${PFX}" HOME="${WORK}/home" USER=winios LOGNAME=winios WINIOS_CA_BUNDLE="${BUNDLE}"

@@ -9,7 +9,7 @@
 #                                 built it) with the driver's output muted after measuring
 #                                 (WINIOS_AUDIO_MUTE=1; --audible to hear it)
 #
-# The macOS build differs from the iOS one only in ios_output.m: the default output unit instead
+# The macOS build differs from the iOS one only in ios_output.c: the default output unit instead
 # of RemoteIO, no AVAudioSession. Output: build/audio-test/.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -43,7 +43,7 @@ FLAGS=(-I"$DRV" -I"$HOST/include" -I"$SRC/include" -D__WINESRC__ -DWINE_UNIX_LIB
 for f in ios_audio.c ios_mixer.c coreaudio.c coremidi.c; do
   clang -std=gnu23 -c -o "$OUT/obj/${f%.*}.o" "$DRV/$f" "${FLAGS[@]}"
 done
-clang -c -o "$OUT/obj/ios_output.o" "$DRV/ios_output.m" "${FLAGS[@]}"
+clang -c -o "$OUT/obj/ios_output.o" "$DRV/ios_output.c" "${FLAGS[@]}"
 clang -o "$LIB/winecoreaudio.so" -dynamiclib -install_name @rpath/winecoreaudio.so \
   "$OUT"/obj/*.o "$HOST/dlls/ntdll/ntdll.so" \
   -framework Foundation -framework AudioToolbox -framework AudioUnit -framework CoreAudio -framework CoreFoundation

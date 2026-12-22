@@ -11,10 +11,16 @@
 //   WiniOS.app/wine/share/wine/nls/*.nls
 //   WiniOS.app/Frameworks/libwineserver_inproc.dylib
 //
-// Lifetime: one Wine launch per app process (the server can start only once, and ntdll
-// is one-process-per-address-space). When the Windows program exits, ntdll calls
-// exit(): the whole app ends. The launcher registers an atexit handler that writes a
-// final line to the log and fsyncs it first.
+// Lifetime, bundle with one copy of the unix libraries (scripts/stage-slots.sh 1): one Wine
+// launch per app process (the server can start only once, and ntdll is
+// one-process-per-address-space). When the Windows program exits, ntdll calls exit(): the
+// whole app ends. The launcher registers an atexit handler that writes a final line to the
+// log and fsyncs it first.
+//
+// Lifetime, bundle with several copies ("slots", wi_slots.h, docs/m5/multiprocess.md): the
+// program and the processes it starts run in a slot each. When the last one has ended, the
+// server is stopped and unloaded, and the session-over callback says whether another program
+// can be launched in this app process.
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -66,6 +72,26 @@ void wi_wine_set_ended_callback(bool (*callback)(void));
 bool wi_wine_ended_abnormally(unsigned int *status);
 /// Ends the app after the Windows process has ended.
 void wi_wine_quit(void);
+
+/// Programs that can be loaded at a time in this app run: the slots in the bundle, or fewer with
+/// the launch argument -wine-slots=<n>. 1 = the one-launch way; the ended callback is used then
+/// and never the session-over callback.
+int wi_wine_slot_count(void);
+/// What became of a session, i.e. of a launched program and all processes it started.
+typedef struct {
+    bool can_launch;           // everything was unloaded: wi_wine_launch_ex() works again
+    bool abnormal;             // Windows ended the launched program (a crash), with `ntstatus`
+    unsigned int ntstatus;
+    int exit_code;
+    int processes;             // Windows processes that ran in the session
+    char detail[512];          // one line per launch: slot, teardown, or why nothing more can run
+} wi_wine_session_result;
+/// Called on a background thread when a session is over (2 or more slots).
+void wi_wine_set_session_callback(void (*callback)(const wi_wine_session_result *result));
+/// Remembers the environment and the current directory; they are put back when the session is
+/// over, so that one program's settings don't reach the next. Call before changing either for a
+/// run; wi_wine_launch_ex() does it if the caller did not.
+void wi_wine_begin_session(void);
 /// True if the bundle has signed code for Wine's PE modules (scripts/stage-all.sh),
 /// which is what a launch without a debugger needs.
 bool wi_wine_signed_code_present(void);
@@ -79,15 +105,15 @@ bool wi_wine_signed_code_present(void);
 int wi_wine_prepare_prefix(const char *prefix_dir, const char *exe_src, const char *exe_name);
 
 /// Starts Wine running `exe_windows_path` (e.g. "C:\\hello.exe") with extra arguments
-/// argv[0..argc-1]. Returns 0 once the Wine thread is running (it never returns; the
-/// process exits when the program does), or -1 with wi_wine_error().
+/// argv[0..argc-1]. Returns 0 once the Wine thread is running, or -1 with wi_wine_error().
 int wi_wine_launch(const char *prefix_dir, const char *exe_windows_path,
                    int argc, const char *const *argv);
 int wi_wine_launch_ex(const wi_wine_options *opts, const char *prefix_dir,
                       const char *exe_windows_path, int argc, const char *const *argv);
 
 /// True once wi_wine_launch_ex got as far as touching the process for Wine (JIT pool,
-/// ntdll.so): from then on there is no second launch and no JIT test in this process.
+/// ntdll.so): from then on there is no JIT test in this process, and a second launch only
+/// after a session that ended with can_launch.
 bool wi_wine_launch_started(void);
 
 /// Path of the current run's log ("" before a launch).

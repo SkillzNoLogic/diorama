@@ -1,7 +1,7 @@
-From f97416831beb3d5790601594d6355383e11cd2d7 Mon Sep 17 00:00:00 2001
+From 3a86c7761b835df57fc227cb2cfb4be3cd99be33 Mon Sep 17 00:00:00 2001
 From: winios <winios@localhost>
 Date: Tue, 22 Dec 2026 01:29:17 +1100
-Subject: [PATCH 6/6] ntdll: Take a host-wide lock around changes of the unix
+Subject: [PATCH 06/11] ntdll: Take a host-wide lock around changes of the unix
  current directory (Mac only).
 
 The unix cwd is shared by every Windows process of the unix process, but each copy of
@@ -16,10 +16,10 @@ config dir setup at process start.
  3 files changed, 20 insertions(+)
 
 diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
-index 5cd675c..44159f7 100644
+index eda8fe3..51581a4 100644
 --- a/dlls/ntdll/unix/file.c
 +++ b/dlls/ntdll/unix/file.c
-@@ -2627,6 +2627,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
+@@ -2637,6 +2637,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
      if (mask && mask->Length == 0) mask = NULL;
  
      mutex_lock( &dir_mutex );
@@ -27,7 +27,7 @@ index 5cd675c..44159f7 100644
  
      cwd = open( ".", O_RDONLY );
      if (fchdir( fd ) != -1)
-@@ -2651,6 +2652,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
+@@ -2661,6 +2662,7 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
  
      if (status != STATUS_NO_SUCH_FILE) io->Status = status;
  
@@ -73,7 +73,7 @@ index ccdec4c..6902ba8 100644
      if (inproc_arg_fd != -1)
      {
 diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
-index c749300..281f1a4 100644
+index 8088408..8d1837f 100644
 --- a/dlls/ntdll/unix/unix_private.h
 +++ b/dlls/ntdll/unix/unix_private.h
 @@ -254,6 +254,7 @@ extern void start_server( BOOL debug );

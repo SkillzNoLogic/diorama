@@ -1,0 +1,25 @@
+From faf80d165484cc17e15702b2f26c9acb28d2775d Mon Sep 17 00:00:00 2001
+From: winios <winios@localhost>
+Date: Tue, 22 Dec 2026 13:32:06 +1100
+Subject: [PATCH 11/11] server: Silence a const warning.
+
+---
+ server/mapping.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+diff --git a/server/mapping.c b/server/mapping.c
+index 979a257..523da46 100644
+--- a/server/mapping.c
++++ b/server/mapping.c
+@@ -1889,7 +1889,7 @@ void unmap_session_blocks(void)
+ 
+     LIST_FOR_EACH_ENTRY_SAFE( block, next, &session.blocks, struct session_block, entry )
+     {
+-        munmap( block->data, block->block_size );
++        munmap( (void *)block->data, block->block_size );
+         list_remove( &block->entry );
+         free( block );
+     }
+-- 
+2.54.0 (Apple Git-157)
+

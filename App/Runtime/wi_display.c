@@ -1,5 +1,6 @@
 // Host side of Wine's UIKit display driver. See wi_display.h and docs/m3/display-driver.md.
 #include "wi_display.h"
+#include "wi_input.h"
 #include "wi_vulkan.h"
 #include "wi_wine.h"
 #include "winios_display.h"
@@ -8,6 +9,7 @@
 #include <ImageIO/ImageIO.h>
 #include <dlfcn.h>
 #include <os/lock.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -24,6 +26,10 @@ static double g_t0;
 static bool g_active;
 static char g_error[256];
 
+// The driver is unloaded when its Windows process has ended (wi_display_uninstall). Every call
+// into it holds g_driver_lock for reading.
+static pthread_rwlock_t g_driver_lock = PTHREAD_RWLOCK_INITIALIZER;
+static void *g_driver;             // dlopen handle of wineuikit.so
 static winios_display_pointer_event_fn g_pointer;
 static winios_display_key_event_fn g_key;
 static winios_display_is_running_fn g_running;
@@ -47,7 +53,13 @@ void wi_display_configure(int width, int height, int dpi) {
 CGSize wi_display_size(void) { return CGSizeMake(g_width, g_height); }
 const char *wi_display_error(void) { return g_error; }
 bool wi_display_active(void) { return g_active; }
-bool wi_display_running(void) { return g_active && g_running && g_running(); }
+
+bool wi_display_running(void) {
+    pthread_rwlock_rdlock(&g_driver_lock);
+    bool running = g_active && g_running && g_running();
+    pthread_rwlock_unlock(&g_driver_lock);
+    return running;
+}
 
 bool wi_display_needs_refresh(void) {
     os_unfair_lock_lock(&g_lock);
@@ -113,16 +125,28 @@ int wi_display_install(const char *unix_dir) {
         snprintf(g_error, sizeof g_error, "dlopen wineuikit.so: %s", dlerror());
         return -1;
     }
+    g_driver = drv;
     winios_display_set_host_fn set_host = (winios_display_set_host_fn)dlsym(drv, "__wine_uikit_set_host");
     g_pointer = (winios_display_pointer_event_fn)dlsym(drv, "__wine_uikit_pointer_event");
     g_key = (winios_display_key_event_fn)dlsym(drv, "__wine_uikit_key_event");
     g_running = (winios_display_is_running_fn)dlsym(drv, "__wine_uikit_is_running");
     if (!set_host || !g_pointer || !g_key || !g_running) {
         snprintf(g_error, sizeof g_error, "wineuikit.so lacks the __wine_uikit_* interface");
+        wi_display_uninstall();
         return -1;
     }
-    g_front = calloc((size_t)g_width * (size_t)g_height, 4);
-    if (!g_front) { snprintf(g_error, sizeof g_error, "out of memory for the desktop image"); return -1; }
+    uint32_t *front = calloc((size_t)g_width * (size_t)g_height, 4);
+    if (!front) {
+        snprintf(g_error, sizeof g_error, "out of memory for the desktop image");
+        wi_display_uninstall();
+        return -1;
+    }
+    os_unfair_lock_lock(&g_lock);
+    g_front = front;
+    g_have_image = false;
+    g_dirty = CGRectZero;
+    memset(&g_stats, 0, sizeof g_stats);
+    os_unfair_lock_unlock(&g_lock);
     static const struct winios_display_host host = {
         .size = sizeof(host), .version = WINIOS_DISPLAY_HOST_VERSION,
         .get_display_info = h_get_display_info, .present = h_present,
@@ -132,11 +156,37 @@ int wi_display_install(const char *unix_dir) {
     };
     g_t0 = now();
     int rc = set_host(&host);
-    if (rc) { snprintf(g_error, sizeof g_error, "__wine_uikit_set_host returned %d", rc); return -1; }
+    if (rc) {
+        snprintf(g_error, sizeof g_error, "__wine_uikit_set_host returned %d", rc);
+        wi_display_uninstall();
+        return -1;
+    }
+    wi_input_driver_loaded(drv);
     g_active = true;
     wi_wine_log("display: UIKit driver host installed, desktop %dx%d @ %d dpi", g_width, g_height,
                 g_dpi ? g_dpi : 96);
     return 0;
+}
+
+void wi_display_uninstall(void) {
+    wi_input_driver_loaded(NULL);
+    pthread_rwlock_wrlock(&g_driver_lock);      // waits for calls into the driver
+    void *drv = g_driver;
+    g_driver = NULL;
+    g_pointer = NULL;
+    g_key = NULL;
+    g_running = NULL;
+    g_active = false;
+    pthread_rwlock_unlock(&g_driver_lock);
+    os_unfair_lock_lock(&g_lock);
+    uint32_t *front = g_front;
+    g_front = NULL;
+    g_have_image = false;
+    g_dirty = CGRectZero;
+    os_unfair_lock_unlock(&g_lock);
+    free(front);
+    wi_vulkan_reset();
+    if (drv) dlclose(drv);
 }
 
 // ---- image for the UI ------------------------------------------------------------------
@@ -147,12 +197,17 @@ static void release_copy(void *info, const void *data, size_t size) {
 
 CGImageRef wi_display_copy_image(CGRect *dirty) {
     if (dirty) *dirty = CGRectZero;
-    if (!g_front) return NULL;
-    size_t bytes = (size_t)g_width * (size_t)g_height * 4;
+    os_unfair_lock_lock(&g_lock);
+    int width = g_width, height = g_height;
+    bool have = g_front && g_have_image;
+    os_unfair_lock_unlock(&g_lock);
+    if (!have) return NULL;
+    size_t bytes = (size_t)width * (size_t)height * 4;
     uint32_t *copy = malloc(bytes);
     if (!copy) return NULL;
     os_unfair_lock_lock(&g_lock);
-    bool have = g_have_image;
+    // The program can have ended meanwhile, and the next one can have another desktop size.
+    have = g_front && g_have_image && g_width == width && g_height == height;
     if (have) memcpy(copy, g_front, bytes);
     if (dirty) *dirty = g_dirty;
     g_dirty = CGRectZero;
@@ -163,7 +218,7 @@ CGImageRef wi_display_copy_image(CGRect *dirty) {
     CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, copy, bytes, release_copy);
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();
     // BGRA in memory = little-endian 32-bit with alpha first; the alpha byte is ignored.
-    CGImageRef image = CGImageCreate((size_t)g_width, (size_t)g_height, 8, 32, (size_t)g_width * 4, space,
+    CGImageRef image = CGImageCreate((size_t)width, (size_t)height, 8, 32, (size_t)width * 4, space,
                                      kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst,
                                      provider, NULL, false, kCGRenderingIntentDefault);
     CGColorSpaceRelease(space);
@@ -189,15 +244,17 @@ int wi_display_save_png(const char *path) {
 
 // ---- input -----------------------------------------------------------------------------
 int wi_display_pointer(int x, int y, unsigned int flags, int wheel) {
-    if (!g_active || !g_pointer) return -1;
-    int rc = g_pointer(x, y, flags, wheel);
+    pthread_rwlock_rdlock(&g_driver_lock);
+    int rc = g_active && g_pointer ? g_pointer(x, y, flags, wheel) : -1;
+    pthread_rwlock_unlock(&g_driver_lock);
     if (!rc) { os_unfair_lock_lock(&g_lock); g_stats.pointer_events++; os_unfair_lock_unlock(&g_lock); }
     return rc;
 }
 
 int wi_display_key(unsigned int scancode, unsigned int flags) {
-    if (!g_active || !g_key) return -1;
-    int rc = g_key(scancode, flags);
+    pthread_rwlock_rdlock(&g_driver_lock);
+    int rc = g_active && g_key ? g_key(scancode, flags) : -1;
+    pthread_rwlock_unlock(&g_driver_lock);
     if (!rc) { os_unfair_lock_lock(&g_lock); g_stats.key_events++; os_unfair_lock_unlock(&g_lock); }
     return rc;
 }

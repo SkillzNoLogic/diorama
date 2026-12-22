@@ -17,6 +17,8 @@ extern "C" {
 int wi_input_mouse(int x, int y, unsigned int flags, int data);
 /// The driver has the input branch's entry points (false before Wine started).
 bool wi_input_driver_supported(void);
+/// wi_display.c: the driver's dlopen handle once it is loaded, NULL before it is unloaded.
+void wi_input_driver_loaded(void *driver);
 
 typedef struct {
     bool known;          // false: no driver support (then: visible, not clipped)

@@ -3,62 +3,48 @@
 #include "winios_input.h"
 
 #include <dlfcn.h>
-#include <mach-o/dyld.h>
 #include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-static pthread_once_t g_once = PTHREAD_ONCE_INIT;
+// Calls into wineuikit.so hold g_driver_lock: the driver is unloaded when its Windows process has
+// ended, and the next program has another copy of it.
+static pthread_rwlock_t g_driver_lock = PTHREAD_RWLOCK_INITIALIZER;
 static winios_input_mouse_event_fn g_mouse;
 static winios_input_get_cursor_state_fn g_cursor;
 static atomic_bool g_cursor_changed;
 
-// wineuikit.so is loaded by wi_display_install (RTLD_LOCAL): find it among the loaded images
-// instead of asking wi_display.c for its handle.
-static void resolve(void) {
-    uint32_t n = _dyld_image_count();
-    for (uint32_t i = 0; i < n; i++) {
-        const char *name = _dyld_get_image_name(i);
-        size_t len = name ? strlen(name) : 0;
-        if (len < 13 || strcmp(name + len - 13, "/wineuikit.so")) continue;
-        void *h = dlopen(name, RTLD_NOW | RTLD_NOLOAD | RTLD_LOCAL);
-        if (!h) continue;
-        g_mouse = (winios_input_mouse_event_fn)dlsym(h, "__wine_uikit_mouse_event");
-        g_cursor = (winios_input_get_cursor_state_fn)dlsym(h, "__wine_uikit_get_cursor_state");
-        return;
-    }
+void wi_input_driver_loaded(void *driver) {
+    pthread_rwlock_wrlock(&g_driver_lock);
+    g_mouse = driver ? (winios_input_mouse_event_fn)dlsym(driver, "__wine_uikit_mouse_event") : NULL;
+    g_cursor = driver ? (winios_input_get_cursor_state_fn)dlsym(driver, "__wine_uikit_get_cursor_state") : NULL;
+    pthread_rwlock_unlock(&g_driver_lock);
+    atomic_store(&g_cursor_changed, true);      // the UI asks again
 }
 
-static bool ready(void) {
-    static atomic_bool done;
-    if (atomic_load(&done)) return true;
-    // Only once the driver is loaded: before that, try again next time.
-    uint32_t n = _dyld_image_count();
-    bool loaded = false;
-    for (uint32_t i = 0; i < n && !loaded; i++) {
-        const char *name = _dyld_get_image_name(i);
-        loaded = name && strstr(name, "/wineuikit.so") != NULL;
-    }
-    if (!loaded) return false;
-    pthread_once(&g_once, resolve);
-    atomic_store(&done, true);
-    return true;
+bool wi_input_driver_supported(void) {
+    pthread_rwlock_rdlock(&g_driver_lock);
+    bool supported = g_mouse && g_cursor;
+    pthread_rwlock_unlock(&g_driver_lock);
+    return supported;
 }
-
-bool wi_input_driver_supported(void) { return ready() && g_mouse && g_cursor; }
 
 int wi_input_mouse(int x, int y, unsigned int flags, int data) {
-    if (!ready() || !g_mouse) return -1;
-    return g_mouse(x, y, flags, data);
+    pthread_rwlock_rdlock(&g_driver_lock);
+    int rc = g_mouse ? g_mouse(x, y, flags, data) : -1;
+    pthread_rwlock_unlock(&g_driver_lock);
+    return rc;
 }
 
 wi_cursor_state wi_input_cursor_state(void) {
     wi_cursor_state s = { .known = false, .visible = true };
-    if (!ready() || !g_cursor) return s;
     struct winios_cursor_state c = { .size = sizeof(c) };
-    if (g_cursor(&c)) return s;
+    pthread_rwlock_rdlock(&g_driver_lock);
+    int rc = g_cursor ? g_cursor(&c) : -1;
+    pthread_rwlock_unlock(&g_driver_lock);
+    if (rc) return s;
     s.known = true;
     s.visible = c.visible != 0;
     s.clipped = c.clipped != 0;

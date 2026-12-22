@@ -68,13 +68,15 @@ struct DesktopScreen: View {
                         Text(verbatim: ProgramCrash.reason(status: status))
                             .font(.subheadline).multilineTextAlignment(.center)
                     }
-                    Text("WiniOS has to restart before it can run another program.")
-                        .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    if !session.canContinue {
+                        Text("WiniOS has to restart before it can run another program.")
+                            .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
+                    }
                     if let note = session.endNote {
                         Text(verbatim: note).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(4)
                     }
-                    Button { session.closeApp() } label: {
-                        Text("Close WiniOS").fontWeight(.semibold).frame(maxWidth: .infinity)
+                    Button { if session.canContinue { session.returnToBottles() } else { session.closeApp() } } label: {
+                        Text(session.canContinue ? "Back to Bottles" : "Close WiniOS").fontWeight(.semibold).frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)

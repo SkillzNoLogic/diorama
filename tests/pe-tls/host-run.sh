@@ -35,7 +35,7 @@ EXE="$1"; shift
 PFX="${PFX:-${WORK}/prefix-${TAG}}"
 mkdir -p "${WORK}/home"
 if [[ ${FRESH} -eq 1 || ! -d "${PFX}" ]]; then
-  rm -rf "${PFX}"; cp -Rc "${PREFIX_TEMPLATE:-${ROOT}/build/prefix-template}" "${PFX}"
+  rm -rf "${PFX}"; mkdir -p "${PFX}"; cp -Rc "${PREFIX_TEMPLATE:-${ROOT}/build/prefix-template}/." "${PFX}/"
 fi
 [[ -n "${BOX64EC}" ]] && cp "${BOX64EC}" "${PFX}/drive_c/windows/system32/box64ec.dll"
 mkdir -p "${PFX}/drive_c/tls"; cp "${EXE}" "${PFX}/drive_c/tls/"

@@ -26,6 +26,13 @@ BOOL virtual_winios_write(void *addr, const void *data, size_t size, BOOL check_
     return 1;
 }
 
+// the rest of what winios_store.c needs from ntdll; the emulation tested here uses none of it
+void *user_shared_data = (void *)0x707ffe0000;      // not mapped, and no store below goes there
+BOOL virtual_winios_trylock(void) { return 1; }
+void virtual_winios_unlock(void) {}
+BOOL winios_jit_available(void) { return 0; }
+void winios_log(int level, const char *format, ...) { (void)level; (void)format; }
+
 static void handler(int sig, siginfo_t *si, void *uc) {
     (void)sig; faults++;
     if (!winios_emulate_store(uc)) {

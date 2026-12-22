@@ -19,6 +19,8 @@
 #   --x64  also stage Box64's box64ec.dll and the x86-64 test programs.
 #   --dotnet  also stage Wine Mono for .NET programs (scripts/stage-wine-mono.sh, needs
 #          vendor/wine-mono-*: scripts/bootstrap-wine-mono.sh; docs/m4/dotnet.md). Use with --apps.
+#   WINE_SLOTS=<n> (default 1): copies of the unix libraries, scripts/stage-slots.sh. With 2 or more
+#   another program can start after one has ended, without closing the app.
 #   WINE_RUNTIME=<dir> stages into <dir> instead of build/wine-runtime (logs: <dir>.stage-*.log).
 # Every other option goes to stage-wine-runtime.sh (--no-strip, --min-nls, --dlls "...",
 # --no-prefix-template). The windowed set (--gui) is always staged.
@@ -48,6 +50,9 @@ tail -3 "${LOGP}-fonts.log"
 
 echo "== 3/3 stage-signed-dll-code.sh"
 "${ROOT}/scripts/stage-signed-dll-code.sh" -q
+
+# Copies of the unix libraries for more than one Windows process (docs/m5/multiprocess.md).
+"${ROOT}/scripts/stage-slots.sh" "${WINE_SLOTS:-1}"
 
 # The app must be able to start without a debugger: every staged Wine module has to be in
 # the index with all of its code (the test programs with 4 KB sections can't be).

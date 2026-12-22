@@ -42,8 +42,9 @@ struct WineLaunchRequest {
     var box64Settings: String?
 }
 
-/// One Windows program on screen. Wine can start once per app process, and the desktop size
-/// is fixed when it starts, so the order is: present the desktop view, wait for its layout
+/// One Windows program on screen. In a build with one copy of Wine's unix libraries Wine can
+/// start once per app process; with several (wi_wine_slot_count, docs/m5/multiprocess.md) the
+/// next program can start when one has ended. The desktop size is fixed when Wine starts, so the order is: present the desktop view, wait for its layout
 /// in the wanted orientation (that gives the size), then boot Wine.
 /// See docs/m3/display-driver.md.
 @Observable
@@ -93,9 +94,24 @@ final class WineSession {
     /// With `.ended`: the NTSTATUS if Windows ended the program abnormally (a crash).
     private(set) var endCrashStatus: UInt32?
 
+    /// With `.ended`: everything of the program was unloaded, so another one can start.
+    private(set) var canContinue = false
+    /// Counts the runs, so that a late message of one run is not taken for the next one's.
+    @ObservationIgnored private var runNumber = 0
+    /// How the last finished session ended (several slots only); RunHook's result lines.
+    @ObservationIgnored private(set) var finished: (run: Int, result: SessionResult)?
+
+    /// wi_wine_session_result in Swift.
+    struct SessionResult: Sendable {
+        var canLaunch: Bool
+        var crashStatus: UInt32?
+        var exitCode: Int32
+        var processes: Int32
+        var detail: String
+    }
+
     var canStart: Bool { state == .idle }
-    /// A program was started in this process (running, or its launch failed half way):
-    /// no other one can start until the app is reopened.
+    /// A program is starting or running.
     var isRunning: Bool { state == .running || state == .starting || state == .waitingForView }
 
     @ObservationIgnored private var lastViewSize: CGSize = .zero
@@ -111,6 +127,10 @@ final class WineSession {
         self.request = request
         crosshair = CrosshairSetting.isOn(for: request)
         crosshairHeight = CrosshairSetting.height(for: request)
+        runNumber += 1
+        canContinue = false
+        endNote = nil
+        endCrashStatus = nil
         // gamepad block into the environment, the program's touch-control profile (App/Input)
         InputSystem.shared.sessionWillStart(bottleID: request.record?.bottleID, programPath: request.record?.programPath ?? request.program,
                                             title: request.title)
@@ -173,13 +193,14 @@ final class WineSession {
         launchTime = Date()
         wi_display_configure(Int32(d.width), Int32(d.height), Int32(request.dpi))
         if let record = request.record { RunTracker.begin(record) }
+        let run = runNumber
         Thread.detachNewThread {
             let error = Self.launch(request) { text in
                 DispatchQueue.main.async { MainActor.assumeIsolated { self.statusText = text } }
             }
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    guard self.state == .starting else { return }   // the program is over already
+                    guard self.state == .starting, self.runNumber == run else { return }   // the program is over already
                     self.state = error.map { .failed($0) } ?? .running
                     if request.record != nil {
                         if let error { RunTracker.launchFailed(error) } else { RunTracker.launched() }
@@ -247,6 +268,29 @@ final class WineSession {
                              ?? "desktop: program ended, end screen shown")
     }
 
+    /// Several slots (EndOfProgram): the program and every process it started have ended. If all
+    /// of it was unloaded, the app goes back to where the run was started; a crash or an error is
+    /// shown first. Otherwise only the end screen is left, as with one slot.
+    func sessionFinished(_ result: SessionResult) {
+        finished = (runNumber, result)
+        programEnded(crashStatus: result.crashStatus)
+        guard state == .ended else { return }
+        canContinue = result.canLaunch
+        DiagnosticReport.log("desktop: session over, \(result.canLaunch ? "another program can start" : "WiniOS has to restart")")
+        if canContinue, endCrashStatus == nil, endNote == nil { returnToBottles() }
+    }
+
+    /// From the end screen back to the bottles.
+    func returnToBottles() {
+        guard state == .ended, canContinue else { return }
+        isPresented = false
+        canContinue = false
+        request = nil
+        state = .idle
+    }
+
+    var currentRun: Int { runNumber }
+
     /// The end screen's button.
     func closeApp() -> Never {
         wi_wine_quit()
@@ -285,6 +329,8 @@ final class WineSession {
     /// Runs on a background thread: the template copy and JIT priming take seconds.
     /// Returns an error message.
     private nonisolated static func launch(_ r: WineLaunchRequest, status: @escaping (String) -> Void) -> String? {
+        // The environment and the current directory are changed below for this program only.
+        if wi_wine_slot_count() > 1 { wi_wine_begin_session() }
         if r.preparePrefix {
             if !FileManager.default.fileExists(atPath: r.prefix + "/system.reg") { status("Setting up the bottle…") }
             if let error = PrefixPreparer.prepare(prefix: r.prefix) { return "Couldn't prepare the bottle: " + error }

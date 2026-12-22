@@ -4,6 +4,7 @@
 #include "wi_jit.h"
 #include "wi_signed.h"
 #include "wi_display.h"
+#include "wi_slots.h"
 #include "winios_host.h"
 
 #include <copyfile.h>
@@ -41,6 +42,8 @@ struct wineserver_inproc_options {
 typedef int (*wineserver_thread_start_fn)(int *client_fd_out, const char *prefix_dir,
                                           const struct wineserver_inproc_options *options);
 typedef int (*wineserver_inproc_setenv_fn)(int client_fd);
+typedef unsigned int (*wineserver_inproc_mach_port_fn)(void);
+typedef int (*wineserver_thread_stop_fn)(void);
 typedef void (*wine_main_fn)(int argc, char *argv[]);
 
 static char g_error[512];
@@ -49,6 +52,7 @@ static int g_log_fd = -1;
 static struct timeval g_t0;
 static bool g_launched;
 static bool g_launch_started;
+static bool g_slot_mode;            // this launch runs in slots (2 or more in the bundle)
 
 static void set_error(const char *fmt, ...) __attribute__((format(printf, 1, 2)));
 static void set_error(const char *fmt, ...) {
@@ -290,6 +294,10 @@ void wi_wine_quit(void) {
 // ntdll, when the Windows process was ended abnormally (unhandled exception, TerminateProcess):
 // it calls _exit() when this returns. The reason is already in the log.
 static void h_process_terminated(unsigned int status) {
+    if (g_slot_mode) {      // only this process ends, not the app: see session_process_ended()
+        wi_slots_note_terminated(status);
+        return;
+    }
     static bool once;
     if (once) return;
     once = true;
@@ -348,9 +356,13 @@ static int open_log(const char *path) {
     return 0;
 }
 
+static int g_saved_stdio[3] = { -1, -1, -1 };    // the app's own, while a log has their place
+
 static void capture_stdio(void) {
     fflush(stdout);
     fflush(stderr);
+    for (int i = 0; i < 3; i++)
+        if (g_saved_stdio[i] < 0) g_saved_stdio[i] = fcntl(i, F_DUPFD_CLOEXEC, 3);
     int null_fd = open("/dev/null", O_RDONLY);
     if (null_fd >= 0) { dup2(null_fd, STDIN_FILENO); close(null_fd); }
     // fd 1 = the Windows program's stdout (ntdll wraps unix fd 1 as its std handle: not a
@@ -361,6 +373,22 @@ static void capture_stdio(void) {
     g_log_fd = STDERR_FILENO;
     setvbuf(stdout, NULL, _IONBF, 0);
     setvbuf(stderr, NULL, _IONBF, 0);
+}
+
+// The log is complete: the app's own output goes where it went before the run.
+static void close_log(void) {
+    fflush(stdout);
+    fflush(stderr);
+    if (g_log_fd >= 0) fsync(g_log_fd);
+    for (int i = 0; i < 3; i++) {
+        if (g_saved_stdio[i] < 0) continue;
+        dup2(g_saved_stdio[i], i);
+        close(g_saved_stdio[i]);
+        g_saved_stdio[i] = -1;
+    }
+    int fd = g_log_fd;
+    g_log_fd = -1;
+    if (fd > STDERR_FILENO) close(fd);
 }
 
 static void server_exited(int status, const char *message, void *ctx) {
@@ -415,6 +443,7 @@ static size_t launch_arg_mb(const char *name, size_t fallback) {
 static void jit_log(const char *line) { wi_wine_log("jit: %s", line); }
 
 static int setup_jit(const wi_wine_options *o) {
+    g_no_jit = g_no_dynarec = false;
     if (!wi_jit_debugger_attached()) {
         // Never touch wi_jit here: there is nobody to prime a pool. Whatever mode was asked for.
         g_no_jit = g_no_dynarec = true;
@@ -720,12 +749,243 @@ static void refresh_mono(const char *prefix_dir) {
                 files == 0 ? "added" : "NOT added");
 }
 
+// ---- sessions in slots (docs/m5/multiprocess.md) -------------------------------------------
+static void (*g_session_callback)(const wi_wine_session_result *result);
+static pthread_mutex_t g_session_lock = PTHREAD_MUTEX_INITIALIZER;
+static wi_wine_session_result g_session;    // of the running session, under g_session_lock
+static bool g_session_open;                 // launched, result not reported yet
+static bool g_session_clean;
+static bool g_can_launch_again;
+static unsigned g_session_serial;
+static void *g_server;                      // dlopen handle of the server library
+static char **g_saved_env;                  // copy of the environment before the run
+static char g_saved_cwd[1200];
+
+void wi_wine_set_session_callback(void (*callback)(const wi_wine_session_result *result)) {
+    g_session_callback = callback;
+}
+
+int wi_wine_slot_count(void) {
+    static int count;
+    if (!count) {
+        char dir[1200];
+        const char *v = launch_arg("wine-slots");
+        bundle_path(dir, sizeof dir, UNIXDIR_REL);
+        count = wi_slots_count(dir, v && *v ? atoi(v) : 0);
+    }
+    return count;
+}
+
+void wi_wine_begin_session(void) {
+    if (g_saved_env) return;
+    char **env = *_NSGetEnviron();
+    size_t n = 0;
+    while (env[n]) n++;
+    if (!(g_saved_env = calloc(n + 1, sizeof *g_saved_env))) return;
+    for (size_t i = 0; i < n; i++) g_saved_env[i] = strdup(env[i]);
+    if (!getcwd(g_saved_cwd, sizeof g_saved_cwd)) g_saved_cwd[0] = 0;
+}
+
+static bool in_saved_env(const char *entry, size_t name_len) {
+    for (char **e = g_saved_env; *e; e++) if (!strncmp(*e, entry, name_len + 1)) return true;
+    return false;
+}
+
+static void restore_environment(void) {
+    if (!g_saved_env) return;
+    // unsetenv() moves the entries: start over after each one.
+    for (bool again = true; again;) {
+        again = false;
+        for (char **e = *_NSGetEnviron(); *e && !again; e++) {
+            const char *eq = strchr(*e, '=');
+            if (!eq || eq == *e || in_saved_env(*e, (size_t)(eq - *e))) continue;
+            char *name = strndup(*e, (size_t)(eq - *e));
+            again = name && unsetenv(name) == 0;
+            free(name);
+        }
+    }
+    for (char **e = g_saved_env; *e; e++) {
+        char *eq = strchr(*e, '=');
+        if (eq && eq != *e) {
+            *eq = 0;
+            const char *cur = getenv(*e);
+            if (!cur || strcmp(cur, eq + 1)) setenv(*e, eq + 1, 1);
+        }
+        free(*e);
+    }
+    free(g_saved_env);
+    g_saved_env = NULL;
+    if (g_saved_cwd[0]) chdir(g_saved_cwd);
+}
+
+static void log_memory(const char *when) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return;
+    int fds = 0;
+    for (int fd = 0; fd < 1024; fd++) fds += fcntl(fd, F_GETFD) != -1;
+    // Free address space below 8 GB, where unsigned native code can be primed: what a run with a
+    // debugger took from it may not come back.
+    vm_address_t at = (vm_address_t)_dyld_get_image_header(0), end = 0x200000000ull;
+    unsigned long long room = 0, largest = 0;
+    while (at < end) {
+        vm_address_t next = at;
+        vm_size_t size = 0;
+        vm_region_basic_info_data_64_t ri;
+        mach_msg_type_number_t c = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t object;
+        if (vm_region_64(mach_task_self(), &next, &size, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&ri, &c, &object)
+            || next > end) next = end;
+        if (next > at) { room += next - at; if (next - at > largest) largest = next - at; }
+        at = next + size;
+    }
+    wi_wine_log("mem (%s): footprint %.1f MB, %d fds, %u images, %llu MB free below 8 GB (largest hole %llu MB)", when,
+                (double)info.phys_footprint / 1048576, fds, _dyld_image_count(), room >> 20, largest >> 20);
+}
+
+/// Unloads the server so that the next session starts a new one (another bottle, a registry
+/// changed by the app). Every client is gone. Returns false if that didn't work.
+static bool stop_server(void) {
+    if (!g_server) return true;
+    wineserver_thread_stop_fn stop = (wineserver_thread_stop_fn)dlsym(g_server, "wineserver_thread_stop");
+    int status = stop ? stop() : -1;
+    dlclose(g_server);
+    g_server = NULL;
+    char path[1200];
+    bundle_path(path, sizeof path, SERVER_REL);
+    void *still = dlopen(path, RTLD_NOLOAD | RTLD_LAZY);
+    if (still) dlclose(still);
+    wi_wine_log("wineserver: stopped (status %d), registry saved, library %s", status,
+                still ? "STILL LOADED" : "unloaded");
+    return status == 0 && !still;
+}
+
+static int slot_prepare(void *ntdll, const char *dir, bool toplevel) {
+    if (setup_host_hooks(ntdll)) return -1;
+    // One desktop: the launched program has it. A process it starts gets Wine's null driver.
+    if (toplevel && wi_display_install(dir) < 0) { set_error("display driver: %s", wi_display_error()); return -1; }
+    return 0;
+}
+
+static void slot_release(bool toplevel) {
+    if (toplevel) wi_display_uninstall();
+}
+
+static void slot_log(const char *line) { wi_wine_log("%s", line); }
+
+/// The session's result goes to the app, once.
+static void finish_session(unsigned serial, bool all_gone) {
+    pthread_mutex_lock(&g_session_lock);
+    if (!g_session_open || serial != g_session_serial) { pthread_mutex_unlock(&g_session_lock); return; }
+    g_session_open = false;
+    bool clean = g_session_clean && all_gone;
+    wi_wine_session_result r = g_session;
+    pthread_mutex_unlock(&g_session_lock);
+
+    if (clean) clean = stop_server();
+    char jit[640];
+    wi_jit_status_line(jit, sizeof jit);
+    wi_wine_log("jit: final: %s", jit);
+    log_memory("after the session");
+    r.can_launch = clean;
+    if (!clean && !all_gone) strlcat(r.detail, "; processes it started are still running", sizeof r.detail);
+    wi_wine_log("session over: %d Windows process(es), %s: %s", r.processes,
+                clean ? "another program can start" : "NO other program can start in this app run", r.detail);
+    if (clean) {
+        close_log();
+        restore_environment();
+        g_launched = false;
+        g_can_launch_again = true;
+    } else if (g_log_fd >= 0) fsync(g_log_fd);
+    if (g_session_callback) g_session_callback(&r);
+}
+
+static void session_process_ended(const wi_slot_result *slot, int running) {
+    pthread_mutex_lock(&g_session_lock);
+    unsigned serial = g_session_serial;
+    g_session.processes++;
+    if (!slot->clean) g_session_clean = false;
+    if (slot->toplevel) {
+        g_session.abnormal = slot->abnormal;
+        g_session.ntstatus = slot->ntstatus;
+        g_session.exit_code = slot->exit_code;
+        snprintf(g_session.detail, sizeof g_session.detail, "slot %d use %d, threads gone after %d ms, %s; %s",
+                 slot->slot, slot->use, slot->threads_ms, slot->clean ? "unloaded" : "NOT unloaded", slot->teardown);
+    }
+    pthread_mutex_unlock(&g_session_lock);
+    if (!running) { finish_session(serial, true); return; }
+    if (!slot->toplevel) return;
+    // The program is gone but something it started runs on, without a display. Give it time.
+    wi_wine_log("the program has ended; waiting up to 10 s for %d process(es) it started", running);
+    for (int i = 0; i < 100 && wi_slots_busy(); i++) usleep(100000);
+    // If they ended, the last one's reaper reports the session (or has done so).
+    if (wi_slots_busy()) finish_session(serial, false);
+}
+
+/// The part of a launch that differs from the one-program way: server, then the slot.
+static int launch_in_slot(const wi_wine_options *o, const char *prefix_dir, const char *exe,
+                          int argc, const char *const *argv, const char *server_path, const char *nls_dir) {
+    static const wi_slots_host host = {
+        .prepare = slot_prepare, .release = slot_release, .ended = session_process_ended, .log = slot_log,
+    };
+    char unix_dir[1200];
+    bundle_path(unix_dir, sizeof unix_dir, UNIXDIR_REL);
+    if (wi_slots_init(unix_dir, wi_wine_slot_count(), &host)) { set_error("slots: %s", wi_slots_error()); return -1; }
+    g_server = dlopen(server_path, RTLD_NOW | RTLD_LOCAL);
+    if (!g_server) { set_error("dlopen server: %s", dlerror()); return -1; }
+    wineserver_thread_start_fn start = (wineserver_thread_start_fn)dlsym(g_server, "wineserver_thread_start");
+    wineserver_inproc_mach_port_fn port = (wineserver_inproc_mach_port_fn)dlsym(g_server, "wineserver_inproc_mach_port");
+    if (!start || !port) { set_error("server library lacks the wineserver_* API"); return -1; }
+    struct wineserver_inproc_options so = {
+        .size = sizeof so, .nls_dir = nls_dir, .debug_level = o->server_debug,
+        .idle_timeout = 0, .on_exit = server_exited, .context = NULL,
+    };
+    int client_fd = -1;
+    if (start(&client_fd, prefix_dir, &so) != 0) {
+        set_error("wineserver_thread_start failed: %s", strerror(errno));
+        return -1;
+    }
+    wi_slots_set_server_port(port());
+    wi_wine_log("wineserver: running in-process, client fd %d, port %u (passed as arguments)", client_fd, port());
+    log_memory("before the program");
+
+    char **args = calloc((size_t)argc + 3, sizeof *args);
+    if (!args) { set_error("out of memory"); return -1; }
+    args[0] = (char *)"wine";
+    args[1] = (char *)exe;
+    for (int i = 0; i < argc; i++) args[2 + i] = (char *)argv[i];
+    pthread_mutex_lock(&g_session_lock);
+    memset(&g_session, 0, sizeof g_session);
+    g_session_open = g_session_clean = true;
+    g_session_serial++;
+    pthread_mutex_unlock(&g_session_lock);
+    g_launched = true;
+    int rc = wi_slots_start(client_fd, args);       // copies the arguments
+    free(args);
+    if (rc) {
+        pthread_mutex_lock(&g_session_lock);
+        g_session_open = false;
+        pthread_mutex_unlock(&g_session_lock);
+        close(client_fd);
+        set_error("slots: %s", wi_slots_error());
+        return -1;
+    }
+    return 0;
+}
+
 int wi_wine_launch_ex(const wi_wine_options *o, const char *prefix_dir,
                       const char *exe_windows_path, int argc, const char *const *argv) {
-    if (g_launched) { set_error("Wine was already launched in this process (one run per launch)"); return -1; }
+    if (g_launched || (g_launch_started && !g_can_launch_again)) {
+        set_error("Wine was already launched in this process (one run per launch)");
+        return -1;
+    }
+    g_can_launch_again = false;
+    g_slot_mode = wi_wine_slot_count() > 1;
+    if (g_slot_mode) wi_wine_begin_session();
     gettimeofday(&g_t0, NULL);
     if (open_log(o->log_path)) return -1;
-    atexit(at_exit);
+    static bool at_exit_set;
+    if (!at_exit_set) { at_exit_set = true; atexit(at_exit); }
     wi_wine_log("launch: prefix %s, program %s (+%d args), log %s", prefix_dir, exe_windows_path,
                 argc, g_log_path);
 
@@ -745,20 +1005,24 @@ int wi_wine_launch_ex(const wi_wine_options *o, const char *prefix_dir,
     g_launch_started = true;
     if (setup_jit(o)) return -1;
 
-    // 2. ntdll.so (signed dylib in the bundle). Only dlopen here; __wine_main runs later.
-    void *ntdll = dlopen(ntdll_path, RTLD_NOW | RTLD_LOCAL);
-    if (!ntdll) { set_error("dlopen ntdll.so: %s", dlerror()); return -1; }
-    g_wine_main = (wine_main_fn)dlsym(ntdll, "__wine_main");
-    if (!g_wine_main) { set_error("ntdll.so has no __wine_main"); return -1; }
-    wi_wine_log("ntdll.so loaded from %s", ntdll_path);
-    if (setup_host_hooks(ntdll)) return -1;
+    // With slots, 2 and 2b are done for each process by slot_prepare().
+    if (g_slot_mode) wi_wine_log("slots: %d copies of the unix libraries", wi_wine_slot_count());
+    else {
+        // 2. ntdll.so (signed dylib in the bundle). Only dlopen here; __wine_main runs later.
+        void *ntdll = dlopen(ntdll_path, RTLD_NOW | RTLD_LOCAL);
+        if (!ntdll) { set_error("dlopen ntdll.so: %s", dlerror()); return -1; }
+        g_wine_main = (wine_main_fn)dlsym(ntdll, "__wine_main");
+        if (!g_wine_main) { set_error("ntdll.so has no __wine_main"); return -1; }
+        wi_wine_log("ntdll.so loaded from %s", ntdll_path);
+        if (setup_host_hooks(ntdll)) return -1;
 
-    // 2b. Display driver host (wineuikit.so links win32u.so and ntdll.so; both resolve next
-    // to it). Only when a UI configured a desktop; otherwise Wine uses its null driver.
-    {
-        char unix_dir[1200];
-        bundle_path(unix_dir, sizeof unix_dir, UNIXDIR_REL);
-        if (wi_display_install(unix_dir) < 0) { set_error("display driver: %s", wi_display_error()); return -1; }
+        // 2b. Display driver host (wineuikit.so links win32u.so and ntdll.so; both resolve next
+        // to it). Only when a UI configured a desktop; otherwise Wine uses its null driver.
+        {
+            char unix_dir[1200];
+            bundle_path(unix_dir, sizeof unix_dir, UNIXDIR_REL);
+            if (wi_display_install(unix_dir) < 0) { set_error("display driver: %s", wi_display_error()); return -1; }
+        }
     }
 
     // 3. Environment (before the server: it reads WINEPREFIX only through prefix_dir).
@@ -777,6 +1041,8 @@ int wi_wine_launch_ex(const wi_wine_options *o, const char *prefix_dir,
 
     // 4. From here on, Wine and the server write to fds 1/2: capture them into the log.
     if (o->capture_stdio) capture_stdio();
+
+    if (g_slot_mode) return launch_in_slot(o, prefix_dir, exe_windows_path, argc, argv, server_path, nls_dir);
 
     // 5. In-process wineserver.
     void *srv = dlopen(server_path, RTLD_NOW | RTLD_LOCAL);

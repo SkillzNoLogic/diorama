@@ -1,0 +1,1023 @@
+From 4c9a451fdd801499fa595243da389347cf0501ae Mon Sep 17 00:00:00 2001
+From: winios <winios@localhost>
+Date: Tue, 22 Dec 2026 13:08:31 +1100
+Subject: [PATCH 09/11] winecoreaudio.drv, wineuikit.drv: Release everything at
+ MP teardown so that the libraries unload.
+
+The audio driver's Objective-C file becomes C on the Objective-C runtime: dyld never unloads a
+library with Objective-C metadata.
+---
+ dlls/ntdll/unix/env.c               |   2 +
+ dlls/ntdll/unix/server.c            |   7 +-
+ dlls/winecoreaudio.drv/Makefile.in  |   2 +-
+ dlls/winecoreaudio.drv/ios_audio.c  |  37 ++-
+ dlls/winecoreaudio.drv/ios_audio.h  |   4 +-
+ dlls/winecoreaudio.drv/ios_output.c | 460 ++++++++++++++++++++++++++++
+ dlls/winecoreaudio.drv/ios_output.m | 356 ---------------------
+ dlls/wineuikit.drv/window.c         |  15 +
+ 8 files changed, 515 insertions(+), 368 deletions(-)
+ create mode 100644 dlls/winecoreaudio.drv/ios_output.c
+ delete mode 100644 dlls/winecoreaudio.drv/ios_output.m
+
+diff --git a/dlls/ntdll/unix/env.c b/dlls/ntdll/unix/env.c
+index e3ce5dc..bc56d7b 100644
+--- a/dlls/ntdll/unix/env.c
++++ b/dlls/ntdll/unix/env.c
+@@ -1566,6 +1566,7 @@ static WCHAR *build_command_line( WCHAR **wargv )
+ }
+ 
+ 
++#if !defined(__WINIOS__) || !TARGET_OS_IPHONE
+ /***********************************************************************
+  *           run_wineboot
+  */
+@@ -1641,6 +1642,7 @@ wait:
+         ERR( "boot event wait timed out\n" );
+     while (count) NtClose( handles[--count] );
+ }
++#endif
+ 
+ 
+ static inline void copy_unicode_string( WCHAR **src, WCHAR **dst, UNICODE_STRING *str, UINT len )
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 8b89742..ad8d099 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1784,11 +1784,12 @@ void process_exit_wrapper( int status )
+     close( fd_socket );
+     if (is_mp_process())
+     {
++        /* Several Windows processes share this unix process: the host learns about the end of
++         * this one, and only the calling thread ends. */
++        void (*hook)( int ) = dlsym( RTLD_DEFAULT, "winios_mp_process_exit" );
++
+         fd_socket = -1;
+         process_ended = TRUE;
+-        /* MP prototype: several Windows processes share this unix process. The host
+-         * decides whether this was the last one; if not, only this thread ends. */
+-        void (*hook)( int ) = dlsym( RTLD_DEFAULT, "winios_mp_process_exit" );
+         if (hook)
+         {
+             hook( status );
+diff --git a/dlls/winecoreaudio.drv/Makefile.in b/dlls/winecoreaudio.drv/Makefile.in
+index 8eb51de..5bc4de7 100644
+--- a/dlls/winecoreaudio.drv/Makefile.in
++++ b/dlls/winecoreaudio.drv/Makefile.in
+@@ -6,4 +6,4 @@ SOURCES = \
+ 	coremidi.c \
+ 	ios_audio.c \
+ 	ios_mixer.c \
+-	ios_output.m
++	ios_output.c
+diff --git a/dlls/winecoreaudio.drv/ios_audio.c b/dlls/winecoreaudio.drv/ios_audio.c
+index addac7d..84a1017 100644
+--- a/dlls/winecoreaudio.drv/ios_audio.c
++++ b/dlls/winecoreaudio.drv/ios_audio.c
+@@ -134,7 +134,7 @@ static _Atomic unsigned int last_io_frames;
+ static pthread_mutex_t mgr_mutex = PTHREAD_MUTEX_INITIALIZER;
+ static pthread_cond_t mgr_cond = PTHREAD_COND_INITIALIZER;
+ static pthread_t mgr_thread;
+-static BOOL mgr_started;
++static BOOL mgr_started, mgr_quit;
+ static BOOL output_running, output_opened, interrupted, in_background, reset_pending, restart_now;
+ static uint64_t interrupted_at;   /* an interruption whose end never came is ignored after 5 s */
+ static uint64_t gap_ns_total;           /* time streams were clocked without output */
+@@ -438,6 +438,11 @@ static void *manager_main(void *arg)
+         pthread_cond_timedwait(&mgr_cond, &mgr_mutex, &ts);
+         reset = reset_pending; reset_pending = FALSE;
+         kick = restart_now; restart_now = FALSE;
++        if (mgr_quit)
++        {
++            pthread_mutex_unlock(&mgr_mutex);
++            break;
++        }
+         now = now_ns();
+         intr = interrupted && now - interrupted_at < 5000000000ull;
+         pthread_mutex_unlock(&mgr_mutex);
+@@ -556,16 +561,13 @@ static void *manager_main(void *arg)
+ 
+ static void start_manager(void)
+ {
+-    pthread_attr_t attr;
++    int err;
+ 
+     pthread_mutex_lock(&mgr_mutex);
+     if (!mgr_started)
+     {
+-        pthread_attr_init(&attr);
+-        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+-        if (!pthread_create(&mgr_thread, &attr, manager_main, NULL)) mgr_started = TRUE;
+-        else audio_log("cannot create the manager thread: %s", strerror(errno));
+-        pthread_attr_destroy(&attr);
++        if (!(err = pthread_create(&mgr_thread, NULL, manager_main, NULL))) mgr_started = TRUE;
++        else audio_log("cannot create the manager thread: %s", strerror(err));
+     }
+     pthread_mutex_unlock(&mgr_mutex);
+ }
+@@ -641,6 +643,27 @@ static void at_exit(void)
+     if (next_stream_id > 1) report_summary("exit");
+ }
+ 
++/* Several Windows processes in the app, each in its own copy of this library: called by ntdll's
++ * __wine_mp_teardown when this process has ended and its threads are gone, before the library is
++ * unloaded. End everything that would still run code from it. Host thread, no Wine calls. */
++__attribute__((visibility("default"))) void __wine_unix_lib_mp_teardown(void)
++{
++    if (mgr_started)
++    {
++        pthread_mutex_lock(&mgr_mutex);
++        mgr_quit = TRUE;
++        pthread_cond_signal(&mgr_cond);
++        pthread_mutex_unlock(&mgr_mutex);
++        pthread_join(mgr_thread, NULL);
++        mgr_started = FALSE;
++    }
++    if (output_running) output_stop();
++    if (output_opened) output_close();
++    output_running = output_opened = FALSE;
++    output_unregister();
++    at_exit();
++}
++
+ /* ---- unix calls ---------------------------------------------------------------------- */
+ 
+ static NTSTATUS unix_not_implemented(void *args)
+diff --git a/dlls/winecoreaudio.drv/ios_audio.h b/dlls/winecoreaudio.drv/ios_audio.h
+index e1fe189..3f48570 100644
+--- a/dlls/winecoreaudio.drv/ios_audio.h
++++ b/dlls/winecoreaudio.drv/ios_audio.h
+@@ -35,7 +35,7 @@
+ 
+ #ifdef WINIOS_AUDIO
+ 
+-/* ---- provided by ios_output.m ---- */
++/* ---- provided by ios_output.c ---- */
+ 
+ /* Configure the session (category, rate, IO buffer; not activated) and create the output
+  * unit with its render callback. Idempotent. 0 on success. */
+@@ -46,6 +46,8 @@ int output_start(void);
+ void output_stop(void);
+ /* Dispose of the unit (media services were reset); output_open() makes a new one. */
+ void output_close(void);
++/* Before the library is unloaded: no notification handler of ours runs afterwards. */
++void output_unregister(void);
+ /* Expected frames per render callback at the mix rate, and the hardware output latency. */
+ unsigned int output_io_frames(void);
+ double output_latency_seconds(void);
+diff --git a/dlls/winecoreaudio.drv/ios_output.c b/dlls/winecoreaudio.drv/ios_output.c
+new file mode 100644
+index 0000000..c80a39d
+--- /dev/null
++++ b/dlls/winecoreaudio.drv/ios_output.c
+@@ -0,0 +1,460 @@
++/*
++ * WiniOS audio: the output unit and the audio session.
++ *
++ * iOS: AVAudioSession (category, preferred rate and IO buffer, activation, interruption,
++ * route change, media services reset, app background/foreground) and the RemoteIO unit.
++ * macOS (tests/audio/run.sh only): the default output unit, no session. Everything else is the
++ * same, so the host test runs the code path of the phone except for the session.
++ *
++ * The unit's client format is the mix format (48 kHz float stereo): when the hardware runs at
++ * another rate (Bluetooth hands-free, some headphones) the unit converts, and the Windows
++ * program's mix format never changes.
++ *
++ * This is plain C that talks to the Objective-C runtime, not Objective-C: dyld never unloads
++ * a library with Objective-C metadata, and with several Windows processes in the app (each in
++ * its own copy of the unix libraries) this library must go away when its process has ended.
++ *
++ * Copyright 2026 WiniOS
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++#if 0
++#pragma makedep unix
++#endif
++
++#include "ios_audio.h"
++
++#ifdef WINIOS_AUDIO
++
++#include <stdio.h>
++#include <string.h>
++#include <stdatomic.h>
++#include <unistd.h>
++#include <objc/runtime.h>
++#include <objc/message.h>
++#include <CoreFoundation/CoreFoundation.h>
++#include <AudioToolbox/AudioToolbox.h>
++
++#include "ios_mixer.h"
++
++static AudioComponentInstance unit;
++static BOOL unit_initialized;
++
++static OSStatus render_cb(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts,
++                          UInt32 bus, UInt32 frames, AudioBufferList *data)
++{
++    UInt32 i;
++
++    if (data->mNumberBuffers != 1 || data->mBuffers[0].mDataByteSize < frames * MIX_CHANNELS * sizeof(float))
++    {
++        /* not the format we set: never happens, but don't write past the buffers */
++        for (i = 0; i < data->mNumberBuffers; i++)
++            memset(data->mBuffers[i].mData, 0, data->mBuffers[i].mDataByteSize);
++        *flags |= kAudioUnitRenderAction_OutputIsSilence;
++        return noErr;
++    }
++    audio_render(data->mBuffers[0].mData, frames);
++    if (audio_settings.mute) *flags |= kAudioUnitRenderAction_OutputIsSilence;
++    return noErr;
++}
++
++/* ---- the Objective-C runtime from C ---- */
++
++extern void *objc_autoreleasePoolPush(void);
++extern void objc_autoreleasePoolPop(void *pool);
++
++/* @autoreleasepool until the end of the block, also when it is left with return */
++static void pop_pool(void **pool) { objc_autoreleasePoolPop(*pool); }
++#define AUTORELEASE_POOL void *pool __attribute__((cleanup(pop_pool), unused)) = objc_autoreleasePoolPush()
++
++#if TARGET_OS_IPHONE
++
++extern id objc_retain(id obj);
++extern void objc_release(id obj);
++
++/* AVFAudio/Foundation constants: NSString *, toll-free bridged. (AVFAudio has no C headers.) */
++extern const CFStringRef AVAudioSessionCategoryPlayback, AVAudioSessionCategoryAmbient,
++    AVAudioSessionCategorySoloAmbient, AVAudioSessionModeDefault,
++    AVAudioSessionDidBecomeInactiveNotification, AVAudioSessionDeactivationContextKey,
++    AVAudioSessionResumptionRecommendationNotification, AVAudioSessionResumptionContextKey,
++    AVAudioSessionInterruptionNotification, AVAudioSessionInterruptionTypeKey,
++    AVAudioSessionInterruptionOptionKey, AVAudioSessionRouteChangeNotification,
++    AVAudioSessionRouteChangeReasonKey, AVAudioSessionMediaServicesWereResetNotification;
++
++/* values from AVAudioSessionTypes.h */
++enum
++{
++    OPTION_MIX_WITH_OTHERS = 1,             /* AVAudioSessionCategoryOptionMixWithOthers */
++    SET_ACTIVE_NOTIFY_OTHERS = 1,           /* AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation */
++    DEACTIVATION_SOURCE_APP = 1,            /* AVAudioSessionDeactivationSourceApp */
++    RESUMPTION_SHOULD_RESUME = 1,           /* AVAudioSessionResumptionRecommendationShouldResume */
++    INTERRUPTION_BEGAN = 1,                 /* AVAudioSessionInterruptionTypeBegan */
++    INTERRUPTION_SHOULD_RESUME = 1,         /* AVAudioSessionInterruptionOptionShouldResume */
++};
++
++static id call_id( id obj, const char *sel )
++{
++    return ((id (*)(id, SEL))objc_msgSend)( obj, sel_registerName( sel ));
++}
++static id call_id_id( id obj, const char *sel, const void *arg )
++{
++    return ((id (*)(id, SEL, const void *))objc_msgSend)( obj, sel_registerName( sel ), arg );
++}
++static double call_double( id obj, const char *sel )
++{
++    return obj ? ((double (*)(id, SEL))objc_msgSend)( obj, sel_registerName( sel )) : 0.0;
++}
++static long call_long( id obj, const char *sel )
++{
++    return obj ? ((long (*)(id, SEL))objc_msgSend)( obj, sel_registerName( sel )) : 0;
++}
++static BOOL call_bool_double_err( id obj, const char *sel, double arg, id *err )
++{
++    return !!((signed char (*)(id, SEL, double, id *))objc_msgSend)( obj, sel_registerName( sel ), arg, err );
++}
++static const char *utf8( id str )
++{
++    const char *ret = str ? ((const char *(*)(id, SEL))objc_msgSend)( str, sel_registerName( "UTF8String" )) : NULL;
++    return ret ? ret : "(null)";
++}
++static id audio_session(void)
++{
++    return call_id( (id)objc_getClass( "AVAudioSession" ), "sharedInstance" );
++}
++static id user_info( id notification, CFStringRef key )
++{
++    return call_id_id( call_id( notification, "userInfo" ), "objectForKey:", key );
++}
++
++static const char *category_name(void)
++{
++    switch (audio_settings.category)
++    {
++    case 1: return "ambient";
++    case 2: return "solo ambient";
++    }
++    return "playback";
++}
++
++static void log_error(const char *what, id err)
++{
++    audio_log("%s failed: %s", what, err ? utf8(call_id(err, "description")) : "(no error)");
++}
++
++static void configure_session(void)
++{
++    id s = audio_session(), err = NULL;
++    CFStringRef cat = AVAudioSessionCategoryPlayback;
++    unsigned long opts = 0;
++
++    if (audio_settings.category == 1) cat = AVAudioSessionCategoryAmbient;
++    else if (audio_settings.category == 2) cat = AVAudioSessionCategorySoloAmbient;
++    if (audio_settings.mix_with_others && audio_settings.category == 0) opts |= OPTION_MIX_WITH_OTHERS;
++
++    if (!((signed char (*)(id, SEL, CFStringRef, CFStringRef, unsigned long, id *))objc_msgSend)(
++            s, sel_registerName("setCategory:mode:options:error:"), cat, AVAudioSessionModeDefault, opts, &err))
++        log_error("setCategory", err);
++    err = NULL;
++    if (!call_bool_double_err(s, "setPreferredSampleRate:error:", audio_settings.hw_rate, &err))
++        log_error("setPreferredSampleRate", err);
++    err = NULL;
++    if (!call_bool_double_err(s, "setPreferredIOBufferDuration:error:",
++                              (double)audio_settings.io_frames / MIX_RATE, &err))
++        log_error("setPreferredIOBufferDuration", err);
++}
++
++static const char *route_reason(unsigned long r)
++{
++    switch (r)   /* AVAudioSessionRouteChangeReason */
++    {
++    case 1: return "new device";
++    case 2: return "device gone";
++    case 3: return "category change";
++    case 4: return "override";
++    case 6: return "wake from sleep";
++    case 7: return "no route for category";
++    case 8: return "configuration change";
++    }
++    return "unknown";
++}
++
++#define MAX_OBSERVERS 8
++static id observers[MAX_OBSERVERS];
++static unsigned int observer_count;
++static _Atomic int handlers_running;
++
++static void observe(CFStringRef name, void (^handler)(id notification))
++{
++    id nc = call_id((id)objc_getClass("NSNotificationCenter"), "defaultCenter"), token;
++    void (^block)(id) = ^(id n)
++    {
++        atomic_fetch_add(&handlers_running, 1);
++        {
++            AUTORELEASE_POOL;
++            handler(n);
++        }
++        atomic_fetch_sub(&handlers_running, 1);
++    };
++
++    if (observer_count == MAX_OBSERVERS) return;
++    token = ((id (*)(id, SEL, CFStringRef, id, id, void (^)(id)))objc_msgSend)(
++        nc, sel_registerName("addObserverForName:object:queue:usingBlock:"), name, NULL, NULL, block);
++    observers[observer_count++] = objc_retain(token);
++}
++
++static void register_observers(void)
++{
++    if (observer_count) return;
++
++    /* iOS 27: deactivation by the system (call, Siri, another app) and the resumption hint */
++    observe(AVAudioSessionDidBecomeInactiveNotification, ^(id n) {
++        id ctx = user_info(n, AVAudioSessionDeactivationContextKey);
++        if (ctx && call_long(ctx, "source") == DEACTIVATION_SOURCE_APP) return;   /* our own setActive:NO */
++        audio_event(AUDIO_EVENT_INTERRUPTED, "session deactivated by the system");
++    });
++    observe(AVAudioSessionResumptionRecommendationNotification, ^(id n) {
++        id ctx = user_info(n, AVAudioSessionResumptionContextKey);
++        audio_event(AUDIO_EVENT_RESUMED, ctx && call_long(ctx, "recommendation") == RESUMPTION_SHOULD_RESUME
++                    ? "should resume" : "resuming anyway");
++    });
++    /* the older interruption notification (deprecated in iOS 27, still posted): duplicates are
++     * ignored by audio_event() */
++    observe(AVAudioSessionInterruptionNotification, ^(id n) {
++        if (call_long(user_info(n, AVAudioSessionInterruptionTypeKey), "unsignedIntegerValue") == INTERRUPTION_BEGAN)
++        {
++            /* "began" delivered on return from suspension describes the past: restart */
++            id reason = user_info(n, CFSTR("AVAudioSessionInterruptionReasonKey"));
++            id was_suspended = user_info(n, CFSTR("AVAudioSessionInterruptionWasSuspendedKey"));
++            if ((reason && call_long(reason, "unsignedIntegerValue") == 1) ||
++                (was_suspended && call_long(was_suspended, "integerValue")))
++                audio_event(AUDIO_EVENT_FOREGROUND, "interruption of a suspended app");
++            else
++                audio_event(AUDIO_EVENT_INTERRUPTED, reason ? utf8(call_id(reason, "stringValue")) : NULL);
++        }
++        else
++        {
++            unsigned long opts = call_long(user_info(n, AVAudioSessionInterruptionOptionKey), "unsignedIntegerValue");
++            audio_event(AUDIO_EVENT_RESUMED, (opts & INTERRUPTION_SHOULD_RESUME) ? "should resume" : "resuming anyway");
++        }
++    });
++    observe(AVAudioSessionRouteChangeNotification, ^(id n) {
++        char desc[512], line[640];
++        unsigned long reason = call_long(user_info(n, AVAudioSessionRouteChangeReasonKey), "unsignedIntegerValue");
++        output_describe(desc, sizeof(desc));
++        snprintf(line, sizeof(line), "%s; now %s", route_reason(reason), desc);
++        audio_event(AUDIO_EVENT_ROUTE_CHANGED, line);
++    });
++    observe(AVAudioSessionMediaServicesWereResetNotification, ^(id n) { audio_event(AUDIO_EVENT_RESET, NULL); });
++    /* UIKit's notification names, by value: the driver doesn't link UIKit */
++    observe(CFSTR("UIApplicationDidEnterBackgroundNotification"), ^(id n) { audio_event(AUDIO_EVENT_BACKGROUND, NULL); });
++    observe(CFSTR("UIApplicationWillEnterForegroundNotification"), ^(id n) { audio_event(AUDIO_EVENT_FOREGROUND, NULL); });
++}
++
++#endif /* TARGET_OS_IPHONE */
++
++int output_open(void)
++{
++    AudioComponentDescription desc = { 0 };
++    AudioStreamBasicDescription fmt = { 0 };
++    AURenderCallbackStruct cb = { 0 };
++    AudioComponent comp;
++    UInt32 max_frames = 4096;
++    OSStatus sc;
++
++    if (unit) return 0;
++    {
++        AUTORELEASE_POOL;
++#if TARGET_OS_IPHONE
++        configure_session();
++        register_observers();
++#endif
++        desc.componentType = kAudioUnitType_Output;
++#if TARGET_OS_IPHONE
++        desc.componentSubType = kAudioUnitSubType_RemoteIO;
++#else
++        desc.componentSubType = kAudioUnitSubType_DefaultOutput;
++#endif
++        desc.componentManufacturer = kAudioUnitManufacturer_Apple;
++        if (!(comp = AudioComponentFindNext(NULL, &desc)))
++        {
++            audio_log("no output audio unit");
++            return -1;
++        }
++        if ((sc = AudioComponentInstanceNew(comp, &unit)))
++        {
++            audio_log("AudioComponentInstanceNew failed: %d", (int)sc);
++            unit = NULL;
++            return sc;
++        }
++
++        fmt.mSampleRate = MIX_RATE;
++        fmt.mFormatID = kAudioFormatLinearPCM;
++        fmt.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
++        fmt.mBytesPerPacket = MIX_CHANNELS * sizeof(float);
++        fmt.mFramesPerPacket = 1;
++        fmt.mBytesPerFrame = MIX_CHANNELS * sizeof(float);
++        fmt.mChannelsPerFrame = MIX_CHANNELS;
++        fmt.mBitsPerChannel = 32;
++        if ((sc = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0,
++                                       &fmt, sizeof(fmt))))
++            audio_log("setting the stream format failed: %d", (int)sc);
++        else if ((sc = AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice,
++                                            kAudioUnitScope_Global, 0, &max_frames, sizeof(max_frames))))
++            audio_log("setting the maximum frames per slice failed: %d", (int)sc);
++        if (!sc)
++        {
++            cb.inputProc = render_cb;
++            if ((sc = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input,
++                                           0, &cb, sizeof(cb))))
++                audio_log("setting the render callback failed: %d", (int)sc);
++        }
++        if (!sc && (sc = AudioUnitInitialize(unit)))
++            audio_log("AudioUnitInitialize failed: %d", (int)sc);
++        if (sc)
++        {
++            AudioComponentInstanceDispose(unit);
++            unit = NULL;
++            return sc;
++        }
++        unit_initialized = YES;
++    }
++    return 0;
++}
++
++int output_start(void)
++{
++    OSStatus sc;
++
++    if (!unit) return -1;
++    {
++        AUTORELEASE_POOL;
++#if TARGET_OS_IPHONE
++        id err = NULL;
++        if (!((signed char (*)(id, SEL, signed char, id *))objc_msgSend)(
++                audio_session(), sel_registerName("setActive:error:"), 1, &err))
++        {
++            log_error("activating the audio session", err);
++            return call_long(err, "code") ? (int)call_long(err, "code") : -2;
++        }
++#endif
++        if ((sc = AudioOutputUnitStart(unit)))
++        {
++            audio_log("AudioOutputUnitStart failed: %d", (int)sc);
++            return sc;
++        }
++    }
++    return 0;
++}
++
++void output_stop(void)
++{
++    if (!unit) return;
++    {
++        AUTORELEASE_POOL;
++        AudioOutputUnitStop(unit);
++#if TARGET_OS_IPHONE
++        /* let the music app the user was listening to continue */
++        ((signed char (*)(id, SEL, signed char, unsigned long, id *))objc_msgSend)(
++            audio_session(), sel_registerName("setActive:withOptions:error:"), 0, SET_ACTIVE_NOTIFY_OTHERS, NULL);
++#endif
++    }
++}
++
++void output_close(void)
++{
++    if (!unit) return;
++    AudioOutputUnitStop(unit);
++    if (unit_initialized) AudioUnitUninitialize(unit);
++    AudioComponentInstanceDispose(unit);
++    unit = NULL;
++    unit_initialized = NO;
++}
++
++void output_unregister(void)
++{
++#if TARGET_OS_IPHONE
++    AUTORELEASE_POOL;
++    id nc = call_id((id)objc_getClass("NSNotificationCenter"), "defaultCenter");
++    unsigned int i;
++
++    for (i = 0; i < observer_count; i++)
++    {
++        call_id_id(nc, "removeObserver:", observers[i]);
++        objc_release(observers[i]);
++    }
++    observer_count = 0;
++    /* a handler may still run on another thread */
++    for (i = 0; i < 2000 && atomic_load(&handlers_running); i++) usleep(1000);
++    usleep(20000);  /* ... or be just before or after its counter */
++#endif
++}
++
++unsigned int output_io_frames(void)
++{
++#if TARGET_OS_IPHONE
++    {
++        AUTORELEASE_POOL;
++        double d = call_double(audio_session(), "IOBufferDuration");
++        if (d > 0) return (unsigned int)(d * MIX_RATE + 0.5);
++    }
++#endif
++    return audio_settings.io_frames;
++}
++
++double output_latency_seconds(void)
++{
++#if TARGET_OS_IPHONE
++    {
++        AUTORELEASE_POOL;
++        return call_double(audio_session(), "outputLatency");
++    }
++#else
++    return 0.0;
++#endif
++}
++
++void output_describe(char *buf, size_t size)
++{
++#if TARGET_OS_IPHONE
++    {
++        AUTORELEASE_POOL;
++        id s = audio_session(), outputs = call_id(call_id(s, "currentRoute"), "outputs");
++        long i, count = call_long(outputs, "count");
++        double rate = call_double(s, "sampleRate"), duration = call_double(s, "IOBufferDuration");
++        char ports[256] = "";
++        size_t len = 0;
++
++        for (i = 0; i < count && len < sizeof(ports); i++)
++        {
++            id port = ((id (*)(id, SEL, unsigned long))objc_msgSend)(outputs, sel_registerName("objectAtIndex:"), i);
++            len += snprintf(ports + len, sizeof(ports) - len, "%s%s (%s)", i ? ", " : "",
++                            utf8(call_id(port, "portName")), utf8(call_id(port, "portType")));
++        }
++        snprintf(buf, size, "route %s, hardware %.0f Hz, io buffer %.0f frames (%.1f ms), output latency %.1f ms, "
++                 "category %s%s",
++                 count ? ports : "none", rate, duration * rate, duration * 1000.0,
++                 call_double(s, "outputLatency") * 1000.0, category_name(),
++                 audio_settings.mix_with_others ? " (mixes with others)" : "");
++    }
++#else
++    AudioStreamBasicDescription hw = { 0 };
++    UInt32 len = sizeof(hw);
++    if (unit) AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &hw, &len);
++    snprintf(buf, size, "macOS default output unit, hardware %.0f Hz (host test)", hw.mSampleRate);
++#endif
++}
++
++#endif /* WINIOS_AUDIO */
+diff --git a/dlls/winecoreaudio.drv/ios_output.m b/dlls/winecoreaudio.drv/ios_output.m
+deleted file mode 100644
+index d9e622d..0000000
+--- a/dlls/winecoreaudio.drv/ios_output.m
++++ /dev/null
+@@ -1,356 +0,0 @@
+-/*
+- * WiniOS audio: the output unit and the audio session.
+- *
+- * iOS: AVAudioSession (category, preferred rate and IO buffer, activation, interruption,
+- * route change, media services reset, app background/foreground) and the RemoteIO unit.
+- * macOS (tests/audio/run.sh only): the default output unit, no session. Everything else is the
+- * same, so the host test runs the code path of the phone except for the session.
+- *
+- * The unit's client format is the mix format (48 kHz float stereo): when the hardware runs at
+- * another rate (Bluetooth hands-free, some headphones) the unit converts, and the Windows
+- * program's mix format never changes.
+- *
+- * Copyright 2026 WiniOS
+- *
+- * This library is free software; you can redistribute it and/or
+- * modify it under the terms of the GNU Lesser General Public
+- * License as published by the Free Software Foundation; either
+- * version 2.1 of the License, or (at your option) any later version.
+- *
+- * This library is distributed in the hope that it will be useful,
+- * but WITHOUT ANY WARRANTY; without even the implied warranty of
+- * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
+- * Lesser General Public License for more details.
+- *
+- * You should have received a copy of the GNU Lesser General Public
+- * License along with this library; if not, write to the Free Software
+- * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
+- */
+-
+-#include "ios_audio.h"
+-
+-#ifdef WINIOS_AUDIO
+-
+-#include <stdio.h>
+-#include <string.h>
+-#import <Foundation/Foundation.h>
+-#import <AudioToolbox/AudioToolbox.h>
+-#if TARGET_OS_IPHONE
+-#import <AVFAudio/AVFAudio.h>
+-#endif
+-
+-#include "ios_mixer.h"
+-
+-static AudioComponentInstance unit;
+-static BOOL unit_initialized;
+-
+-static OSStatus render_cb(void *ref, AudioUnitRenderActionFlags *flags, const AudioTimeStamp *ts,
+-                          UInt32 bus, UInt32 frames, AudioBufferList *data)
+-{
+-    UInt32 i;
+-
+-    if (data->mNumberBuffers != 1 || data->mBuffers[0].mDataByteSize < frames * MIX_CHANNELS * sizeof(float))
+-    {
+-        /* not the format we set: never happens, but don't write past the buffers */
+-        for (i = 0; i < data->mNumberBuffers; i++)
+-            memset(data->mBuffers[i].mData, 0, data->mBuffers[i].mDataByteSize);
+-        *flags |= kAudioUnitRenderAction_OutputIsSilence;
+-        return noErr;
+-    }
+-    audio_render(data->mBuffers[0].mData, frames);
+-    if (audio_settings.mute) *flags |= kAudioUnitRenderAction_OutputIsSilence;
+-    return noErr;
+-}
+-
+-#if TARGET_OS_IPHONE
+-
+-static const char *category_name(void)
+-{
+-    switch (audio_settings.category)
+-    {
+-    case 1: return "ambient";
+-    case 2: return "solo ambient";
+-    }
+-    return "playback";
+-}
+-
+-static void log_error(const char *what, NSError *err)
+-{
+-    audio_log("%s failed: %s", what, err ? [[err description] UTF8String] : "(no error)");
+-}
+-
+-static void configure_session(void)
+-{
+-    AVAudioSession *s = [AVAudioSession sharedInstance];
+-    AVAudioSessionCategory cat = AVAudioSessionCategoryPlayback;
+-    AVAudioSessionCategoryOptions opts = 0;
+-    NSError *err = nil;
+-
+-    if (audio_settings.category == 1) cat = AVAudioSessionCategoryAmbient;
+-    else if (audio_settings.category == 2) cat = AVAudioSessionCategorySoloAmbient;
+-    if (audio_settings.mix_with_others && audio_settings.category == 0)
+-        opts |= AVAudioSessionCategoryOptionMixWithOthers;
+-
+-    if (![s setCategory:cat mode:AVAudioSessionModeDefault options:opts error:&err])
+-        log_error("setCategory", err);
+-    err = nil;
+-    if (![s setPreferredSampleRate:audio_settings.hw_rate error:&err])
+-        log_error("setPreferredSampleRate", err);
+-    err = nil;
+-    if (![s setPreferredIOBufferDuration:(double)audio_settings.io_frames / MIX_RATE error:&err])
+-        log_error("setPreferredIOBufferDuration", err);
+-}
+-
+-static const char *route_reason(NSUInteger r)
+-{
+-    switch (r)
+-    {
+-    case AVAudioSessionRouteChangeReasonNewDeviceAvailable: return "new device";
+-    case AVAudioSessionRouteChangeReasonOldDeviceUnavailable: return "device gone";
+-    case AVAudioSessionRouteChangeReasonCategoryChange: return "category change";
+-    case AVAudioSessionRouteChangeReasonOverride: return "override";
+-    case AVAudioSessionRouteChangeReasonWakeFromSleep: return "wake from sleep";
+-    case AVAudioSessionRouteChangeReasonNoSuitableRouteForCategory: return "no route for category";
+-    case AVAudioSessionRouteChangeReasonRouteConfigurationChange: return "configuration change";
+-    }
+-    return "unknown";
+-}
+-
+-static void register_observers(void)
+-{
+-    static BOOL done;
+-    NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
+-
+-    if (done) return;
+-    done = YES;
+-
+-    /* iOS 27: deactivation by the system (call, Siri, another app) and the resumption hint */
+-    [nc addObserverForName:AVAudioSessionDidBecomeInactiveNotification object:nil queue:nil
+-                usingBlock:^(NSNotification *n) {
+-        AVAudioSessionDeactivationContext *ctx = n.userInfo[AVAudioSessionDeactivationContextKey];
+-        if (ctx && ctx.source == AVAudioSessionDeactivationSourceApp) return;   /* our own setActive:NO */
+-        audio_event(AUDIO_EVENT_INTERRUPTED, "session deactivated by the system");
+-    }];
+-    [nc addObserverForName:AVAudioSessionResumptionRecommendationNotification object:nil queue:nil
+-                usingBlock:^(NSNotification *n) {
+-        AVAudioSessionResumptionContext *ctx = n.userInfo[AVAudioSessionResumptionContextKey];
+-        audio_event(AUDIO_EVENT_RESUMED, ctx && ctx.recommendation == AVAudioSessionResumptionRecommendationShouldResume
+-                    ? "should resume" : "resuming anyway");
+-    }];
+-    /* the older interruption notification (deprecated in iOS 27, still posted): duplicates are
+-     * ignored by audio_event() */
+-#pragma clang diagnostic push
+-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+-    [nc addObserverForName:AVAudioSessionInterruptionNotification object:nil queue:nil
+-                usingBlock:^(NSNotification *n) {
+-        NSDictionary *info = n.userInfo;
+-        NSUInteger type = [info[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
+-        if (type == AVAudioSessionInterruptionTypeBegan)
+-        {
+-            /* "began" delivered on return from suspension describes the past: restart */
+-            NSNumber *reason = info[@"AVAudioSessionInterruptionReasonKey"];
+-            NSNumber *was_suspended = info[@"AVAudioSessionInterruptionWasSuspendedKey"];
+-            if ((reason && [reason unsignedIntegerValue] == 1) || [was_suspended boolValue])
+-                audio_event(AUDIO_EVENT_FOREGROUND, "interruption of a suspended app");
+-            else
+-                audio_event(AUDIO_EVENT_INTERRUPTED, reason ? [[reason stringValue] UTF8String] : NULL);
+-        }
+-        else
+-        {
+-            NSUInteger opts = [info[AVAudioSessionInterruptionOptionKey] unsignedIntegerValue];
+-            audio_event(AUDIO_EVENT_RESUMED, (opts & AVAudioSessionInterruptionOptionShouldResume)
+-                        ? "should resume" : "resuming anyway");
+-        }
+-    }];
+-#pragma clang diagnostic pop
+-    [nc addObserverForName:AVAudioSessionRouteChangeNotification object:nil queue:nil
+-                usingBlock:^(NSNotification *n) {
+-        char desc[512], line[640];
+-        NSUInteger reason = [n.userInfo[AVAudioSessionRouteChangeReasonKey] unsignedIntegerValue];
+-        output_describe(desc, sizeof(desc));
+-        snprintf(line, sizeof(line), "%s; now %s", route_reason(reason), desc);
+-        audio_event(AUDIO_EVENT_ROUTE_CHANGED, line);
+-    }];
+-    [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification object:nil queue:nil
+-                usingBlock:^(NSNotification *n) {
+-        audio_event(AUDIO_EVENT_RESET, NULL);
+-    }];
+-    /* UIKit's notification names, by value: the driver doesn't link UIKit */
+-    [nc addObserverForName:@"UIApplicationDidEnterBackgroundNotification" object:nil queue:nil
+-                usingBlock:^(NSNotification *n) {
+-        audio_event(AUDIO_EVENT_BACKGROUND, NULL);
+-    }];
+-    [nc addObserverForName:@"UIApplicationWillEnterForegroundNotification" object:nil queue:nil
+-                usingBlock:^(NSNotification *n) {
+-        audio_event(AUDIO_EVENT_FOREGROUND, NULL);
+-    }];
+-}
+-
+-#endif /* TARGET_OS_IPHONE */
+-
+-int output_open(void)
+-{
+-    AudioComponentDescription desc = { 0 };
+-    AudioStreamBasicDescription fmt = { 0 };
+-    AURenderCallbackStruct cb = { 0 };
+-    AudioComponent comp;
+-    UInt32 max_frames = 4096;
+-    OSStatus sc;
+-
+-    if (unit) return 0;
+-    @autoreleasepool
+-    {
+-#if TARGET_OS_IPHONE
+-        configure_session();
+-        register_observers();
+-#endif
+-        desc.componentType = kAudioUnitType_Output;
+-#if TARGET_OS_IPHONE
+-        desc.componentSubType = kAudioUnitSubType_RemoteIO;
+-#else
+-        desc.componentSubType = kAudioUnitSubType_DefaultOutput;
+-#endif
+-        desc.componentManufacturer = kAudioUnitManufacturer_Apple;
+-        if (!(comp = AudioComponentFindNext(NULL, &desc)))
+-        {
+-            audio_log("no output audio unit");
+-            return -1;
+-        }
+-        if ((sc = AudioComponentInstanceNew(comp, &unit)))
+-        {
+-            audio_log("AudioComponentInstanceNew failed: %d", (int)sc);
+-            unit = NULL;
+-            return sc;
+-        }
+-
+-        fmt.mSampleRate = MIX_RATE;
+-        fmt.mFormatID = kAudioFormatLinearPCM;
+-        fmt.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+-        fmt.mBytesPerPacket = MIX_CHANNELS * sizeof(float);
+-        fmt.mFramesPerPacket = 1;
+-        fmt.mBytesPerFrame = MIX_CHANNELS * sizeof(float);
+-        fmt.mChannelsPerFrame = MIX_CHANNELS;
+-        fmt.mBitsPerChannel = 32;
+-        if ((sc = AudioUnitSetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Input, 0,
+-                                       &fmt, sizeof(fmt))))
+-            audio_log("setting the stream format failed: %d", (int)sc);
+-        else if ((sc = AudioUnitSetProperty(unit, kAudioUnitProperty_MaximumFramesPerSlice,
+-                                            kAudioUnitScope_Global, 0, &max_frames, sizeof(max_frames))))
+-            audio_log("setting the maximum frames per slice failed: %d", (int)sc);
+-        if (!sc)
+-        {
+-            cb.inputProc = render_cb;
+-            if ((sc = AudioUnitSetProperty(unit, kAudioUnitProperty_SetRenderCallback, kAudioUnitScope_Input,
+-                                           0, &cb, sizeof(cb))))
+-                audio_log("setting the render callback failed: %d", (int)sc);
+-        }
+-        if (!sc && (sc = AudioUnitInitialize(unit)))
+-            audio_log("AudioUnitInitialize failed: %d", (int)sc);
+-        if (sc)
+-        {
+-            AudioComponentInstanceDispose(unit);
+-            unit = NULL;
+-            return sc;
+-        }
+-        unit_initialized = YES;
+-    }
+-    return 0;
+-}
+-
+-int output_start(void)
+-{
+-    OSStatus sc;
+-
+-    if (!unit) return -1;
+-    @autoreleasepool
+-    {
+-#if TARGET_OS_IPHONE
+-        NSError *err = nil;
+-        if (![[AVAudioSession sharedInstance] setActive:YES error:&err])
+-        {
+-            log_error("activating the audio session", err);
+-            return (err && [err code]) ? (int)[err code] : -2;
+-        }
+-#endif
+-        if ((sc = AudioOutputUnitStart(unit)))
+-        {
+-            audio_log("AudioOutputUnitStart failed: %d", (int)sc);
+-            return sc;
+-        }
+-    }
+-    return 0;
+-}
+-
+-void output_stop(void)
+-{
+-    if (!unit) return;
+-    @autoreleasepool
+-    {
+-        AudioOutputUnitStop(unit);
+-#if TARGET_OS_IPHONE
+-        /* let the music app the user was listening to continue */
+-        [[AVAudioSession sharedInstance] setActive:NO
+-                                       withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+-                                             error:nil];
+-#endif
+-    }
+-}
+-
+-void output_close(void)
+-{
+-    if (!unit) return;
+-    AudioOutputUnitStop(unit);
+-    if (unit_initialized) AudioUnitUninitialize(unit);
+-    AudioComponentInstanceDispose(unit);
+-    unit = NULL;
+-    unit_initialized = NO;
+-}
+-
+-unsigned int output_io_frames(void)
+-{
+-#if TARGET_OS_IPHONE
+-    @autoreleasepool
+-    {
+-        double d = [[AVAudioSession sharedInstance] IOBufferDuration];
+-        if (d > 0) return (unsigned int)(d * MIX_RATE + 0.5);
+-    }
+-#endif
+-    return audio_settings.io_frames;
+-}
+-
+-double output_latency_seconds(void)
+-{
+-#if TARGET_OS_IPHONE
+-    @autoreleasepool
+-    {
+-        return [[AVAudioSession sharedInstance] outputLatency];
+-    }
+-#else
+-    return 0.0;
+-#endif
+-}
+-
+-void output_describe(char *buf, size_t size)
+-{
+-#if TARGET_OS_IPHONE
+-    @autoreleasepool
+-    {
+-        AVAudioSession *s = [AVAudioSession sharedInstance];
+-        NSMutableString *ports = [NSMutableString string];
+-        for (AVAudioSessionPortDescription *p in s.currentRoute.outputs)
+-            [ports appendFormat:@"%@%@ (%@)", ports.length ? @", " : @"", p.portName, p.portType];
+-        snprintf(buf, size, "route %s, hardware %.0f Hz, io buffer %.0f frames (%.1f ms), output latency %.1f ms, "
+-                 "category %s%s",
+-                 ports.length ? [ports UTF8String] : "none", s.sampleRate, s.IOBufferDuration * s.sampleRate,
+-                 s.IOBufferDuration * 1000.0, s.outputLatency * 1000.0, category_name(),
+-                 audio_settings.mix_with_others ? " (mixes with others)" : "");
+-    }
+-#else
+-    AudioStreamBasicDescription hw = { 0 };
+-    UInt32 len = sizeof(hw);
+-    if (unit) AudioUnitGetProperty(unit, kAudioUnitProperty_StreamFormat, kAudioUnitScope_Output, 0, &hw, &len);
+-    snprintf(buf, size, "macOS default output unit, hardware %.0f Hz (host test)", hw.mSampleRate);
+-#endif
+-}
+-
+-#endif /* WINIOS_AUDIO */
+diff --git a/dlls/wineuikit.drv/window.c b/dlls/wineuikit.drv/window.c
+index 7e0266a..2b0717b 100644
+--- a/dlls/wineuikit.drv/window.c
++++ b/dlls/wineuikit.drv/window.c
+@@ -745,6 +745,21 @@ BOOL UIKIT_ProcessEvents( DWORD mask )
+     return TRUE;  /* the pipe is drained */
+ }
+ 
++/***********************************************************************
++ *           __wine_unix_lib_mp_teardown
++ *
++ * Several Windows processes in the app, each in its own copy of this library: called by ntdll's
++ * __wine_mp_teardown when this process has ended, before the library is unloaded. The app has
++ * stopped calling us by then.
++ */
++__attribute__((visibility("default"))) void __wine_unix_lib_mp_teardown(void)
++{
++    InterlockedExchange( &events_running, 0 );
++    if (event_pipe[1] != -1) close( event_pipe[1] );
++    if (event_pipe[0] != -1) close( event_pipe[0] );
++    event_pipe[0] = event_pipe[1] = -1;
++}
++
+ /***********************************************************************
+  *           uikit_desktop_init
+  *
+-- 
+2.54.0 (Apple Git-157)
+

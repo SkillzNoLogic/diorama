@@ -1,0 +1,157 @@
+From ff19ecf3a78eed5583b46b5c9f6e2dadba9cdcc6 Mon Sep 17 00:00:00 2001
+From: winios <winios@localhost>
+Date: Tue, 22 Dec 2026 13:06:23 +1100
+Subject: [PATCH 07/11] ntdll: Use the MP hooks only for processes started with
+ __wine_main_inproc.
+
+An app that starts its one program with __wine_main behaves exactly as before.
+---
+ dlls/ntdll/unix/loader.c       |  4 ++--
+ dlls/ntdll/unix/process.c      |  4 ++--
+ dlls/ntdll/unix/server.c       | 21 +++++++++++++++++----
+ dlls/ntdll/unix/signal_arm64.c |  4 ++--
+ dlls/ntdll/unix/thread.c       |  2 +-
+ dlls/ntdll/unix/unix_private.h |  1 +
+ 6 files changed, 25 insertions(+), 11 deletions(-)
+
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index 6c91f31..7441307 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -2126,7 +2126,7 @@ DECLSPEC_EXPORT void __wine_main( int argc, char *argv[] )
+         if (argc <= 1) fatal_error( "in-process server mode: no program to run\n" );
+     }
+     else if (!getenv( "WINELOADERNOEXEC" ) || argc <= 1) check_command_line( argc, argv );
+-    if (!is_inproc_server()) unsetenv( "WINELOADERNOEXEC" );
++    if (!is_mp_process()) unsetenv( "WINELOADERNOEXEC" );
+ 
+ #ifdef RLIMIT_NOFILE
+     set_max_limit( RLIMIT_NOFILE );
+@@ -2181,7 +2181,7 @@ DECLSPEC_EXPORT int __wine_mp_teardown( char *report, size_t size )
+ {
+     struct mp_teardown_info info = { 0 };
+ 
+-    if (!is_inproc_server() || !process_ended) return -1;
++    if (!is_mp_process() || !process_ended) return -1;
+     server_mp_teardown( &info );
+     virtual_mp_teardown( &info );
+     env_mp_teardown();
+diff --git a/dlls/ntdll/unix/process.c b/dlls/ntdll/unix/process.c
+index a386aff..4b98fdb 100644
+--- a/dlls/ntdll/unix/process.c
++++ b/dlls/ntdll/unix/process.c
+@@ -408,7 +408,7 @@ static NTSTATUS spawn_process( const RTL_USER_PROCESS_PARAMETERS *params, int so
+     pid_t pid;
+     char **argv;
+ 
+-    if (is_inproc_server())
++    if (is_mp_process())
+     {
+         /* MP prototype: the host starts the new process in another copy of the unix
+          * libraries, on a thread of this unix process, with the server socket fd. */
+@@ -734,7 +734,7 @@ NTSTATUS WINAPI NtCreateUserProcess( HANDLE *process_handle_ptr, HANDLE *thread_
+     data_size_t handles_size, jobs_size;
+     obj_handle_t *handles, *jobs;
+ 
+-    if (is_inproc_server() && !dlsym( RTLD_DEFAULT, "winios_mp_spawn" ))
++    if (is_inproc_server() && (!is_mp_process() || !dlsym( RTLD_DEFAULT, "winios_mp_spawn" )))
+     {
+         /* a new process would need its own address space (or ntdll re-initialization):
+          * not supported yet with the in-process server */
+diff --git a/dlls/ntdll/unix/server.c b/dlls/ntdll/unix/server.c
+index 6902ba8..8b89742 100644
+--- a/dlls/ntdll/unix/server.c
++++ b/dlls/ntdll/unix/server.c
+@@ -1391,6 +1391,19 @@ void set_inproc_server_args( int fd, unsigned int port )
+     inproc_arg_port = port;
+ }
+ 
++/***********************************************************************
++ *           is_mp_process
++ *
++ * Whether the host started this process with __wine_main_inproc, i.e. may run several
++ * Windows processes in the unix process, one per copy of the unix libraries. FALSE for a
++ * host that uses __wine_main: that process owns the unix process as before (its end is
++ * exit(), signal handlers are installed directly, no other process can be started).
++ */
++BOOL is_mp_process(void)
++{
++    return inproc_arg_fd != -1;
++}
++
+ /***********************************************************************
+  *           mp_cwd_lock
+  *
+@@ -1402,7 +1415,7 @@ void mp_cwd_lock( BOOL lock )
+ {
+     static void (*hook)( int ) = (void *)-1;
+ 
+-    if (hook == (void *)-1) hook = is_inproc_server() ? dlsym( RTLD_DEFAULT, "winios_mp_cwd_lock" ) : NULL;
++    if (hook == (void *)-1) hook = is_mp_process() ? dlsym( RTLD_DEFAULT, "winios_mp_cwd_lock" ) : NULL;
+     if (hook) hook( lock );
+ }
+ 
+@@ -1769,10 +1782,10 @@ static void init_teb_data( struct thread_data *data )
+ void process_exit_wrapper( int status )
+ {
+     close( fd_socket );
+-    fd_socket = -1;
+-    process_ended = TRUE;
+-    if (is_inproc_server())
++    if (is_mp_process())
+     {
++        fd_socket = -1;
++        process_ended = TRUE;
+         /* MP prototype: several Windows processes share this unix process. The host
+          * decides whether this was the last one; if not, only this thread ends. */
+         void (*hook)( int ) = dlsym( RTLD_DEFAULT, "winios_mp_process_exit" );
+diff --git a/dlls/ntdll/unix/signal_arm64.c b/dlls/ntdll/unix/signal_arm64.c
+index 70f7bd3..a881c0f 100644
+--- a/dlls/ntdll/unix/signal_arm64.c
++++ b/dlls/ntdll/unix/signal_arm64.c
+@@ -1777,7 +1777,7 @@ static int mp_sigaction( int sig, const struct sigaction *act, struct sigaction
+ {
+     int (*hook)( void *, int, const struct sigaction * );
+ 
+-    if (is_inproc_server() && (hook = dlsym( RTLD_DEFAULT, "winios_mp_sigaction" )))
++    if (is_mp_process() && (hook = dlsym( RTLD_DEFAULT, "winios_mp_sigaction" )))
+         return hook( (void *)signal_init_process, sig, act );
+     return sigaction( sig, act, old );
+ }
+@@ -1786,7 +1786,7 @@ void mp_thread_init(void)
+ {
+     void (*hook)( void * );
+ 
+-    if (is_inproc_server() && (hook = dlsym( RTLD_DEFAULT, "winios_mp_thread_init" )))
++    if (is_mp_process() && (hook = dlsym( RTLD_DEFAULT, "winios_mp_thread_init" )))
+         hook( (void *)signal_init_process );
+ }
+ 
+diff --git a/dlls/ntdll/unix/thread.c b/dlls/ntdll/unix/thread.c
+index dc4e7e6..608c700 100644
+--- a/dlls/ntdll/unix/thread.c
++++ b/dlls/ntdll/unix/thread.c
+@@ -1568,7 +1568,7 @@ void abort_process( int status )
+             winios_get_hooks()->process_terminated( status );
+     }
+ #endif
+-    if (is_inproc_server()) process_exit_wrapper( get_unix_exit_code( status ));
++    if (is_mp_process()) process_exit_wrapper( get_unix_exit_code( status ));
+     _exit( get_unix_exit_code( status ));
+ }
+ 
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 8d1837f..e51cc01 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -252,6 +252,7 @@ extern NTSTATUS load_start_exe( UNICODE_STRING *nt_name );
+ extern ULONG_PTR redirect_arm64ec_rva( void *module, ULONG_PTR rva, const IMAGE_ARM64EC_METADATA *metadata );
+ extern void start_server( BOOL debug );
+ extern BOOL is_inproc_server(void);
++extern BOOL is_mp_process(void);
+ extern void set_inproc_server_args( int fd, unsigned int port );
+ extern BOOL process_ended;
+ extern void mp_cwd_lock( BOOL lock );
+-- 
+2.54.0 (Apple Git-157)
+

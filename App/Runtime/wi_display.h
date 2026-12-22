@@ -21,13 +21,16 @@ extern "C" {
 #endif
 
 /// Desktop size in Windows pixels and the DPI Windows should use (0 = 96). Must be called
-/// before Wine starts; the size can't change afterwards (no mode switching yet).
+/// before Wine starts; the size can't change while a program runs (no mode switching yet).
 void wi_display_configure(int width, int height, int dpi);
 
 /// Loads wineuikit.so from `unix_dir` (…/wine/lib/wine/aarch64-unix) and gives it the host
 /// table. Returns 0, 1 if no driver is bundled (windowed programs won't work), or -1 with
 /// wi_display_error(). Called by wi_wine_launch_ex() before __wine_main.
 int wi_display_install(const char *unix_dir);
+/// The Windows process with the display has ended and its driver is about to be unloaded:
+/// forgets the driver, the desktop image and the Vulkan surfaces. A new install may follow.
+void wi_display_uninstall(void);
 const char *wi_display_error(void);
 
 /// True if a desktop size was configured and the driver accepted the host table.

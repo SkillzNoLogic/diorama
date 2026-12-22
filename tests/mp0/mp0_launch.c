@@ -41,6 +41,42 @@
 #include <time.h>
 #include <unistd.h>
 #include "wineserver_inproc.h"
+#include "wi_jit.h"
+#include "winios_host.h"
+
+/* ---- executable memory: the app's own code (App/Runtime/wi_jit.c) with a fake debugger, as in
+ * tests/jit-pool. On the Mac pages become executable without one; everything else (RW aliases,
+ * r-x pages, code cache) is what the phone does. ---- */
+uint64_t wi_jit_test_trap( uint64_t cmd, uint64_t a0, uint64_t a1, uint64_t a2 )
+{
+    if (cmd == WI_JIT_CMD_PING) return WI_JIT_PING_REPLY;
+    if (cmd == WI_JIT_CMD_PRIME_MODE) return WI_JIT_PRIME_MODE_REPLY + a0;
+    return a0;
+}
+bool wi_jit_test_traced(void) { return true; }
+bool wi_process_is_debugged(void) { return true; }
+
+static void *h_make_exec( void *a, size_t n ) { return wi_jit_make_executable_at( a, n ); }
+static int h_release( void *a ) { return wi_jit_release_alias( a ); }
+static void h_flush( void *a, size_t n ) { wi_jit_flush( a, n ); }
+static int h_available(void) { return 1; }
+static size_t h_page(void) { return WI_JIT_PAGE; }
+static int h_alloc( size_t n, size_t al, void **rx, void **rw )
+{
+    wi_jit_block b = wi_jit_alloc( n, al );
+    if (!b.rx) return WINIOS_JIT_NO_MEMORY;
+    *rx = b.rx;
+    *rw = b.rw;
+    return WINIOS_JIT_OK;
+}
+static void h_free( void *rx, void *rw, size_t n ) { wi_jit_free( (wi_jit_block){ rx, rw, n } ); }
+static void h_log( int level, const char *msg ) { if (level <= 1 || getenv( "MP_LOG" )) fprintf( stderr, "ntdll[%d]: %s\n", level, msg ); }
+static const struct winios_host_hooks hooks =
+{
+    .size = sizeof(hooks), .version = WINIOS_HOST_HOOKS_VERSION, .jit_make_executable_at = h_make_exec,
+    .jit_release_alias = h_release, .jit_flush = h_flush, .jit_available = h_available, .jit_alloc = h_alloc,
+    .jit_free = h_free, .host_page_size = h_page, .log = h_log, .jit_error = wi_jit_error,
+};
 
 typedef void (*wine_main_inproc_fn)( int argc, char *argv[], int server_fd, unsigned int server_port );
 typedef int (*wine_mp_teardown_fn)( char *report, size_t size );
@@ -91,6 +127,7 @@ struct copy
 };
 static struct copy copies[MAX_SLOTS];
 static pthread_key_t copy_key;
+static pthread_key_t first_key;  /* slot of a first thread: it can end before it has a copy */
 static int routing = 1;
 static struct sigaction prev_act[NSIG];  /* what was installed before the router */
 static int router_installed[NSIG];
@@ -282,6 +319,7 @@ static void *proc_thread_fd( void *arg )
 {
     struct start_args a = *(struct start_args *)arg;
     free( arg );
+    pthread_setspecific( first_key, a.s );
     a.s->main( a.s->argc, a.s->argv, a.fd, server_port );
     fprintf( stderr, "[mp %5ld] __wine_main_inproc returned (slot %d)\n", ms(), (int)(a.s - slots) );
     return NULL;
@@ -394,6 +432,11 @@ static int start_process( int fd, char **argv, int toplevel )
     s->handle = dlopen( path, RTLD_NOW | RTLD_LOCAL );
     if (!s->handle || !(s->main = (wine_main_inproc_fn)dlsym( s->handle, "__wine_main_inproc" )))
     { fprintf( stderr, "[mp %5ld] dlopen %s: %s\n", ms(), path, dlerror() ); goto done; }
+    {
+        winios_set_host_hooks_fn set = (winios_set_host_hooks_fn)dlsym( s->handle, "__wine_winios_set_host_hooks" );
+        int rc = set ? set( &hooks ) : 0;
+        if (rc) { fprintf( stderr, "[mp %5ld] __wine_winios_set_host_hooks: %d\n", ms(), rc ); goto done; }
+    }
     dladdr( (void *)s->main, &info );
     s->base = info.dli_fbase;
     for (s->argc = 0; argv[s->argc]; s->argc++);
@@ -498,7 +541,8 @@ void winios_mp_process_exit( int status )
                 fprintf( stderr, "[mp %5ld] image %p %s\n", ms(), (void *)_dyld_get_image_header( i ),
                          _dyld_get_image_name( i ));
     if ((c = find_copy( pthread_getspecific( copy_key )))) s = c->slot;
-    if (!s) s = slot_of( pthread_getspecific( copy_key ));
+    if (!s && pthread_getspecific( copy_key )) s = slot_of( pthread_getspecific( copy_key ));
+    if (!s) s = pthread_getspecific( first_key );
     live--;
     fprintf( stderr, "[mp %5ld] slot %d: Windows process ended, unix exit code %d, %d still running\n", ms(),
              s ? (int)(s - slots) : -1, status, live );
@@ -544,6 +588,11 @@ int main( int argc, char **argv )
         return 2;
     }
     pthread_key_create( &copy_key, NULL );
+    pthread_key_create( &first_key, NULL );
+    {
+        const char *err = wi_jit_init( 32u << 20 );
+        if (err) { fprintf( stderr, "wi_jit_init: %s\n", err ); return 1; }
+    }
     signal( SIGUSR2, host_sigusr2 );  /* stands in for a handler of the app's own */
     for (int i = optind + 2; i < argc && nb_slots < MAX_SLOTS; i++) slots[nb_slots++].dir = argv[i];
     fprintf( stderr, "[mp %5ld] signal routing per ntdll copy: %s, teardown: %s, slot reuse: %s, %d slots\n", ms(),
