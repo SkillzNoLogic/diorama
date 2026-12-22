@@ -60,7 +60,7 @@ if [ $DEBUGGER = 2 ]; then
   echo "launched; confirm \"Enable JIT\" in StikDebug on the phone (the app opened it)"
   if [ -n "${SHOTS:-}" ]; then take_shots & SHOT_PID=$!; fi
   WAIT="${WAIT:-240}"
-  sleep 3
+  sleep 3; gone=0
   for _ in $(seq 1 "$WAIT"); do
     sleep 1
     if xcrun devicectl device copy from --device "$DEV" --domain-type appDataContainer \
@@ -68,7 +68,14 @@ if [ $DEBUGGER = 2 ]; then
       grep -qE "\] done$" "$OUT" && break
     fi
     # Wine runs end the app with exit(): stop waiting once it is gone.
-    xcrun devicectl device info processes --device "$DEV" 2>/dev/null | grep -q "WiniOS.app/WiniOS" || break
+    # Three real process lists in a row without it, as in the no-debugger branch below: one bad
+    # list ended the wait before StikDebug had attached and an old wine.log was pulled (2026-12-22).
+    procs=$(xcrun devicectl device info processes --device "$DEV" 2>/dev/null || true)
+    case "$procs" in
+      *WiniOS.app/WiniOS*) gone=0 ;;
+      *launchd*) gone=$((gone + 1)); [ $gone -ge 3 ] && break ;;
+      *) ;;
+    esac
   done
   if [ -n "$SHOT_PID" ]; then kill "$SHOT_PID" 2>/dev/null || true; wait "$SHOT_PID" 2>/dev/null || true; fi
 elif [ $DEBUGGER = 0 ]; then

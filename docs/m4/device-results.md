@@ -171,4 +171,8 @@ and Box64 used a fallback that loses updates (`docs/m5/misaligned-atomics.md` se
 | Regression: `perf-x86_64`, `calltest`, `atomics` (328), .NET, Notepad++ in both modes, Doom | pass, 0 mismatches; geometric mean 96 % with JIT at native `memcpy_1M` 96 % (heat), `vm_indirect` 90 % |
 
 .NET with JIT varies between 5.1 and 7.3 s from run to run: no difference between builds can be read from
-single runs. StikDebug has not been tried with the suspend fix (needs the owner).
+single runs. 
+**With StikDebug 3.4.0 and no Mac debugger** (owner at the phone, 2026-12-22): attached 5.4 s after the
+link was opened; `suspend_context` with `EXC_ROUNDS=1500`: 1500 samples, 0 bad Rsp, 12.2 s, clean exit.
+StikDebug prepared the 8 MB code cache in 0.017 s (0.22 to 0.38 s with lldb over USB). Suspends cost about
+8 ms each here too. `suspend_state` and `suspend_set` were not run with StikDebug.
