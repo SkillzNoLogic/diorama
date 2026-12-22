@@ -1,0 +1,120 @@
+From 7c52540a5b05806df51a21465c5a1683a6229f3a Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 22:11:13 +1100
+Subject: [PATCH] kernelbase: Give steam.exe a stand-in for the web helper
+ while a game runs
+
+If the start of the web helper fails, Steam never tries again and its window stays away after the game.
+---
+ dlls/kernelbase/process.c | 49 ++++++++++++++++++++++++++++++++-------
+ 1 file changed, 41 insertions(+), 8 deletions(-)
+
+diff --git a/dlls/kernelbase/process.c b/dlls/kernelbase/process.c
+index 34e3efe..72f7578 100644
+--- a/dlls/kernelbase/process.c
++++ b/dlls/kernelbase/process.c
+@@ -553,10 +553,14 @@ static const WCHAR *get_extra_arguments( const WCHAR *app_name, const WCHAR *cmd
+  *
+  * On iOS all processes share the memory and the address space of one app, and the web helper takes most of
+  * both. steam.exe starts the web helper and the games, so this is done in its process: some seconds after
+- * the start of a game the web helper is ended, and steam.exe can't start it again before the game is over.
++ * the start of a game the web helper is ended. steam.exe starts it again at once; if that fails it never
++ * tries again. So it gets a handle that looks like the web helper's until the game is over (it is the
++ * game's, without the right to end it); then steam.exe sees the web helper gone and starts a real one.
+  * WINIOS_KEEP_WEBHELPER=1 turns this off.
+  */
+ static HANDLE webhelper_process;
++static DWORD webhelper_pid;
++static HANDLE game_process;  /* the last game, never closed before the next one starts */
+ static LONG running_games;
+ 
+ static BOOL is_steam_webhelper( const WCHAR *app_name, const WCHAR *cmd_line )
+@@ -578,6 +582,26 @@ static BOOL is_steam_game( const WCHAR *app_name )
+     return FALSE;
+ }
+ 
++/* a stand-in for the web helper; FALSE if there is no game (any more) */
++static BOOL get_webhelper_stand_in( PROCESS_INFORMATION *info )
++{
++    HANDLE process, thread;
++
++    if (!running_games || !game_process || WaitForSingleObject( game_process, 0 ) != WAIT_TIMEOUT) return FALSE;
++    if (!DuplicateHandle( GetCurrentProcess(), game_process, GetCurrentProcess(), &process,
++                          SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, 0 )) return FALSE;
++    if (!DuplicateHandle( GetCurrentProcess(), game_process, GetCurrentProcess(), &thread, SYNCHRONIZE, FALSE, 0 ))
++    {
++        CloseHandle( process );
++        return FALSE;
++    }
++    info->hProcess = process;
++    info->hThread = thread;
++    info->dwProcessId = webhelper_pid;  /* of the one that was ended */
++    info->dwThreadId = 0;
++    return TRUE;
++}
++
+ static DWORD WINAPI game_thread( void *arg )
+ {
+     HANDLE game = arg, helper;
+@@ -598,15 +622,16 @@ static DWORD WINAPI game_thread( void *arg )
+     return 0;
+ }
+ 
+-static void watch_steam_process( const WCHAR *app_name, const WCHAR *cmd_line, HANDLE process )
++static void watch_steam_process( const WCHAR *app_name, const WCHAR *cmd_line, HANDLE process, DWORD pid )
+ {
+-    HANDLE copy, thread;
++    HANDLE copy, copy2, thread;
+     WCHAR keep[4];
+ 
+     if (is_steam_webhelper( app_name, cmd_line ))
+     {
+         if (!DuplicateHandle( GetCurrentProcess(), process, GetCurrentProcess(), &copy, 0, FALSE,
+                               DUPLICATE_SAME_ACCESS )) return;
++        webhelper_pid = pid;
+         if ((copy = InterlockedExchangePointer( &webhelper_process, copy ))) CloseHandle( copy );
+     }
+     else if (webhelper_process && is_steam_game( app_name ))
+@@ -614,6 +639,9 @@ static void watch_steam_process( const WCHAR *app_name, const WCHAR *cmd_line, H
+         if (GetEnvironmentVariableW( L"WINIOS_KEEP_WEBHELPER", keep, ARRAY_SIZE(keep) ) && keep[0] == '1') return;
+         if (!DuplicateHandle( GetCurrentProcess(), process, GetCurrentProcess(), &copy, 0, FALSE,
+                               DUPLICATE_SAME_ACCESS )) return;
++        if (DuplicateHandle( GetCurrentProcess(), process, GetCurrentProcess(), &copy2, 0, FALSE,
++                             DUPLICATE_SAME_ACCESS ) &&
++            (copy2 = InterlockedExchangePointer( &game_process, copy2 ))) CloseHandle( copy2 );
+         InterlockedIncrement( &running_games );
+         if ((thread = CreateThread( NULL, 0, game_thread, copy, 0, NULL ))) CloseHandle( thread );
+         else
+@@ -681,11 +709,16 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR
+     }
+ 
+ #ifdef WINIOS_GAME_MODE
+-    if (running_games && is_steam_webhelper( app_name, tidy_cmdline ))
++    if (game_process && is_steam_webhelper( app_name, tidy_cmdline ))
+     {
+-        WARN( "a game runs: not starting Steam's web helper\n" );
+-        status = STATUS_ACCESS_DENIED;
+-        goto done;
++        if (get_webhelper_stand_in( info ))
++        {
++            ERR( "a game runs: a stand-in for Steam's web helper\n" );
++            status = STATUS_SUCCESS;
++            goto done;
++        }
++        /* The game is over, perhaps just now: its address space is free again when its threads are gone. */
++        Sleep( 1500 );
+     }
+ #endif
+ 
+@@ -794,7 +827,7 @@ BOOL WINAPI DECLSPEC_HOTPATCH CreateProcessInternalW( HANDLE token, const WCHAR
+         if (!(flags & CREATE_SUSPENDED)) NtResumeThread( rtl_info.Thread, NULL );
+         TRACE( "started process pid %04lx tid %04lx\n", info->dwProcessId, info->dwThreadId );
+ #ifdef WINIOS_GAME_MODE
+-        watch_steam_process( app_name, tidy_cmdline, info->hProcess );
++        watch_steam_process( app_name, tidy_cmdline, info->hProcess, info->dwProcessId );
+ #endif
+     }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

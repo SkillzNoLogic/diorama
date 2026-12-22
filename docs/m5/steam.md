@@ -251,7 +251,7 @@ starting takes about 90 s.
 ## 11. No web helper while a game runs, 2026-12-22 night
 
 `steam.exe` starts both the web helper and the games, so Wine's `CreateProcess` in that process does it (`0044`): 5 s after a game
-from `steamapps\common` has started the web helper is ended, and Steam's attempts to start it again fail until the game is over.
+from `steamapps\common` has started the web helper is ended. While the game runs Steam gets a stand-in for it (`0045`, below).
 `WINIOS_KEEP_WEBHELPER=1` turns it off.
 
 | Deepest Sword on the phone | Web helper kept | Ended |
@@ -259,7 +259,7 @@ from `steamapps\common` has started the web helper is ended, and Steam's attempt
 | Memory of the whole app | 2.2 to 2.4 GB | **1.26 GB** |
 | Address space left at the end | 3.6 to 5.8 GB | **34 to 38 GB** |
 
-2 of 2 measured runs, 118 s each; the game went on. **Not tested: whether Steam's window comes back after the game.**
+2 of 2 measured runs, 118 s each; the game went on. Steam's window comes back after the game (below).
 With this the 12 GB of V8 need no trimming for games: they are gone while a game runs.
 `-silent` in Steam's arguments keeps its window away, so it no longer covers the game.
 
@@ -270,3 +270,15 @@ that crash. Which thread it was is not known.
 **Open: the sword in the ground.** In about 1 of 3 starts (16 of 46 with normal settings) the sword is already in the ground on the title
 screen, and the character can only turn. Not the controls, not a hang. One changed Box64 setting does not prevent it (2 of 16);
 all strict ones together: 0 of 9, too few to say.
+
+**Steam's window after the game (`0045`).** With `0044` alone it stayed away: after one failed start Steam never starts the web helper
+again (`RetryCreateBrowser` every second, blue desktop). Now `CreateProcess` gives it a handle to the game's process that can only be
+waited for. When the game ends, Steam sees its web helper gone and starts a real one; that waits 1.5 s, as the game's address space is
+not free at once. Phone, Alt+F4 in the game:
+
+| Run | Window back | Remarks |
+|---|---|---|
+| qt1 (`0044`) | no | |
+| qt2 (no wait yet) | yes | first web helper: out of address space, 0x80000003; Steam's second try worked |
+| qt3 | yes | web helper crashed after 17 s (0xc0000005, read of 0x7404D3B7A020), restarted by Steam; **not explained** |
+| qt4 | yes | |
