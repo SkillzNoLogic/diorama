@@ -119,3 +119,33 @@ The barrier fix costs 2 % on the x64 benchmark with JIT (heap and lock tests 94 
 
 Crash tests (null and SEH, x64 and ARM64, no JIT) as before; Notepad++ x64 without JIT (first
 window 0.46 s, typing through the input hub) and with JIT (1.53 s); `rtcheck` 20 of 20.
+
+## Phone test queue of the 2026-12-21/22 night build, 2026-12-22
+
+Box64 with 22 patches ("new") against `0001-0010` ("old"), Wine `ab1322f`. JIT = Mac lldb. Raw logs:
+`build/q1222` (not in git).
+
+| Test | Result |
+|---|---|
+| Hello x64, Notepad++ x64 (first window 0.37 s no JIT, 1.06 s JIT), crash null/seh (no JIT), WASAPI x64 (JIT) | pass |
+| .NET AnyCPU | pass in both modes; JIT 6.9 to 7.3 s, old build 6.4 s (one run) |
+| Scripted input (stick diagonals, keys, raw mouse, wheel, XInput) | pass |
+| `perf-x86_64` | 0 mismatches in 4 runs; geometric mean of native: JIT 46 -> 53 %, no JIT 7 -> 8 %; `ntqpc` 13 -> 68 %, `sort_qsort` 10 -> 15 %, `libm` 24 -> 33 % |
+| `calltest`, `tls` (certificates) | pass in both modes |
+| Doom timedemo, no JIT, `-noblit` | old 21.4 / 23.8 fps, new 37.2 to 43.0 fps: 1.7 to 2x |
+| Doom timedemo, no JIT, drawing, 3 drawables | 30.6 fps (16.9 before) |
+| Doom timedemo, JIT, `-noblit` | 942 to 951 fps new, 961 old: no gain; `SAFEFLAGS` 0 or 1 makes no difference |
+| Threaded dispatch off | Doom 33.0 to 35.1 fps against 37.2 to 40.1 with it: keep it on |
+| Frame pacing | 2 drawables: 30 fps, 33 ms blocked per frame. 3 drawables: 35 fps (the game's rate), 0 ms blocked, latency 33 -> 25 ms; `d3d9tri` 30 -> 62 fps. **3 is now the default** (`wi_vulkan.m`) |
+| HTTPS | first `0x80090305`: `schannel.dll` was in no DLL set. Added: WinHTTP, WinINet, schannel pass, TLS 1.2 (both modes) and 1.3 (JIT). GnuTLS is now built in by default when present |
+| `exceptions` | all ok up to `suspend_context`: null read without JIT, and with the debugger detached; with JIT and lldb attached lldb stops at box64ec's `brk #0xcafe`. `tcp_owner` fails as expected (no nsiproxy) |
+| `atomics`, no JIT | cs, cs-spin, srw, condvar, waitonaddr, cmpxchg16b, slist pass. `initonce` faults at offset 12 (`ldapr` crossing 16). lock16/32/64 lose updates at misaligned offsets **inside** 16 bytes, unlike on the Mac; the old build does too |
+| `atomics`, JIT | cs, srw pass; same `initonce` fault; lock32/64 lose far fewer (1 to 119 of 80000); others not run |
+| `probe-aarch64` | the chip itself is exact at every offset inside 16 bytes; Wine reports LSE, LSE2 and LRCPC as missing, the probable cause of the lost updates (being checked) |
+
+Measuring notes:
+- A timedemo that draws is limited by the display: use `-noblit` for CPU speed.
+- The phone throttles after about 10 minutes of tests: native `memcpy_1M` fell from 70 to 46 GB/s.
+  Compare builds back to back and use that row as the heat check.
+- Runs without any `-wine...` argument need `PASS_SIGNALS=1`, or lldb stops at SIGUSR2.
+- Tests that fault thousands of times crawl under lldb (about 28 ms per fault): use `-wine-jit=detach`.

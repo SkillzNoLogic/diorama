@@ -149,6 +149,67 @@ itself is LGPL-2.1+, so the app already has these obligations; nothing new in ki
   `Frameworks/GnuTLS.framework` and re-sign: fine. This would be a real problem only for App Store
   distribution, which WiniOS doesn't do (and couldn't anyway).
 
+## One-process app: lsass inside the app
+
+2026-12-22, follow-up of the first phone run. Mac only unless it says phone.
+
+**Result: lsass is not needed for HTTPS. The app was missing `schannel.dll`.** Fix: one line in
+`scripts/dll-sets/apps.txt`. No Wine change, no patch, no rebuild. Not yet run on the phone.
+
+### What failed on the phone
+
+`https-x86_64.exe --sspi example.com 443`, with and without JIT (`build/q1222/https-{N,J}.log`):
+
+    err:secur32:start_samss Failed to open service manager
+    err:secur32:load_auth_packages Failed to get security packages list: 80090304
+    FAIL winhttp 0x80090305 ; wininet 12157 ; sspi AcquireCredentialsHandle 0x80090305
+
+The two `err:` lines are real but unrelated. The Mac runs in the table above that **passed**
+(`gnutls1`, `public`, `tls13`, `x64`, ...) print the same two lines: they had no services either.
+
+* secur32 has two separate providers. schannel is built in and runs in the calling process
+  (`SECUR32_initSchannelSP`, GnuTLS). lsass only serves the SSP/AP packages (Negotiate, NTLM, Kerberos).
+* The schannel provider is registered with the module name `schannel.dll`, and
+  `SECUR32_findPackageW` does `LoadLibraryW("schannel.dll")` on first use. If that fails, the
+  package counts as not found: `0x80090305`, with no message.
+* `schannel.dll` was built but in no DLL set. Nothing imports it, so `dll-closure.py` can't find it.
+* GnuTLS very probably did load on the phone: when it doesn't, secur32 prints
+  `no schannel support, expect problems` (err class, on in those runs), and the logs don't have it.
+  Checked on the Mac with an unloadable library name (`ti-nolib`): both that line and
+  `winediag: Failed to load libgnutls` appear.
+  That is an inference from the logs; no handshake has run on the phone yet.
+
+### Evidence (Mac)
+
+`build/ti-wine-host-phoneset` = clone of `build/tls-wine-host` with every PE module removed that
+`stage-all.sh --x64 --apps` does not stage (no services.exe, lsass.exe, rpcss.exe). Only
+`schannel.dll` differs between "before" and "after". x86_64, arm64ec and aarch64 test programs each:
+
+| Run | before | after |
+|---|---|---|
+| `--sspi example.com 443` | FAIL, same three errors as the phone | PASS (WinHTTP 200, WinINet 200, TLS 1.2) |
+| the same with `--tls13` | FAIL (measured on `build/ti-wine-host-noschannel`) | PASS (TLS 1.3) |
+| local `s_server`, TLS 1.2 and 1.3 (`--no-net`) | not run | PASS |
+| `tests/pe-tls --net` | chain checks PASS, its WinHTTP GET fails `0x80090305` (`noschannel`) | PASS, WinHTTP 200 |
+
+The two lsass errors are printed in every run, before and after. Logs: `build/tls-test/ti-*.log`,
+`build/rc-test/ti-*.log`.
+
+### Why lsass is not hosted in the app (for now)
+
+It is possible: the server functions in `programs/lsass/lsass.c` already treat a NULL binding as
+"in process" (`SECPKG_CALL_IN_PROC`), so secur32 could call them directly, without RPC or a thread,
+when `OpenSCManager` fails. But on iOS there would be nothing behind it:
+
+* NTLM (`msv1_0`) starts Samba's `ntlm_auth` with `posix_spawnp`: impossible in the app, and there is no such binary.
+* Kerberos: `dlls/kerberos` is disabled in the iOS build (no GSSAPI library).
+* That leaves Negotiate, which only forwards to those two.
+
+Programs would see a Negotiate package that can never log in. It becomes worthwhile together with an
+NTLM implementation that needs no helper process. Until then these fail in the app: NTLM/Negotiate
+logins (company proxies and servers, WinHTTP/WinINet integrated authentication) and
+`LsaLookupAuthenticationPackage`.
+
 ## Phone test (to do)
 
 1. `git am patches/wine/apps/0041-*.patch` on `winios/apps` (after 0027, 0028, 0031, 0032; it
@@ -167,7 +228,7 @@ itself is LGPL-2.1+, so the app already has these obligations; nothing new in ki
 3. In a bottle with network: `tests/pe-https/build/https-aarch64.exe` and `https-x86_64.exe`
    with arguments `--sspi example.com 443` (and once more with `--tls13`): expect `RESULT: PASS`
    (WinHTTP 200, WinINet 200, SSPI handshake, certificate verified, `HTTP/1.1 403`).
-4. If schannel still says `0x80090305`: `-wine-env=WINEDEBUG=+secur32,+winediag` and look for
+4. If schannel still says `0x80090305`: first check that `schannel.dll` is staged (section above), then `-wine-env=WINEDEBUG=+secur32,+winediag` and look for
    `Failed to load libgnutls` (dlopen failed: framework missing, unsigned, or the rpath is not
    searched from `secur32.so`; MoltenVK proves the same path works from `win32u.so`). Fallback that
    needs no rpath: configure with `ac_cv_lib_soname_gnutls=@executable_path/Frameworks/GnuTLS.framework/GnuTLS`.

@@ -41,7 +41,7 @@
 # win32u.so and dwrite.so contain FreeType. fonts/ stays off here either way: the .fon files
 # need a host sfnt2fon with FreeType, which scripts/stage-fonts.sh builds itself.
 #
-# GnuTLS (docs/m5/tls.md), opt-in for now: WINE_GNUTLS=1 with build/tls-gnutls-ios built
+# GnuTLS (docs/m5/tls.md): used when build/tls-gnutls-ios is built (WINE_GNUTLS=0 turns it off)
 # (scripts/build-gnutls-ios.sh) configures --with-gnutls, so secur32.so (schannel: WinHTTP,
 # WinINet, SSPI) and crypt32.so (PFX import) dlopen the app's GnuTLS.framework by its install
 # name @rpath/GnuTLS.framework/GnuTLS. Nothing links against it.
@@ -132,9 +132,10 @@ if grep -q 'MoltenVK\.framework' "${SRC}/configure"; then VK_ARG="--with-vulkan"
 CA_ARG="--without-coreaudio"
 if grep -q 'framework AVFAudio' "${SRC}/configure"; then CA_ARG="--with-coreaudio"; fi
 
-# GnuTLS for schannel (docs/m5/tls.md), opt-in: WINE_GNUTLS=1. The cache variable gives
+# GnuTLS for schannel (docs/m5/tls.md): on when it is built; WINE_GNUTLS=1/0 forces it. The cache variable gives
 # configure the run-time name (its own soname probe only knows lib*.dylib names).
 TLS_ARGS=(--without-gnutls)
+if [[ -z "${WINE_GNUTLS:-}" && -f "${ROOT}/build/tls-gnutls-ios/wine-flags.sh" ]]; then WINE_GNUTLS=1; fi
 if [[ "${WINE_GNUTLS:-0}" == 1 ]]; then
   [[ -f "${ROOT}/build/tls-gnutls-ios/wine-flags.sh" ]] || { echo "error: WINE_GNUTLS=1 needs scripts/build-gnutls-ios.sh first" >&2; exit 1; }
   # shellcheck disable=SC1091

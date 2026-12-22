@@ -24,8 +24,8 @@
 // followed by a frame-pacing line: present-to-present and on-screen intervals counted in refresh
 // periods, latency to the screen, time blocked in nextDrawable and in [CATransaction flush].
 // Frame-pacing switches (docs/m4/frame-pacing.md; unset = default behaviour):
-//   WINIOS_VK_DRAWABLES=3          the layer's maximumDrawableCount at least 3 (MoltenVK sets the
-//                                  swapchain's image count: 2 for wined3d with one back buffer)
+//   WINIOS_VK_DRAWABLES=2|3        the layer's maximumDrawableCount at least this (default 3; MoltenVK
+//                                  sets the swapchain's image count: 2 for wined3d with one back buffer)
 //   WINIOS_VK_FLUSH=all|setters    flush Core Animation in every nextDrawable (all, default) or
 //                                  only when MoltenVK changes a layer property (setters)
 

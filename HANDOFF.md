@@ -14,7 +14,7 @@ program import. Private repo `SkillzNoLogic/winios`, branch `main`.
 - Doom's ready-made touch controls are picked automatically (Fire took ammo 50 to 47 with
   scripted touches).
 
-**What is new but has not run on the phone:** the whole night of 2026-12-21/22 (next section).
+**Update 2026-12-22 midday: this has now run on the phone, see "Phone test queue".** Before that: the whole night of 2026-12-21/22 (next section).
 The staged build already contains it: Wine `ab1322f` on `vendor/wine` `winios/apps`, and Box64
 with 22 patches in `build/box64-ios-perf-lto-a12`. **The phone still has the build from
 `5654c50`.** So the first job with the phone is the test queue below, regression first.
@@ -110,6 +110,11 @@ the phone (`build/box64-ios-perf-lto-a12`) rebuilt with all 22 patches (`0001-00
 for before/after runs. `scripts/stage-all.sh --x64 --apps --dotnet` staged (CA bundle included) and
 the app compiles for iOS. Nothing installed. Combined Box64 on the Mac: tests/perf 0 mismatches
 (dynarec and interpreter), pe-atomics 85/83 of 91 as expected, pe-exceptions ok with 0 bad Rsp.
+
+**2026-12-22, midday: the queue below has run on the phone** (items 1 to 6; item 7 is the owner's).
+Results: `docs/m4/device-results.md`, last section. The phone now has this build plus 3 drawables and
+GnuTLS by default. Open from it: `suspend_context` crash, `brk #0xcafe` under a debugger, misaligned
+`lock` operations (CPU features reported as missing).
 
 ### Phone test queue for the next session (in this order)
 1. Install the staged build. Regression: Notepad++ x64 (no JIT and JIT), dnhello, wasapi, input

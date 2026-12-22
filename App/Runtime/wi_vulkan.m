@@ -46,14 +46,16 @@ static int readback_every(void) {
 }
 
 // ---- frame-pacing switches (environment, read once; docs/m4/frame-pacing.md) ---------------
-// Unset = the behaviour before these switches existed.
-//   WINIOS_VK_DRAWABLES=3     the layer's maximumDrawableCount is at least this (MoltenVK asks for
+// Unset = the defaults below.
+//   WINIOS_VK_DRAWABLES=2|3   the layer's maximumDrawableCount is at least this; default 3: with 2,
+//                             a present waits a whole extra refresh (Doom 30 instead of 35 fps on
+//                             the phone, 2026-12-22). 2 = as MoltenVK asks (MoltenVK asks for
 //                             its swapchain's image count; wined3d makes 2-image swapchains for one
 //                             back buffer). Only raises: with fewer drawables than images MoltenVK
 //                             would wait for a drawable that one of its own images still holds.
 //   WINIOS_VK_FLUSH=all|setters   all (default): [CATransaction flush] in every nextDrawable and in
 //                             the setters; setters: only in the setters
-static unsigned g_cfg_drawables;
+static unsigned g_cfg_drawables = 3;
 static bool g_cfg_flush_drawable = true;
 static double g_display_hz = 60;                         // wi_vulkan_set_display_rate
 
@@ -65,9 +67,9 @@ static void read_config(void) {
         if (n >= 2 && n <= 3) g_cfg_drawables = (unsigned)n;
         env = getenv("WINIOS_VK_FLUSH");
         if (env && !strcmp(env, "setters")) g_cfg_flush_drawable = false;
-        if (g_cfg_drawables || !g_cfg_flush_drawable)
+        if (g_cfg_drawables != 3 || !g_cfg_flush_drawable)
             wi_wine_log("vulkan: pacing switches: drawables at least %u, flush in nextDrawable %s",
-                        g_cfg_drawables ? g_cfg_drawables : 2, g_cfg_flush_drawable ? "on" : "off");
+                        g_cfg_drawables, g_cfg_flush_drawable ? "on" : "off");
     });
 }
 
@@ -290,7 +292,7 @@ static void read_back(id<MTLTexture> tex, unsigned sid, unsigned long frame) {
     [super setMaximumDrawableCount:use];
     [CATransaction flush];
     wi_wine_log("vulkan: surface %u maximumDrawableCount %lu%s", wi_id, (unsigned long)use,
-                use != count ? " (WINIOS_VK_DRAWABLES; MoltenVK asked for fewer)" : "");
+                use != count ? " (MoltenVK asked for fewer)" : "");
 }
 - (void)setColorspace:(CGColorSpaceRef)colorspace { [super setColorspace:colorspace]; [CATransaction flush]; }
 - (void)setPresentsWithTransaction:(BOOL)value { [super setPresentsWithTransaction:value]; [CATransaction flush]; }
