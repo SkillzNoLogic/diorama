@@ -1,0 +1,35 @@
+From c0ff415fcd2ba36e6db80acfe9ba035c4211742e Mon Sep 17 00:00:00 2001
+From: WiniOS <noreply@winios.invalid>
+Date: Tue, 22 Dec 2026 13:31:22 +1100
+Subject: [PATCH] WINIOS: ntdll: Check the address range in RtlIsEcCode().
+
+EcCodeBitMap has one bit for each 4 KB page of the 47-bit address space. RtlIsEcCode() read it with
+any value, so an address above that read past the map: normally an access violation. Stack walks
+(RtlWalkFrameChain, RtlVirtualUnwind2) pass return addresses they found on the stack. Their
+exception handler hides the fault, at the price of an exception round trip each time (195 in one
+200 s run of Steam's web helper); a program that calls RtlIsEcCode() itself crashes.
+
+is_emulated_code() on the Unix side already has such a check.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/ntdll/signal_arm64ec.c | 3 +++
+ 1 file changed, 3 insertions(+)
+
+diff --git a/dlls/ntdll/signal_arm64ec.c b/dlls/ntdll/signal_arm64ec.c
+index b82b183..830f57d 100644
+--- a/dlls/ntdll/signal_arm64ec.c
++++ b/dlls/ntdll/signal_arm64ec.c
+@@ -1448,6 +1448,9 @@ BOOLEAN WINAPI RtlIsEcCode( ULONG_PTR ptr )
+ {
+     const UINT64 *map = (const UINT64 *)NtCurrentTeb()->Peb->EcCodeBitMap;
+     ULONG_PTR page = ptr / page_size;
++
++    /* the map ends with the 47-bit address space; stack walks pass whatever they find on the stack */
++    if (ptr >> 47) return FALSE;
+     return (map[page / 64] >> (page & 63)) & 1;
+ }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

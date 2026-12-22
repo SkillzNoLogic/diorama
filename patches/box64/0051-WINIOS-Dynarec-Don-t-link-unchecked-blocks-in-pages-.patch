@@ -1,0 +1,181 @@
+From b5a29239456df13a1e3686e99ac885d56b3d4be0 Mon Sep 17 00:00:00 2001
+From: WiniOS <winios@localhost>
+Date: Tue, 22 Dec 2026 13:41:27 +1100
+Subject: [PATCH] WINIOS: Dynarec: Don't link unchecked blocks in pages that
+ can't be write-protected
+
+With 16 KB host pages, a host page that holds guest code and writable guest pages without code can't
+be write-protected. Its blocks are built to check their own hash (autocrc). A host page changes
+between the two modes: when all its writable pages hold code it is protected and its blocks are
+built without the check; a store then unprotects it and marks the blocks for a test.
+
+At that test (DBGetBlock) protectDB can find that the page can't be protected any more. The block
+was still linked as clean when its hash matched. From then on nothing noticed a change: no write
+protection, no check in the block, and V8 code ran from stale blocks.
+
+- DBGetBlock builds such a block again, which gives it the check.
+- protectDBJumpTable tests this again under the protection lock and does not link the block; it
+  returns whether it did, and the callers then keep the block marked.
+- fill_block does the same for a block whose page changed after pass 0 looked at it.
+
+The generic code has the same problem on Linux with 16 KB pages; signals.c is changed as well.
+
+tests/pe-smc "revalidated": 300 of 600 calls ran stale code before, 0 after.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/custommem.c                  | 32 ++++++++++++++++++++++++++++++--
+ src/dynarec/dynablock.c          | 14 ++++++++++----
+ src/dynarec/dynarec_native.c     |  4 +++-
+ src/include/custommem.h          |  3 ++-
+ src/libtools/signals.c           |  3 ++-
+ wine/box64ec/box64ec_exception.c |  4 ++--
+ 6 files changed, 49 insertions(+), 11 deletions(-)
+
+diff --git a/src/custommem.c b/src/custommem.c
+index a1360ab..0ac7602 100644
+--- a/src/custommem.c
++++ b/src/custommem.c
+@@ -2508,8 +2508,32 @@ static int applyDBHostPageProtection_locked(uintptr_t cur, uintptr_t bend, uint3
+     return 0;
+ }
+ 
+-// Remove the Write flag from an adress range, so DB can be executed safely
+-void protectDBJumpTable(uintptr_t addr, size_t size, void* jump, void* ref)
++static int hasNeverClean_locked(uintptr_t addr, size_t size)
++{
++    uintptr_t cur = ALIGN_DOWN(addr);
++    uintptr_t end = ALIGN(addr+size);
++    while (cur < end) {
++        uint32_t prot = 0;
++        uintptr_t bend = 0;
++        if (rb_get_end(memprot, cur, &prot, &bend) && (prot & PROT_NEVERCLEAN))
++            return 1;
++        cur = bend;
++    }
++    return 0;
++}
++
++// The write protection of these pages cannot be relied on: a block there must check itself (autocrc, always_test)
++int isNeverCleanDB(uintptr_t addr, size_t size)
++{
++    LOCK_PROT_READ();
++    int ret = hasNeverClean_locked(addr, size);
++    UNLOCK_PROT_READ();
++    return ret;
++}
++
++// Remove the Write flag from an adress range, so DB can be executed safely, and link the block. Returns 0 if it was
++// not linked because it needs a rebuild
++int protectDBJumpTable(uintptr_t addr, size_t size, void* jump, void* ref)
+ {
+     dynarec_log(LOG_DEBUG, "protectDBJumpTable %p -> %p\n", (void*)addr, (void*)(addr+size-1));
+ 
+@@ -2532,9 +2556,13 @@ void protectDBJumpTable(uintptr_t addr, size_t size, void* jump, void* ref)
+         }
+         cur = bend;
+     }
++    // a page that cannot be write-protected only runs blocks that check themselves
++    if (jump && !(*(dynablock_t**)((uintptr_t)jump - sizeof(void*)))->autocrc && hasNeverClean_locked(addr, size))
++        rebuild = 1;
+     if (jump && !rebuild)
+         setJumpTableIfRef64((void*)addr, jump, ref);
+     UNLOCK_PROT();
++    return !rebuild;
+ }
+ 
+ // Remove the Write flag from an adress range, so DB can be executed safely
+diff --git a/src/dynarec/dynablock.c b/src/dynarec/dynablock.c
+index c1643af..116a8b1 100644
+--- a/src/dynarec/dynablock.c
++++ b/src/dynarec/dynablock.c
+@@ -587,7 +587,10 @@ static dynablock_t* DBGetBlock_impl(x64emu_t* emu, uintptr_t addr, int create, i
+         #endif
+         uint32_t hash = X31_hash_code((void*)db->x64_readaddr, db->x64_size);
+         mutex_lock(&my_context->mutex_dyndump)?1:0;
+-        if(hash!=db->hash) {
++        // the protectDB above, or another block, may have found that the page cannot be write-protected: a block
++        // that does not check itself would run unchecked from now on, build it again
++        int rebuild = !is_inhotpage && !db->autocrc && !db->always_test && isNeverCleanDB((uintptr_t)db->x64_addr, db->x64_size);
++        if(hash!=db->hash || rebuild) {
+             if (is_inhotpage) {
+                 mutex_unlock(&my_context->mutex_dyndump);
+                 dynarec_log(LOG_DEBUG, "Cannot run block %p from %p:%p (hash:%X/%X, always_test:%d) for %p, hotpage\n", db, db->x64_addr, db->x64_addr + db->x64_size - 1, hash, db->hash, db->always_test, (void*)addr);
+@@ -623,10 +626,13 @@ static dynablock_t* DBGetBlock_impl(x64emu_t* emu, uintptr_t addr, int create, i
+                     #ifdef BOX64EC
+                     if(gen == getUnprotectGeneration()) {   // else it stays tested at each entry
+                     #endif
+-                    protectDBJumpTable((uintptr_t)db->x64_addr, db->x64_size, db->block, db->jmpnext);
+-                    #ifdef BOX64EC
++                    int linked = protectDBJumpTable((uintptr_t)db->x64_addr, db->x64_size, db->block, db->jmpnext);
++                    #ifndef BOX64EC
++                    if(!linked)
++                        MarkDynablock(db);
++                    #else
+                         // a write fault right before the publication may have unlinked it already
+-                        if(gen != getUnprotectGeneration())
++                        if(!linked || gen != getUnprotectGeneration())
+                             MarkDynablock(db);
+                     }
+                     #endif
+diff --git a/src/dynarec/dynarec_native.c b/src/dynarec/dynarec_native.c
+index e28e80c..35f00f5 100644
+--- a/src/dynarec/dynarec_native.c
++++ b/src/dynarec/dynarec_native.c
+@@ -1116,7 +1116,9 @@ static dynablock_t* fill_block64(dynarec_workspace_t* workspace, uintptr_t addr,
+     }
+     #ifdef BOX64EC
+     // also when it was unprotected and protected again meanwhile
+-    if(!is_inhotpage && (!isprotectedDB(addr, end-addr) || unprotect_gen != getUnprotectGeneration())) {
++    // or a page turned out not to be protectable after pass0 looked at it: DBGetBlock then builds the block again
++    if(!is_inhotpage && (!isprotectedDB(addr, end-addr) || unprotect_gen != getUnprotectGeneration() ||
++                         (!block->autocrc && !block->always_test && isNeverCleanDB(addr, end-addr)))) {
+     #else
+     if(!is_inhotpage && !isprotectedDB(addr, end-addr)) {
+     #endif
+diff --git a/src/include/custommem.h b/src/include/custommem.h
+index dd94c48..e60c40b 100644
+--- a/src/include/custommem.h
++++ b/src/include/custommem.h
+@@ -157,7 +157,8 @@ void* guest_sbrk(intptr_t inc);
+ void loadProtectionFromMap(void);
+ #ifdef DYNAREC
+ void protectDB(uintptr_t addr, size_t size);
+-void protectDBJumpTable(uintptr_t addr, size_t size, void* jump, void* ref);
++int protectDBJumpTable(uintptr_t addr, size_t size, void* jump, void* ref);
++int isNeverCleanDB(uintptr_t addr, size_t size);
+ void unprotectDB(uintptr_t addr, size_t size, int mark);    // if mark==0, the blocks are not marked as potentially dirty
+ void neverprotectDB(uintptr_t addr, size_t size, int mark);
+ int isprotectedDB(uintptr_t addr, size_t size);
+diff --git a/src/libtools/signals.c b/src/libtools/signals.c
+index 252289a..751be26 100644
+--- a/src/libtools/signals.c
++++ b/src/libtools/signals.c
+@@ -1016,7 +1016,8 @@ static void my_box64signalhandler_impl(int32_t sig, siginfo_t* info, void * ucnt
+                                 *(uint32_t*)JITRW(db->block + db->callrets[i].offs) = ARCH_NOP;
+                             ClearCache(db->block, db->size);
+                         }
+-                        protectDBJumpTable((uintptr_t)db->x64_addr, db->x64_size, db->block, db->jmpnext);
++                        if(!protectDBJumpTable((uintptr_t)db->x64_addr, db->x64_size, db->block, db->jmpnext))
++                            MarkDynablock(db);
+                     }
+                     return;
+                 } else {
+diff --git a/wine/box64ec/box64ec_exception.c b/wine/box64ec/box64ec_exception.c
+index f6d3b79..6eb6713 100644
+--- a/wine/box64ec/box64ec_exception.c
++++ b/wine/box64ec/box64ec_exception.c
+@@ -139,8 +139,8 @@ static void handle_dirty_callret(ARM64_NT_CONTEXT* arm_context, x64emu_t* emu, d
+             for (int i = 0; i < db->callret_size; ++i)
+                 *(uint32_t*)JITRW(db->block + db->callrets[i].offs) = ARCH_NOP;
+             ClearCache(db->block, db->size);
+-            protectDBJumpTable((uintptr_t)db->x64_addr, db->x64_size, db->block, db->jmpnext);
+-            if (generation != getUnprotectGeneration())
++            int linked = protectDBJumpTable((uintptr_t)db->x64_addr, db->x64_size, db->block, db->jmpnext);
++            if (!linked || generation != getUnprotectGeneration())
+                 MarkDynablock(db);
+         }
+         mutex_unlock(&my_context->mutex_dyndump);
+-- 
+2.54.0 (Apple Git-157)
+

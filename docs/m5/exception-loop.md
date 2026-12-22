@@ -426,3 +426,132 @@ the interpreter from the dynarec; it is not a check.
 The interpreter runs wrote about 1 GB of log each (box64ec output). Only excerpts are kept
 (`logs/interp2-excerpt.log`, `logs/interp3-excerpt.log`: exceptions, process starts, unhandled
 faults). Don't set `BOX64_LOG` for interpreter runs while disk space is low.
+
+## 12. Restarts: cause found and fixed (Steam-Web-Helper), 2026-12-22 13:00-14:00
+
+Mac only (host Wine, Steam not logged in). Same setup and counting as section 11, 200 s per run.
+
+### Verdict
+
+The V8 `CHECK`s and garbage pointers are **changed guest code that kept running from old translations**
+(stale dynarec blocks). V8 rewrites, moves and reuses JIT code pages all the time. Two causes:
+
+1. **box64ec used 4 KB host pages on the Mac** (`patches/box64/0050`). It takes the size from
+   `__wine_winios_host_page_size()` and fell back to 4096. The iOS Wine exports it (16384); **no host
+   Wine does**. Wine gives a 16 KB host page the union of its four 4 KB protections, so with one writable
+   neighbour a "write-protected" code page stayed writable: no fault, blocks not dropped. This part
+   existed only on our Mac setup.
+2. **A bug in the 16 KB mode itself** (`patches/box64/0051`), so by the code **on the phone too** (not run there). A block that was
+   valid but marked for a test was linked as clean although `protectDB` had just found that its page
+   can't be write-protected any more, and the block does not check itself (no `autocrc`). After that
+   nothing noticed a change.
+
+### Evidence
+
+- `--js-flags=--jitless` (V8 without JIT code): no crash in 2 runs, with the old box64ec.
+- The `CHECK`s at `+02e2e12f`, `+02e2e13c`, `+02e2e0fa` are in V8's deoptimizer (the return address is not
+  in optimized code), `+02e28c00` is an address-to-allocation lookup in V8's JIT page table: both fit an
+  old deopt exit running at an address that now holds other code. There are no symbols: these names come
+  from reading the disassembly.
+- A diagnostic box64ec that compares linked blocks with a copy of their x64 bytes logged 317 stale-block
+  reports in one 200 s run (`det1`), 4 KB pages. All were in a 16 KB page with at least one writable
+  4 KB guest page. With 16 KB pages: 2 left, both with the history "protected, store, tested, page not
+  protectable, linked anyway" (cause 2). With 0051: none in 200 s (`det4`).
+- `tests/pe-smc` (new) reproduces both without Steam, deterministically (below).
+
+### Steam runs
+
+"Starts" = `steamwebhelper_real.exe` starts, so crashes = starts - 1. All except the section 11 row with Wine 0042/0043.
+
+| Build | Mode | Starts per run | Crashes per run |
+|---|---|---|---|
+| section 11, 0001-0033 | dynarec | 7 | 6 |
+| 0001-0034 (`a-dyn1..3`) | dynarec | 4, 3, 4 | 3, 2, 3 |
+| 0001-0041 (`b-dyn1..2`) | dynarec | 7, 4 | 6, 3 |
+| 16 KB pages, without 0051 (`a-16k1`, `b-16k1..2`, `det16k`, `det3`, `c-dyn1..2`) | dynarec | 1, 1, 4, 1, 1, 1, 3 | 0, 0, 3, 0, 0, 0, 2 |
+| **+ 0050 + 0051 + Wine 0070** (`e-dyn1..5`) | dynarec | **1, 1, 1, 1, 1** | **0** |
+| the same, detector build (`det4`) | dynarec | 1 | 0 |
+| the same, 600 s (`e-long`) | dynarec | **1** | **0** |
+| 0001-0034 (`a-int1..2`) | interpreter | 1, 2 | 0, 1 |
+| 0001-0041 + 0050 + Wine 0070 (`c-int1..2`) | interpreter | 1, 1 | 0, 0 |
+
+Login window painted after 10.4 to 12.1 s in `e-dyn1..5` (10.0 to 11.9 s in `a-dyn1..3`), 71 and 73 s in the
+interpreter.
+
+`b-16k2` and `c-dyn2` show that 0050 alone is not enough. (ntdll was relinked in the same Wine build 27 s
+before the end of `b-16k2`, after its last crash.) The interpreter runs did not have 0051, which only
+changes dynarec code. `b-dyn1..2` ran on `sw-wine-diag`.
+Up to three runs were going at the same time, on a machine that other
+agents were using as well.
+
+Ruled out, one factor at a time, 0001-0034 or 0001-0041, 4 KB pages:
+
+| Changed | starts | Meaning |
+|---|---|---|
+| misaligned `lock` operations (0034 + Wine 0043) | 4, 3, 4 | fixed for real, but not the cause |
+| `SuspendThread` always fails (diagnostic kernelbase) | 5, 3 | not the sampling profiler or suspension |
+| 0040 + 0041 | 7, 4 | same |
+| V8 `--single-threaded` | 6 | not a race between V8 threads |
+| `BOX64_DYNAREC_DIRTY=1`, `=2` | 3, 5 | |
+| `BOX64_DYNAREC_NOHOTPAGE=1` | 6 | |
+| `BOX64_DYNAREC_CALLRET=0` | 2 | still the same `CHECK` |
+
+Not run, no longer needed: `BIGBLOCK`, `NATIVEFLAGS`, `FORWARD`, `X87DOUBLE`, `DF`, address ranges, a build
+without the fast paths 0011-0014.
+
+The ntdll export of 0043 is really used: `atomics-x86_64.exe mixed` (x86 and Wine code on one variable)
+passes 18 of 18 on the new Wine and fails 2 with the same box64ec on `el-wine-host`, which lacks it.
+
+### Interpreter
+
+`a-int2` crashed once, 1.6 s after the start (`RtlTryAcquireSRWLockExclusive` area, as interp3). The
+interpreter has no translations, so that is something else. Suspension at an ARM64EC address
+(`docs/m5/suspend-context.md`, fixed by 0040) fits, but was not proven for this crash. No crash in 2 runs with 0040.
+
+### `tests/pe-smc`
+
+x64 functions changed with plain stores after they were translated; checks that the new code runs.
+
+| Test | 0001-0041 | + 0050 | + 0051 |
+|---|---|---|---|
+| `neighbours_rwx` | **897 of 1200 stale** | 0 | 0 |
+| `neighbours_data` | **299 of 300** | 0 | 0 |
+| `all_pages_code` | 0 | 0 | 0 |
+| `revalidated` | **300 of 600** | **300 of 600** | 0 |
+| `crossing` | **299 of 300** | 0 | 0 |
+| `write_xor_exec` | 0 | 0 | 0 |
+| `recommit` | 0 | 0 | 0 |
+| `other_thread` | **299 of 300** | 0 | 0 |
+
+The interpreter passes all of them. Regressions with 0050 + 0051, dynarec and interpreter: `pe-atomics`
+328 of 328; `pe-exceptions` everything ok except `tcp_owner` (nsiproxy off in the template, as before).
+
+### Wine `patches/wine/apps/0070`: range check in `RtlIsEcCode`
+
+Addresses of 2^47 and above return FALSE. Tested with a small program: `RtlIsEcCode(0x201137d6b0000)`
+killed the process before, returns 0 after, no fault. The Steam logs here are filtered and don't show
+these faults before or after, so the effect on Steam was not measured.
+
+### Consequences
+
+- **Older Mac results with changing code** (.NET, V8, any JIT) ran with 4 KB pages: a crash there may be
+  cause 1, and the phone's 16 KB code path was not tested by them. `BOX64_HOST_PAGESIZE=16384` gives an
+  older box64ec the right mode.
+- 0051 is worth a phone test for .NET and Mono games as well.
+
+### Phone test (2026-12-22, passed)
+
+With 0001-0051 and Wine 0070: `smc-x86_64.exe` 8 of 8 with the dynarec and without JIT. `perf-x86_64` is not
+slower (geometric mean 103 % with JIT, native `memcpy_1M` 104 %), 0 mismatches. The build before 0051 was
+not run with this test on the phone, so that the phone had the bug is still only read from the code.
+
+### Open
+
+- Steam itself has not run on the phone. On the Mac it was only tested up to the login window, 200 s per run.
+- Linux Box64 with 16 KB pages has the same code (`signals.c`, `dynablock.c`): worth reporting upstream.
+
+### Directories
+
+`build/sw-steam` (`scripts/run.sh`, `count.py`, `logs/`), `sw-wine-host` + `sw-host-src` (lo-wine-host +
+FreeType + 0070), `sw-wine-diag` + `sw-diag-src` (suspend switch), `sw-box64-a` (0001-0034), `-b` (+ 0040,
+0041), `-c` (+ 0050), `-e` (+ 0051), `-d` (stale-block detector), `sw-box64-ios`, `sw-prefix0`.

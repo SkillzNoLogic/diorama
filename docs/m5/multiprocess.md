@@ -685,13 +685,12 @@ to the bottle list instead of the end screen and start the next program without 
 
 ## MP-2 status (2026-12-22)
 
-Branch `mp2-work` (worktree `build/mp2-repo`). Runs on the phone (table below);
-**the fix for programs with sound (0013) is Mac only and compiled for iOS so far.**
+On `main`. **Works on the phone, sound included** (tables below).
 
 **What there is**
 - `patches/wine/mp` 0001-0013 on winios/apps 5913063. All MP code in ntdll runs only for a process started
   with `__wine_main_inproc`; a one-slot build still uses `__wine_main` and the environment.
-- `scripts/stage-slots.sh` (`WINE_SLOTS=<n> scripts/stage-all.sh ...`, default 1). Slot 0 is `aarch64-unix/`,
+- `scripts/stage-slots.sh` (`WINE_SLOTS=<n> scripts/stage-all.sh ...`, default 3). Slot 0 is `aarch64-unix/`,
   slot k is `aarch64-unix/slot<k>/`: real files, own install names, own `mpzone.so`. The existing Xcode phase
   signs them (`find wine -name '*.so'`). **7.5 MB per extra slot** (14 libraries), 2.4 MB compressed.
 - `App/Runtime/wi_slots.c` (slot table, spawn, exit, signal router, reaper) and the session part of
@@ -711,6 +710,15 @@ Branch `mp2-work` (worktree `build/mp2-repo`). Runs on the phone (table below);
 | Doom three times, JIT, Vulkan, `-nosound` | all unloaded, 35 fps |
 | Doom with sound | **not unloaded**: `winecoreaudio.so` (and `ntdll.so`, `mpzone.so`, which it links) stayed, the sequence stopped |
 | `notepad.exe` after `notepad.exe` | failed (0x140000000 taken, STATUS_IMAGE_NOT_AT_BASE), fixed by 0012 |
+
+With 0012, 0013 and the merged build (Box64 0001-0051, Wine 0070), same phone, same day:
+
+| Run | Result |
+|---|---|
+| Doom six times, JIT, Vulkan, sound | all unloaded (5 unix libs closed each), 35 fps; 1257 MB free below 8 GB after it (1255 after three silent runs) |
+| Doom, Doom, `notepad.exe` | all unloaded |
+| `notepad.exe`, `notepad.exe`, `winemine.exe`, no JIT | all unloaded, `winemine.exe` relocated |
+| Doom with `-wine-slots=1` | as before |
 
 **Sound: cause and fix (0013).** mmdevapi loads the audio driver by name (`__wine_load_unix_lib`), not as the
 unix side of a builtin DLL, and on process exit it doesn't unload it. The teardown only went through the
@@ -747,13 +755,12 @@ and no `still loaded` line.
   left; all can still allocate from what is free.
 
 **Open**
-1. The phone: programs with sound, with patch 0013.
+1. Sideloadly signing of the slot copies; a person switching programs in the app by hand.
 2. Wine ends threads with a signal wherever they are. One that dies holding a lock of a shared library
    (MoltenVK, Metal, libc) can block the next program. Our own locks are safe, theirs are not.
 3. Memory primed by a debugger may not be mappable again after teardown, so each run with JIT may use up part
-   of the window below 8 GB. The log line `mem (...)` shows it per run. In the three Doom runs without sound the
-   reserved areas shrank from 3005 to 2514 to 1279 MB; not explained yet, longer sequences have to show
-   whether that goes on.
+   of the window below 8 GB. The log line `mem (...)` shows it per run. The size of the reserved areas goes up and down between
+   runs (six Dooms: 4221, 2241, 3194, 3747, 2884, 1313 MB); the free space below 8 GB stays the same.
 4. MoltenVK objects of an ended program are not freed (MoltenVK is shared and stays loaded).
 5. Child processes get no display (null driver) and there is no permanent system slot (MP-3, MP-4).
 6. A fatal error inside ntdll (`exit(1)`) still ends the app.

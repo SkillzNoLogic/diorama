@@ -1,0 +1,76 @@
+From bb4b0559abac9d6583bccc8c59c1aacae0a0daba Mon Sep 17 00:00:00 2001
+From: WiniOS <winios@localhost>
+Date: Tue, 22 Dec 2026 13:31:22 +1100
+Subject: [PATCH] WINIOS: Box64EC: Find the host page size when ntdll does not
+ export it
+
+Box64EC takes the host page size from __wine_winios_host_page_size() and fell back to 4096. A Wine
+without that export on a host with 16 KB pages (our Mac builds) then got 4 KB write protection for
+translated guest code. Wine gives a host page the union of its four 4 KB protections, so with one
+writable neighbour the page stayed writable: a store into the code did not fault, its blocks were
+not dropped, and the changed code ran from stale blocks. V8 rewrites and reuses code pages all the
+time: Steam's web helper died in a CHECK in V8's deoptimizer or JIT page table, or with a garbage
+pointer, every 10 to 110 s.
+
+Without the export, measure it: write-protect a buffer from 4 KB on and let a system call
+(NtQueryPerformanceCounter) write to it. That succeeds inside the first host page, and returns
+STATUS_ACCESS_VIOLATION without an exception behind it. BOX64_HOST_PAGESIZE still overrides it, and
+nothing changes where ntdll has the export (iOS).
+
+tests/pe-smc: 4 of 7 tests ran stale code before, 0 after.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ src/os/os_wine.c | 29 +++++++++++++++++++++++++++++
+ 1 file changed, 29 insertions(+)
+
+diff --git a/src/os/os_wine.c b/src/os/os_wine.c
+index f8e8e53..3c6bae9 100644
+--- a/src/os/os_wine.c
++++ b/src/os/os_wine.c
+@@ -296,6 +296,33 @@ static uint64_t winios_lock_cas(void* p, uint64_t val, uint64_t cmp, uint32_t si
+     return p_misaligned_cmpxchg(p, val, cmp, size);
+ }
+ 
++NTSYSAPI NTSTATUS NTAPI NtQueryPerformanceCounter(LARGE_INTEGER* counter, LARGE_INTEGER* frequency);
++
++// The host page size when ntdll does not export it. Windows and Wine always report 4 KB, but Wine can only give each
++// host page the union of its 4 KB protections. So write-protect everything above the first 4 KB of a writable buffer
++// and let a system call write there: that works up to the end of the first host page and fails with
++// STATUS_ACCESS_VIOLATION (no exception) after it. Too small a value here is not a performance detail: guest code
++// would be write-protected in 4 KB pages that stay writable, and changed code would run from stale blocks.
++static uintptr_t probe_host_pagesize(void)
++{
++    const SIZE_T total = 0x20000;
++    void* base = NULL;
++    SIZE_T size = total;
++    uintptr_t pagesize = 4096;
++    ULONG old;
++
++    if (NtAllocateVirtualMemory(NtCurrentProcess(), &base, 0, &size, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE))
++        return pagesize;
++    void* addr = (char*)base + 4096;
++    size = total - 4096;
++    if (!NtProtectVirtualMemory(NtCurrentProcess(), &addr, &size, PAGE_READONLY, &old))
++        while (pagesize < 65536 && !NtQueryPerformanceCounter((LARGE_INTEGER*)((char*)base + pagesize), NULL))
++            pagesize *= 4;
++    size = 0;
++    NtFreeVirtualMemory(NtCurrentProcess(), &base, &size, MEM_RELEASE);
++    return pagesize;
++}
++
+ void Box64EC_InitHostMemory(HMODULE ntdll)
+ {
+     winios_host_page_size_t p_page_size = NULL;
+@@ -316,6 +343,8 @@ void Box64EC_InitHostMemory(HMODULE ntdll)
+         pagesize = strtoull(env, NULL, 0);
+     else if (p_page_size)
+         pagesize = p_page_size();
++    else
++        pagesize = probe_host_pagesize();
+     if (pagesize < 4096 || (pagesize & (pagesize - 1)) || pagesize > 65536)
+         pagesize = 4096;
+     box64_pagesize = pagesize;
+-- 
+2.54.0 (Apple Git-157)
+

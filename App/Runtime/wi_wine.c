@@ -898,6 +898,10 @@ static void finish_session(unsigned serial, bool all_gone) {
         g_can_launch_again = true;
     } else if (g_log_fd >= 0) fsync(g_log_fd);
     if (g_session_callback) g_session_callback(&r);
+    else {      // nobody would start another program (-wine-hello, -wine-gui): end with it, as with one slot
+        wi_wine_log("no session callback: the app ends with the program");
+        exit(r.abnormal ? 1 : r.exit_code);
+    }
 }
 
 static void session_process_ended(const wi_slot_result *slot, int running) {

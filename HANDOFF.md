@@ -115,8 +115,15 @@ the app compiles for iOS. Nothing installed. Combined Box64 on the Mac: tests/pe
 Results: `docs/m4/device-results.md`, last section. The phone now has this build plus 3 drawables and
 GnuTLS by default. Three bugs it found are **fixed on the phone the same day**: the
 `suspend_context` crash and the `brk #0xcafe` stop under a debugger (Box64 0040/0041), and misaligned
-`lock` operations (Wine 0042/0043, Box64 0034). `build/box64-ios-perf-lto-a12` has all 25 patches and
+`lock` operations (Wine 0042/0043, Box64 0034). `build/box64-ios-perf-lto-a12` has all 27 patches and
 is what the phone runs.
+
+**Same day, afternoon, both on the phone:**
+- **MP-2: one program after another in one app run** (3 slots by default, `-run-then=`): six Dooms with sound in a
+  row. `docs/m5/multiprocess.md`, MP-2 status.
+- **Changed code ran from old translations** (Box64 0050/0051, Wine 0070; `tests/pe-smc`): this was Steam's web
+  helper restarting on the Mac. It now stays up (10 min, Mac only). `docs/m5/exception-loop.md` section 12.
+- Next: MP-3 (a child process with a window), then steamcmd and Steam in the app.
 
 ### Phone test queue for the next session (in this order)
 1. Install the staged build. Regression: Notepad++ x64 (no JIT and JIT), dnhello, wasapi, input
@@ -138,9 +145,9 @@ is what the phone runs.
 - (Fixed 2026-12-22, Box64 0040.) **Interpreter crash in `exceptions-x86_64.exe suspend_context`** (GetThreadContext of a
   suspended thread, interpreter mode): also with the old 0001-0010 build, so not from tonight's
   patches; matters for .NET's GC and crash reporters. Not yet looked at.
-- Multi-process MP-2: slots in the app (`wi_wine.c`, staging), then MP-3 (two processes on the
+- (MP-2 done 2026-12-22.) Multi-process MP-3 (two processes on the
   phone). Spike the iOS extension-process fallback (D0) early. `docs/m5/multiprocess.md`.
-- Steam: web helper restarts every 30-80 s on box64ec: memory corruption in both modes (not
+- (Fixed on the Mac 2026-12-22, Box64 0051.) Steam: web helper restarts every 30-80 s on box64ec: memory corruption in both modes (not
   STRONGMEM, not CALLRET); first suspect: `lock` ops crossing 16 bytes (next item). Next steps in
   `docs/m5/exception-loop.md` section 11. `.box64rc` cannot set `BOX64_DYNAREC` per process.
   Wine's ARM64EC `RtlIsEcCode` needs a range check (195 handled faults per run).
