@@ -1,0 +1,122 @@
+From 24325bb432d5063e016800b1e4a4e59fd6d30860 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 15:45:20 +1100
+Subject: [PATCH 21/21] ntdll: Map large sections of unaligned images from
+ files that the host keeps
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/virtual.c | 90 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 90 insertions(+)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index cf03f9f..e576d0a 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -3460,6 +3460,92 @@ static IMAGE_BASE_RELOCATION *process_relocation_block( char *page, IMAGE_BASE_R
+ }
+ 
+ 
++/***********************************************************************
++ *           map_section_from_cache
++ *
++ * Sections of most x64 images start at file offsets that are not a multiple of the host's 16 KB
++ * pages. Reading them makes private memory of all their code and constants, which counts against
++ * the app's memory limit. The host can name a directory (WINIOS_IMAGE_CACHE) for files that hold
++ * the whole host pages of a section; those are mapped, so that the pages stay clean until they are
++ * written to (relocations, imports). Returns FALSE if that is not possible: read the section then.
++ * virtual_mutex must be held by caller.
++ */
++static BOOL map_section_from_cache( struct file_view *view, int fd, const struct stat *st,
++                                    size_t start, size_t size, off_t offset )
++{
++#ifdef __APPLE__
++    static const size_t min_size = 0x40000;
++    const char *dir = getenv( "WINIOS_IMAGE_CACHE" );
++    char *addr = (char *)view->base + start, *end = addr + size;
++    char *first = (char *)ROUND_SIZE( 0, addr, host_page_mask ), *last = ROUND_ADDR( end, host_page_mask );
++    char name[1100], temp[1140];
++    struct stat cst;
++    size_t len;
++    int cache;
++
++    if (!dir || !dir[0] || last <= first || (len = last - first) < min_size) return FALSE;
++    if (offset + size > st->st_size) return FALSE;
++
++    if (snprintf( name, sizeof(name), "%s/%llx-%llx-%llx-%llx-%llx-%llx-%zx", dir, (long long)st->st_dev,
++                  (long long)st->st_ino, (long long)st->st_size,
++                  st->st_mtimespec.tv_sec * 1000000000ll + st->st_mtimespec.tv_nsec,
++                  st->st_ctimespec.tv_sec * 1000000000ll + st->st_ctimespec.tv_nsec,
++                  (long long)(offset + (first - addr)), len ) >= sizeof(name)) return FALSE;
++
++    if ((cache = open( name, O_RDONLY | O_CLOEXEC )) == -1 || fstat( cache, &cst ) || cst.st_size != len)
++    {
++        static const size_t chunk = 0x100000;
++        size_t pos = 0;
++        char *buffer;
++        int out;
++
++        if (cache != -1) close( cache );
++        snprintf( temp, sizeof(temp), "%s.%lx.tmp", name, (long)(ULONG_PTR)NtCurrentTeb() );
++        if (!(buffer = malloc( chunk ))) return FALSE;
++        if ((out = open( temp, O_RDWR | O_CREAT | O_TRUNC | O_CLOEXEC, 0600 )) == -1)
++        {
++            free( buffer );
++            return FALSE;
++        }
++        while (pos < len)
++        {
++            size_t count = min( chunk, len - pos );
++            if (pread( fd, buffer, count, offset + (first - addr) + pos ) != count) break;
++            if (pwrite( out, buffer, count, pos ) != count) break;
++            pos += count;
++        }
++        free( buffer );
++        /* the name must not become visible on disk before the data */
++        if (pos < len || fcntl( out, F_BARRIERFSYNC ) == -1 || rename( temp, name ))
++        {
++            WARN_(module)( "could not write %s: %s\n", debugstr_a(name), strerror(errno) );
++            unlink( temp );
++            close( out );
++            return FALSE;
++        }
++        cache = out;
++    }
++    else futimes( cache, NULL );  /* the host removes files that were not used for long */
++
++    mprotect( ROUND_ADDR( addr, page_mask ), ROUND_SIZE( addr, size, page_mask ), PROT_READ | PROT_WRITE );
++    WINIOS_FORGET_EXEC( first, len );
++    if (mmap( first, len, PROT_READ | PROT_WRITE, MAP_FIXED | MAP_PRIVATE, cache, 0 ) == MAP_FAILED)
++    {
++        ERR_(module)( "could not map %s: %s\n", debugstr_a(name), strerror(errno) );
++        close( cache );
++        return FALSE;
++    }
++    close( cache );
++    pread( fd, addr, first - addr, offset );
++    pread( fd, last, end - last, offset + (last - addr) );
++    TRACE_(module)( "%p-%p mapped from the image cache\n", first, last );
++    return TRUE;
++#else
++    return FALSE;
++#endif
++}
++
++
+ /***********************************************************************
+  *           map_image_into_view_impl
+  *
+@@ -3629,6 +3715,10 @@ static NTSTATUS map_image_into_view_impl( struct file_view *view, const UNICODE_
+         if (image_overlaps_run( ptr + sec[i].VirtualAddress, file_size ))
+             /* code, or data sharing a host page with code: read it in through the alias */
+             image_pread( fd, ptr + sec[i].VirtualAddress, file_size, file_start );
++        else if ((file_start & host_page_mask) &&
++                 (image_info->machine == IMAGE_FILE_MACHINE_AMD64 || !(sec[i].Characteristics & IMAGE_SCN_MEM_EXECUTE)) &&
++                 map_section_from_cache( view, fd, &st, sec[i].VirtualAddress, file_size, file_start ))
++            ;  /* done */
+         else if (map_file_into_view( view, fd, sec[i].VirtualAddress, file_size, file_start,
+                                      VPROT_COMMITTED | VPROT_READ | VPROT_WRITECOPY,
+                                      removable ) != STATUS_SUCCESS)
+-- 
+2.54.0 (Apple Git-157)
+

@@ -255,8 +255,11 @@ HELLO="$ROOT/tests/pe-hello/build/hello-aarch64.exe"
   -o "$OUT/tests/hello-aarch64-64k.exe" "$ROOT/tests/pe-hello/hello.c"
 if [ $X64 = 1 ]; then
   [ -f "$BOX64EC" ] || { echo "--x64: no $BOX64EC (scripts/build-box64-ios.sh)" >&2; exit 1; }
-  # Not stripped: box64ec's symbols make Wine/lldb backtraces readable (size: ~17 MB).
-  cp "$BOX64EC" "$OUT/wine/lib/wine/aarch64-windows/xtajit64.dll"
+  # Debug sections of a PE file are mapped with it: 24 MB of private memory in every x64 process, and
+  # dbghelp reads them all into its heap for programs with a crash reporter (steamcmd: 100 MB more).
+  # Symbols for a backtrace: the file in build/ has them, at the same addresses.
+  if [ $STRIP = 1 ]; then "$LLVM/llvm-strip" --strip-debug -o "$OUT/wine/lib/wine/aarch64-windows/xtajit64.dll" "$BOX64EC"
+  else cp "$BOX64EC" "$OUT/wine/lib/wine/aarch64-windows/xtajit64.dll"; fi
   echo "x64: $BOX64EC ($(git -C "$ROOT/vendor/box64" rev-parse --short HEAD 2>/dev/null)) -> xtajit64.dll" >> "$MAN"
   for t in hello-x86_64.exe hello-arm64ec.exe; do
     [ -f "$ROOT/tests/pe-hello/build/$t" ] && cp "$ROOT/tests/pe-hello/build/$t" "$OUT/tests/"

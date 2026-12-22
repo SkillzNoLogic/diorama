@@ -1,0 +1,25 @@
+From: WiniOS <winios@localhost>
+Date: Tue, 22 Dec 2026 15:40:00 +1100
+Subject: [PATCH] [WINIOS] Box64EC: Compact jump table (SAVE_MEM)
+
+A page of 16 KB with any translated code in it had a table of 128 KB, all of it
+written: 150 MB for steamcmd, whose code cache is 24 MB. SAVE_MEM has leaves of
+8 KB for 1 KB of code and one more level.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+--- a/wine/box64ec/CMakeLists.txt	2026-12-22 15:35:10
++++ b/wine/box64ec/CMakeLists.txt	2026-12-22 15:35:10
+@@ -35,6 +35,12 @@
+         message(STATUS "box64ec: KUSER_SHARED_DATA redirect 0x7ffe0000 -> ${WINIOS_USD_ADDRESS}")
+     endif()
+     # in front of llvm-mingw's headers: wraps winnt.h so NtCurrentTeb() does not read x18
++    # The compact jump table (custommem.h): a leaf of 8 KB for 1 KB of guest code instead of 128 KB
++    # for 16 KB; every entry of a leaf is written when the first block of code in it runs.
++    option(WINIOS_SAVE_MEM "WiniOS: compact jump table, one more load per indirect jump" ON)
++    if(WINIOS_SAVE_MEM)
++        list(APPEND BOX64EC_WINIOS_DEFINITIONS SAVE_MEM)
++    endif()
+     set(BOX64EC_WINIOS_INCLUDES "${CMAKE_CURRENT_SOURCE_DIR}/../winios/include" "${WINIOS_SHARED_DIR}")
+ endif()
+ 

@@ -1,0 +1,33 @@
+From 7eb5300a7cb5ffeb90064a9ec83e6198493cebf3 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 15:45:20 +1100
+Subject: [PATCH 20/21] winios: No window surface for the desktop window
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/wineuikit.drv/window.c | 9 +++++++++
+ 1 file changed, 9 insertions(+)
+
+diff --git a/dlls/wineuikit.drv/window.c b/dlls/wineuikit.drv/window.c
+index 01c4d95..a6a2496 100644
+--- a/dlls/wineuikit.drv/window.c
++++ b/dlls/wineuikit.drv/window.c
+@@ -266,6 +266,15 @@ BOOL UIKIT_CreateWindowSurface( HWND hwnd, BOOL layered, const RECT *surface_rec
+     TRACE( "hwnd %p, layered %u, surface_rect %s, surface %p\n", hwnd, layered, wine_dbgstr_rect( surface_rect ), surface );
+ 
+     if ((previous = *surface) && previous->funcs == &uikit_surface_funcs) return TRUE;
++    /* The desktop window shows one colour, which the app fills in by itself. A surface for it is as large
++     * as the screen (12 MB, and as much again in the app), also for programs without any window. Keep the
++     * caller's dummy: what a program draws on the desktop itself isn't seen. */
++    if (previous && hwnd == NtUserGetDesktopWindow())
++    {
++        static int paint = -1;
++        if (paint < 0) paint = getenv( "WINIOS_DESKTOP_SURFACE" ) != NULL;
++        if (!paint) return TRUE;
++    }
+     if (previous) window_surface_release( previous );
+     *surface = create_surface( hwnd, surface_rect );
+     return TRUE;
+-- 
+2.54.0 (Apple Git-157)
+

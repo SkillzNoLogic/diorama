@@ -50,6 +50,7 @@ static os_unfair_lock g_lock = OS_UNFAIR_LOCK_INIT;   // everything down to g_st
 static int g_width, g_height, g_dpi;
 static uint32_t *g_front;          // the desktop image
 static bool g_have_image;
+static bool g_blank;               // nothing but the desktop colour so far: g_front is not written yet
 static struct rect g_dirty;        // since the last wi_display_copy_image()
 static struct window *g_windows;
 static struct layer *g_layers;
@@ -205,6 +206,14 @@ static void composite(const struct rect *damage) {
     struct window *w;
     if (!g_front || !intersect(&rect, damage, &screen)) return;
     double t = now();
+    if (g_blank) {
+        bool any = false;
+        for (w = g_windows; w && !any; w = w->next) any = w->visible && w->bits;
+        if (!any) { add_rect(&g_dirty, &rect); return; }
+        g_blank = false;
+        for (size_t i = 0, n = (size_t)g_width * (size_t)g_height; i < n; i++) g_front[i] = DESKTOP_FILL_COLOR;
+        rect = screen;
+    }
 
     // start with the highest opaque window that covers the whole rectangle
     int count = (int)g_zorder_count, first = count;
@@ -559,6 +568,7 @@ int wi_display_install(int slot, const char *unix_dir) {
         first = true;
         g_front = calloc((size_t)g_width * (size_t)g_height, sizeof *g_front);
         g_have_image = g_window_shown = false;
+        g_blank = true;
         g_dirty = (struct rect){ 0, 0, 0, 0 };
         g_claim = -1;
         memset(&g_stats, 0, sizeof g_stats);
@@ -672,12 +682,22 @@ CGImageRef wi_display_copy_image(CGRect *dirty) {
     if (dirty) *dirty = CGRectZero;
     sigset_t old = wi_lock(&g_lock);
     int width = g_width, height = g_height;
-    bool have = g_front && g_have_image;
+    bool have = g_front && g_have_image, blank = g_blank;
+    if (blank) g_dirty = (struct rect){ 0, 0, 0, 0 };
     wi_unlock(&g_lock, old);
     if (!have) return NULL;
+    if (blank) {        // one colour: a small image of the same shape
+        int a = width, b = height;
+        while (b) { int c = a % b; a = b; b = c; }
+        width /= a;
+        height /= a;
+        if (dirty) *dirty = CGRectMake(0, 0, width * a, height * a);
+    }
     size_t bytes = (size_t)width * (size_t)height * 4;
     uint32_t *copy = malloc(bytes);
     if (!copy) return NULL;
+    if (blank) for (size_t i = 0; i < bytes / 4; i++) copy[i] = DESKTOP_FILL_COLOR;
+    else {
     old = wi_lock(&g_lock);
     // The program can have ended meanwhile, and the next one can have another desktop size.
     have = g_front && g_have_image && g_width == width && g_height == height;
@@ -689,6 +709,7 @@ CGImageRef wi_display_copy_image(CGRect *dirty) {
     }
     wi_unlock(&g_lock, old);
     if (!have) { free(copy); return NULL; }
+    }
 
     CGDataProviderRef provider = CGDataProviderCreateWithData(NULL, copy, bytes, release_copy);
     CGColorSpaceRef space = CGColorSpaceCreateDeviceRGB();

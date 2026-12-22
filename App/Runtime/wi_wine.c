@@ -5,6 +5,9 @@
 #include "wi_signed.h"
 #include "wi_display.h"
 #include "wi_slots.h"
+#include "wi_mem.h"
+#include <dirent.h>
+#include <time.h>
 #include "winios_host.h"
 
 #include <copyfile.h>
@@ -897,6 +900,7 @@ static void finish_session(unsigned serial, bool all_gone) {
     char jit[640];
     wi_jit_status_line(jit, sizeof jit);
     wi_wine_log("jit: final: %s", jit);
+    wi_mem_watch_stop();
     log_memory("after the session");
     r.can_launch = clean;
     if (!clean && !all_gone) strlcat(r.detail, "; processes it started are still running", sizeof r.detail);
@@ -952,6 +956,35 @@ int wi_wine_end_session(void) {
     return wi_slots_end_all(kill_all_processes);
 }
 
+/// A directory in Caches (iOS may empty it) for ntdll's map_section_from_cache(): large parts of
+/// programs in files that can be mapped, so that they don't count as the app's memory.
+/// -wine-image-cache=off: without it.
+static void set_image_cache(void) {
+    const char *home = getenv("HOME"), *arg = launch_arg("wine-image-cache");
+    char dir[1024], path[1400];
+    unsetenv("WINIOS_IMAGE_CACHE");
+    if (!home || (arg && !strcmp(arg, "off"))) return;
+    snprintf(dir, sizeof dir, "%s/Library/Caches/images", home);
+    if (mkdir(dir, 0700) && errno != EEXIST) return;
+    DIR *d = opendir(dir);
+    if (!d) return;
+    long long total = 0;
+    int files = 0, removed = 0;
+    for (struct dirent *e; (e = readdir(d));) {
+        struct stat st;
+        if (e->d_name[0] == '.') continue;
+        snprintf(path, sizeof path, "%s/%s", dir, e->d_name);
+        if (lstat(path, &st) || !S_ISREG(st.st_mode)) continue;
+        // not used for two weeks, or left behind by a run that was cut off
+        if (time(NULL) - st.st_mtime > (strstr(e->d_name, ".tmp") ? 3600 : 14 * 86400)) { removed += !unlink(path); continue; }
+        total += st.st_size;
+        files++;
+    }
+    closedir(d);
+    setenv("WINIOS_IMAGE_CACHE", dir, 1);
+    wi_wine_log("image cache: %d files, %lld MB, %d old ones removed", files, total >> 20, removed);
+}
+
 /// The part of a launch that differs from the one-program way: server, then the slot.
 static int launch_in_slot(const wi_wine_options *o, const char *prefix_dir, const char *exe,
                           int argc, const char *const *argv, const char *server_path, const char *nls_dir) {
@@ -980,6 +1013,7 @@ static int launch_in_slot(const wi_wine_options *o, const char *prefix_dir, cons
     wi_slots_set_server_port(port());
     wi_wine_log("wineserver: running in-process, client fd %d, port %u (passed as arguments)", client_fd, port());
     log_memory("before the program");
+    wi_mem_watch((int)(launch_arg_mb("wine-mem-log", 0) >> 20));
 
     char **args = calloc((size_t)argc + 3, sizeof *args);
     if (!args) { set_error("out of memory"); return -1; }
@@ -1060,6 +1094,7 @@ int wi_wine_launch_ex(const wi_wine_options *o, const char *prefix_dir,
     // 3. Environment (before the server: it reads WINEPREFIX only through prefix_dir).
     setenv("WINEPREFIX", prefix_dir, 1);
     if (o->winedebug) setenv("WINEDEBUG", o->winedebug, 1);
+    set_image_cache();
     if (!getenv("LANG")) setenv("LANG", "en_US.UTF-8", 1);
     setenv("USER", "winios", 1);   // must match the template's user profile (C:\\users\\winios)
     unsetenv("WINEDLLPATH");  // dll_dir comes from ntdll.so's location in the bundle

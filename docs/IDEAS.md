@@ -351,3 +351,24 @@ Multi-process and Steam (`docs/m5/`):
 - HTTPS: make `WINE_GNUTLS=1` the default after the phone test; TLS 1.3 by default later; GMP
   assembly if handshakes are slow; send the crypt32 partial-chain fix (0032) and the TLS 1.3
   reporting lines upstream.
+
+## Steam: only what the game needs while a game runs (owner's idea, 2026-12-22)
+
+When a game has started, end every Steam process that the game doesn't need; bring them back when it ends.
+
+| Process | While a game runs |
+|---|---|
+| `steam.exe` | **stays**: the game's `steam_api64.dll` talks to it (`SteamAPI_Init`, ownership, cloud saves, achievements) |
+| `steamwebhelper.exe` | can go: it draws Steam's windows. The largest one: 870 MB with `--single-process` (Mac, `docs/m5/steam.md`) |
+| `steamservice.exe`, driver queries, error reporter | never started in the first place |
+
+- **Problem:** `steam.exe` starts the web helper again within 1 s when it dies (`steam.md`). So ending it is not enough:
+  Wine has to hold back that start while the game runs (`CreateProcess` of `steamwebhelper.exe` waits or fails), and let it
+  through after the game. To be measured: does `steam.exe` stay calm for hours without it, or log out or exit?
+- If it doesn't: suspend the web helper instead of ending it. That frees no memory at once, but iOS can compress its pages,
+  and it uses no CPU.
+- Lost while the game runs: Steam's windows, friends, and dialogs that need them (cloud conflict, purchase). A way to bring
+  them back from the session menu is needed.
+- When: only after the game has its first window and `SteamAPI_Init` is through, because launch dialogs (first-time setup,
+  cloud sync) need the web helper.
+- Also frees a slot and about 80 GB of address space for the game.
