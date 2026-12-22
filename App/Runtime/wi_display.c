@@ -21,7 +21,7 @@
 
 #define MAX_SLOTS 32
 #define SLOT_BIT(k) (1u << (k))
-#define DESKTOP_FILL_COLOR 0xff3a6ea5u    // until the desktop window has painted (Windows' default blue)
+#define DESKTOP_FILL_COLOR 0xff256f95u    // COLOR_BACKGROUND of the prefix; the driver has no surface for the desktop window
 
 struct rect { int left, top, right, bottom; };
 
