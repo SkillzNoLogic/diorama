@@ -238,23 +238,23 @@ extension PEInfo {
         case .prefers32Bit:
             return .blocked(".NET program set to \"prefer 32-bit\": Windows runs it as a 32-bit program, and 32-bit programs aren't supported yet.")
         case .unknown32:
-            return .blocked("32-bit .NET program, or one added by an older WiniOS: add it again to check whether it can run as 64-bit.")
+            return .blocked("32-bit .NET program, or one added by an older Diorama: add it again to check whether it can run as 64-bit.")
         case .notDotNet, .native, .anyCPU:
             break
         }
         if isDotNet, machine == .arm64 || machine == .arm64ec {
-            return .blocked(".NET program built for ARM64 only: WiniOS runs .NET programs as x64. Look for the x64 or \"Any CPU\" version.")
+            return .blocked(".NET program built for ARM64 only: Diorama runs .NET programs as x64. Look for the x64 or \"Any CPU\" version.")
         }
         if isDotNet, processMachine == .x64 {
             // Wine Mono is x86-64 code: it runs through Box64 whatever the program's own target.
-            guard dotNet else { return .blocked(".NET program: this build of WiniOS has no .NET runtime (Wine Mono).") }
+            guard dotNet else { return .blocked(".NET program: this build of Diorama has no .NET runtime (Wine Mono).") }
             if !jitAttached && !signedCode { return .blocked("Needs JIT, and this build has no signed Wine code to run without it.") }
             return jitAttached ? .ready(".NET program: runs through Wine Mono and Box64 with JIT.")
                                : .warning(".NET program: runs through Wine Mono without JIT, in the Box64 interpreter (slow).")
         }
         switch machine {
         case .unknown:
-            return .blocked("Not built for a processor WiniOS can run.")
+            return .blocked("Not built for a processor Diorama can run.")
         case .x86:
             return .blocked("32-bit programs aren't supported yet. Look for a 64-bit (x64) version.")
         case .x64:
@@ -263,7 +263,7 @@ extension PEInfo {
             return .blocked("Needs JIT, and this build has no signed Wine code to run without it.")
         case .arm64, .arm64ec:
             if wineOwn {
-                if signedCode || jitAttached { return .ready("Comes with WiniOS: runs at full speed, no JIT needed.") }
+                if signedCode || jitAttached { return .ready("Comes with Diorama: runs at full speed, no JIT needed.") }
                 return .blocked("Needs JIT, and this build has no signed Wine code to run without it.")
             }
             if !jitAttached { return .blocked("ARM64 programs need JIT. Enable it on the JIT screen first.") }

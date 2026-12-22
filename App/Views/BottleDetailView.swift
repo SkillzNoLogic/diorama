@@ -93,7 +93,7 @@ struct BottleDetailView: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(wi_wine_slot_count() > 1 ? "The Windows program stops at once and unsaved changes are lost."
-                 : "The Windows program stops at once and unsaved changes are lost. WiniOS closes with it: one Windows session per app launch.")
+                 : "The Windows program stops at once and unsaved changes are lost. Diorama closes with it: one Windows session per app launch.")
         }
     }
 
@@ -134,7 +134,7 @@ struct BottleDetailView: View {
             } header: {
                 Text("Included programs")
             } footer: {
-                Text("These come with WiniOS and run at full speed without JIT.")
+                Text("These come with Diorama and run at full speed without JIT.")
             }
         }
     }
@@ -177,7 +177,7 @@ struct BottleDetailView: View {
             Text("Programs")
         } footer: {
             if !bottle.programs.isEmpty {
-                Text("One Windows program runs per app launch. When it ends, WiniOS closes; open it again to see how the run went.")
+                Text("One Windows program runs per app launch. When it ends, Diorama closes; open it again to see how the run went.")
             }
         }
     }

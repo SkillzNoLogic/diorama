@@ -33,7 +33,7 @@ struct InputProfilesView: View {
                 Button { newProfile() } label: { Label("New profile", systemImage: "plus") }
                 Button { importing = true } label: { Label("Import from Files…", systemImage: "square.and.arrow.down") }
             } footer: {
-                Text("Profiles are JSON files (format in the WiniOS notes, docs/m4/input.md): export one to share it or to edit it on a computer.")
+                Text("Profiles are JSON files (format in the Diorama notes, docs/m4/input.md): export one to share it or to edit it on a computer.")
             }
         }
         .navigationTitle("Touch controls")

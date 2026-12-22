@@ -76,7 +76,7 @@ enum PerformanceProfiles {
             if !name.hasPrefix("BOX64_") {
                 name = known["BOX64_" + name] != nil ? "BOX64_" + name : "BOX64_DYNAREC_" + name
             }
-            guard let range = known[name] else { notes.append("\(item[..<eq]): not a Box64 setting WiniOS knows"); continue }
+            guard let range = known[name] else { notes.append("\(item[..<eq]): not a Box64 setting Diorama knows"); continue }
             guard let n = Int(value), range.contains(n) else {
                 notes.append("\(name)=\(value): must be a number from \(range.lowerBound) to \(range.upperBound)"); continue
             }

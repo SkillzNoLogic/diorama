@@ -12,11 +12,11 @@ struct AboutView: View {
     var body: some View {
         List {
             Section {
-                LabeledContent("WiniOS", value: version)
+                LabeledContent("Diorama", value: version)
                 LabeledContent("Wine runtime", value: Runtime.isInstalled ? "Wine 12.0-rc3 (iOS port)" : "Not bundled in this build")
                 LabeledContent("Runs without JIT", value: Runtime.hasSignedCode ? "Yes (signed code, x64 interpreter)" : "No")
             } footer: {
-                Text("WiniOS runs Windows programs with Wine and translates x86-64 code with Box64. It is not affiliated with Microsoft, CodeWeavers or the Wine project.\n\nWiniOS is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License, version 3 or (at your option) any later version. It comes with ABSOLUTELY NO WARRANTY; see the licence under Acknowledgements.")
+                Text("Diorama runs Windows programs with Wine and translates x86-64 code with Box64. It is not affiliated with Microsoft, CodeWeavers or the Wine project.\n\nDiorama is free software: you can redistribute it and/or modify it under the terms of the GNU General Public License, version 3 or (at your option) any later version. It comes with ABSOLUTELY NO WARRANTY; see the licence under Acknowledgements.")
             }
             Section {
                 ForEach(Acknowledgement.components) { item in
@@ -30,7 +30,7 @@ struct AboutView: View {
             } header: {
                 Text("Acknowledgements")
             } footer: {
-                Text("Wine is free software under the GNU Lesser General Public License. This app loads Wine as separate libraries (the wine folder and Frameworks/libwineserver_inproc.dylib inside the app), which you may replace with your own build. The Wine source this build uses is Wine 12.0-rc3 plus the patch series in the WiniOS source repository (patches/wine); the Box64 changes are in patches/box64.")
+                Text("Wine is free software under the GNU Lesser General Public License. This app loads Wine as separate libraries (the wine folder and Frameworks/libwineserver_inproc.dylib inside the app), which you may replace with your own build. The Wine source this build uses is Wine 12.0-rc3 plus the patch series in the Diorama source repository (patches/wine); the Box64 changes are in patches/box64.")
             }
             let bundled = Acknowledgement.bundledLicenseFiles
             if !bundled.isEmpty {
@@ -60,9 +60,9 @@ struct Acknowledgement: Identifiable {
 
     static let components: [Acknowledgement] = [
         Acknowledgement(
-            name: "WiniOS",
+            name: "Diorama",
             license: "GNU GPL 3.0 or later",
-            about: "Copyright (c) 2026 the WiniOS contributors. The app, its runtime and scripts. The Wine changes (patches/wine) are LGPL 2.1 or later like Wine, the Box64 changes (patches/box64) MIT like Box64. This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.",
+            about: "Copyright (c) 2026 the Diorama contributors. The app, its runtime and scripts. The Wine changes (patches/wine) are LGPL 2.1 or later like Wine, the Box64 changes (patches/box64) MIT like Box64. This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.",
             files: ["WiniOS-GPL-3.0"]),
         Acknowledgement(
             name: "Wine",

@@ -39,11 +39,11 @@ enum RunStarter {
             return "This build has no Wine runtime bundled (scripts/stage-all.sh)."
         }
         if session.isRunning {
-            let next = wi_wine_slot_count() > 1 ? "close it first, then start this one." : "end it first (the menu on the desktop), then open WiniOS again."
-            return "\(session.request?.title ?? "A Windows program") is running. WiniOS runs one Windows program at a time: \(next)"
+            let next = wi_wine_slot_count() > 1 ? "close it first, then start this one." : "end it first (the menu on the desktop), then open Diorama again."
+            return "\(session.request?.title ?? "A Windows program") is running. Diorama runs one Windows program at a time: \(next)"
         }
         guard session.canStart else {
-            return "A Windows program already ran in this session. Close WiniOS (swipe it away in the app switcher) and open it again to run another one."
+            return "A Windows program already ran in this session. Close Diorama (swipe it away in the app switcher) and open it again to run another one."
         }
         if let pe = program.pe,
            case .blocked(let why) = Runtime.runnability(of: pe, relativePath: program.relativePath, jitAttached: jit.debuggerAttached) {
@@ -52,7 +52,7 @@ enum RunStarter {
         // Without a debugger Wine starts in its no-JIT mode (signed code + x86 interpreter),
         // which needs the signed code in the bundle.
         guard jit.debuggerAttached || Runtime.hasSignedCode else {
-            return "JIT isn't enabled. Open StikDebug (or your JIT enabler), enable JIT for WiniOS, then try again."
+            return "JIT isn't enabled. Open StikDebug (or your JIT enabler), enable JIT for Diorama, then try again."
         }
         return nil
     }

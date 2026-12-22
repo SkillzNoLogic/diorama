@@ -69,14 +69,14 @@ struct DesktopScreen: View {
                             .font(.subheadline).multilineTextAlignment(.center)
                     }
                     if !session.canContinue {
-                        Text("WiniOS has to restart before it can run another program.")
+                        Text("Diorama has to restart before it can run another program.")
                             .font(.subheadline).foregroundStyle(.secondary).multilineTextAlignment(.center)
                     }
                     if let note = session.endNote {
                         Text(verbatim: note).font(.caption2.monospaced()).foregroundStyle(.secondary).lineLimit(4)
                     }
                     Button { if session.canContinue { session.returnToBottles() } else { session.closeApp() } } label: {
-                        Text(session.canContinue ? "Back to Bottles" : "Close WiniOS").fontWeight(.semibold).frame(maxWidth: .infinity)
+                        Text(session.canContinue ? "Back to Bottles" : "Close Diorama").fontWeight(.semibold).frame(maxWidth: .infinity)
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.large)
@@ -167,7 +167,7 @@ private struct SessionMenu: View {
             Button("Cancel", role: .cancel) {}
         } message: {
             Text(wi_wine_slot_count() > 1 ? "The Windows program stops at once and unsaved changes are lost."
-                 : "The Windows program stops at once and unsaved changes are lost. WiniOS closes with it: one Windows session per app launch.")
+                 : "The Windows program stops at once and unsaved changes are lost. Diorama closes with it: one Windows session per app launch.")
         }
         .onChange(of: confirmEnd) { _, showing in
             // The dialog took the keyboard focus away from the desktop.

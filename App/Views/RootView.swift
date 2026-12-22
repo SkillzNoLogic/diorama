@@ -37,7 +37,7 @@ struct RootView: View {
                     .onDelete { idx in idx.map { store.bottles[$0] }.forEach(store.delete) }
                 }
             }
-            .navigationTitle("WiniOS")
+            .navigationTitle("Diorama")
             .navigationDestination(for: UUID.self) { id in
                 if let bottle = store.bottles.first(where: { $0.id == id }) {
                     BottleDetailView(bottle: bottle)

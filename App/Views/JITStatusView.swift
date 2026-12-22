@@ -46,7 +46,7 @@ struct JITStatusView: View {
                 }
                 if let note = jit.stikDebugNote { Text(note).font(.footnote).foregroundStyle(.secondary) }
             } header: { Text("Status") } footer: {
-                Text("Updates by itself. Without a debugger only WiniOS's own signed code runs: x86 programs go through the slow interpreter, and ARM64 programs you import can't start.")
+                Text("Updates by itself. Without a debugger only Diorama's own signed code runs: x86 programs go through the slow interpreter, and ARM64 programs you import can't start.")
             }
 
             Section {
@@ -57,7 +57,7 @@ struct JITStatusView: View {
                 Button("Run hello (x64)") { runHello("hello-x86_64.exe") }.disabled(runStarted || jit.jitTestRunning)
                 if let runNote { Text(runNote).font(.footnote) }
             } header: { Text("Run diagnostics") } footer: {
-                Text("The JIT test only runs generated code when a debugger is attached and has prepared the memory. The hello programs print one line. When a Windows program exits it calls exit(), which closes WiniOS: reopen it and look at Last run. Logs are kept in Documents (selftest.txt, wine.log; Files app or devicectl).")
+                Text("The JIT test only runs generated code when a debugger is attached and has prepared the memory. The hello programs print one line. When a Windows program exits it calls exit(), which closes Diorama: reopen it and look at Last run. Logs are kept in Documents (selftest.txt, wine.log; Files app or devicectl).")
             }
 
             Section(runStarted ? "This run" : "Last run") {
@@ -75,7 +75,7 @@ struct JITStatusView: View {
 
             Section("Why JIT is needed") {
                 Text("The x86 translator generates code as it runs, and Windows programs aren't signed by Apple. iOS only lets a sideloaded app run such code while a debugger is attached.")
-                Text("1. Install StikDebug and pair it with this device.\n2. Tap Enable JIT via StikDebug above, or open StikDebug and enable JIT for WiniOS (script: universal.js).\n3. Come back here. Debugger attached should say Yes.")
+                Text("1. Install StikDebug and pair it with this device.\n2. Tap Enable JIT via StikDebug above, or open StikDebug and enable JIT for Diorama (script: universal.js).\n3. Come back here. Debugger attached should say Yes.")
             }
         }
         .navigationTitle("JIT")
@@ -106,7 +106,7 @@ struct JITStatusView: View {
             return
         }
         runStarted = true
-        runNote = "Started \(exe) \(jit.debuggerAttached ? "with JIT" : "without JIT"). If it works, WiniOS closes by itself; reopen it and look at Last run. If it is still open after a minute, see the log below."
+        runNote = "Started \(exe) \(jit.debuggerAttached ? "with JIT" : "without JIT"). If it works, Diorama closes by itself; reopen it and look at Last run. If it is still open after a minute, see the log below."
     }
 }
 

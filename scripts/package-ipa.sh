@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds an unsigned WiniOS.ipa for Sideloadly (Sideloadly does the signing).
+# Builds an unsigned Diorama.ipa for Sideloadly (Sideloadly does the signing).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -19,9 +19,9 @@ xcodebuild -project WiniOS.xcodeproj -scheme WiniOS -configuration "$CONFIG" \
 APP="$BUILD/DerivedData/Build/Products/$CONFIG-iphoneos/WiniOS.app"
 [ -d "$APP" ] || { echo "Build failed: $APP not found" >&2; exit 1; }
 
-rm -rf "$BUILD/Payload" "$BUILD/WiniOS.ipa"
+rm -rf "$BUILD/Payload" "$BUILD/Diorama.ipa"
 mkdir -p "$BUILD/Payload"
 cp -R "$APP" "$BUILD/Payload/"
-(cd "$BUILD" && zip -qry WiniOS.ipa Payload)
+(cd "$BUILD" && zip -qry Diorama.ipa Payload)
 rm -rf "$BUILD/Payload"
-echo "IPA ready: $(pwd)/$BUILD/WiniOS.ipa"
+echo "IPA ready: $(pwd)/$BUILD/Diorama.ipa"

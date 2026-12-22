@@ -1,5 +1,9 @@
 # WiniOS: handoff (2026-12-22, for the next session)
 
+**Name (2026-12-22):** the app and the GitHub repo are now called **Diorama**; before, WiniOS. Only what the user sees
+changed. Kept on purpose: the bundle ID `dev.winios.app` (a new one is a new app for iOS, without the bottles),
+settings keys, the Xcode project and target, `WINIOS_*`/`wi_*`, the patches and the local folder.
+
 ## START HERE
 
 WiniOS is a sideloadable iOS 27+ app that runs Windows programs CrossOver-style, with no VM:
@@ -267,7 +271,7 @@ Sideloadly signing, any real Bluetooth keyboard, mouse or controller.
 
 CrossOver-style iOS 27 app that runs Windows programs: **Wine 12.0-rc3 (iOS port) +
 Box64's ARM64EC emulator (box64ec.dll)**, sideloaded (Sideloadly for users; Xcode free
-team for dev). Repo: https://github.com/SkillzNoLogic/winios (private, branch `main`).
+team for dev). Repo: https://github.com/SkillzNoLogic/diorama (private, branch `main`).
 
 ## Status
 - **M0–M2 done.** On an iPhone 18 Pro (iOS 27.0.1), inside the app: ARM64, ARM64EC and

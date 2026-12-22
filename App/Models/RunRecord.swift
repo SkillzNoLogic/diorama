@@ -62,7 +62,7 @@ struct RunRecord: Codable, Identifiable, Hashable {
         case .exitedWithError: "Ended with an error"
         case .crashed: "Crashed"
         case .endedByUser: "Ended by you"
-        case .appClosed: "WiniOS was closed"
+        case .appClosed: "Diorama was closed"
         case .killedInBackground: "Closed by iOS in the background"
         case .stopped: "Stopped unexpectedly"
         case .launchFailed: "Couldn't start"
@@ -76,9 +76,9 @@ struct RunRecord: Codable, Identifiable, Hashable {
         case .exitedWithError: "The Windows program exited after Wine reported an error."
         case .crashed: "Windows stopped the program because of an error the program didn't handle."
         case .endedByUser: "You ended the session from the desktop."
-        case .appClosed: "WiniOS was closed while the program was running."
-        case .killedInBackground: "iOS ended WiniOS while it was in the background. Windows programs only run while WiniOS is in front."
-        case .stopped: "WiniOS stopped while the program was in front: a crash, or iOS ended it (usually for memory)."
+        case .appClosed: "Diorama was closed while the program was running."
+        case .killedInBackground: "iOS ended Diorama while it was in the background. Windows programs only run while Diorama is in front."
+        case .stopped: "Diorama stopped while the program was in front: a crash, or iOS ended it (usually for memory)."
         case .launchFailed: "Wine didn't start."
         }
     }

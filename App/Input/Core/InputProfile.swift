@@ -328,8 +328,8 @@ enum ProfileError: Error, Equatable, CustomStringConvertible {
     var description: String {
         switch self {
         case .notJSON(let why): "The file is not a valid profile (\(why))."
-        case .wrongFormat: "The file is not a WiniOS input profile."
-        case .newerVersion(let v): "The profile was made by a newer WiniOS (format version \(v))."
+        case .wrongFormat: "The file is not a Diorama input profile."
+        case .newerVersion(let v): "The profile was made by a newer Diorama (format version \(v))."
         case .invalid(let why): "The profile is damaged: \(why)."
         }
     }

@@ -1,8 +1,8 @@
-# WiniOS
+# Diorama
 
 **Run Windows programs and games on iPhone and iPad, CrossOver-style, with no virtual machine.**
 
-WiniOS is a sideloaded iOS 27+ app. It puts a port of **Wine 12** (ARM64EC) and **Box64's
+Diorama is a sideloaded iOS 27+ app. It puts a port of **Wine 12** (ARM64EC) and **Box64's
 x86-64 translator** (`box64ec.dll`) into one app. Windows programs live in **bottles**, separate
 Windows environments that each have their own `C:` drive, like CrossOver on the Mac.
 
@@ -73,7 +73,7 @@ Windows environments that each have their own `C:` drive, like CrossOver on the 
 | Per-program **arguments** | ✅ |
 | Per-bottle **Windows version**: 11, 10, 7 or XP | ✅ |
 | Per-bottle **desktop size**: fit to the screen in portrait or landscape (Windows scaling 200 % on iPhone), or a fixed size | ✅ |
-| `D:` drive is the app's **Documents** folder, which appears as the WiniOS folder in the Files app | ✅ |
+| `D:` drive is the app's **Documents** folder, which appears as the Diorama folder in the Files app | ✅ |
 | **Logs** of every run, with a Last run summary and sharing | ✅ |
 | Per-game speed profiles for Box64 (for example, Doom gets faster settings automatically) | 🧪 |
 | Root certificates (Mozilla's set) in every bottle, so programs can check HTTPS certificates | 🧪 |
@@ -143,9 +143,9 @@ IPA yourself ([Building from source](#building-from-source-developers)).
 1. Build the IPA on the Mac (full steps in [Building from source](#building-from-source-developers)):
    ```sh
    scripts/stage-all.sh --x64 --apps --dotnet    # put Wine, Box64, fonts and runtimes into the app
-   scripts/package-ipa.sh                        # → build/WiniOS.ipa (about 135 MB)
+   scripts/package-ipa.sh                        # → build/Diorama.ipa (about 135 MB)
    ```
-2. Open **Sideloadly** and connect the iPhone or iPad. Drag in `build/WiniOS.ipa`, enter your
+2. Open **Sideloadly** and connect the iPhone or iPad. Drag in `build/Diorama.ipa`, enter your
    Apple ID and press Start.
 3. On the device, trust the developer: **Settings → General → VPN & Device Management**.
 4. Turn on **Developer Mode** (**Settings → Privacy & Security → Developer Mode**) and restart.
@@ -153,7 +153,7 @@ IPA yourself ([Building from source](#building-from-source-developers)).
 
 | Account | Notes |
 |---|---|
-| Free Apple ID | The app expires after **7 days**; sign it again with Sideloadly. Some memory entitlements (`extended-virtual-addressing`) are dropped. WiniOS works without them |
+| Free Apple ID | The app expires after **7 days**; sign it again with Sideloadly. Some memory entitlements (`extended-virtual-addressing`) are dropped. Diorama works without them |
 | Paid developer account | Lasts a year and keeps the larger-memory entitlements |
 
 ### With Xcode (for development)
@@ -174,14 +174,14 @@ freshly made code **while a debugger is attached**. That is what "JIT" means her
 | Mode | What runs | Speed |
 |---|---|---|
 | **JIT on** | Everything: x64 and ARM64 programs | x64 code runs at about **half of native** speed |
-| **JIT off** | x64 programs through the Box64 interpreter, plus WiniOS's own signed code (Wine, the accessories) | Several times slower for x64 code. Fine for light programs. ARM64 programs you import can't start |
+| **JIT off** | x64 programs through the Box64 interpreter, plus Diorama's own signed code (Wine, the accessories) | Several times slower for x64 code. Fine for light programs. ARM64 programs you import can't start |
 
 **Using StikDebug:**
 1. Install StikDebug and pair it with the device (follow StikDebug's own guide).
-2. In WiniOS, tap the **JIT** banner at the top of the main screen, then **Enable JIT via StikDebug**. Or open StikDebug and
-   enable JIT for WiniOS (script `universal.js`).
-3. Back in WiniOS, **Debugger attached** should say **Yes**.
-4. Do this **every time** you open WiniOS.
+2. In Diorama, tap the **JIT** banner at the top of the main screen, then **Enable JIT via StikDebug**. Or open StikDebug and
+   enable JIT for Diorama (script `universal.js`).
+3. Back in Diorama, **Debugger attached** should say **Yes**.
+4. Do this **every time** you open Diorama.
 
 > ✅ JIT through StikDebug alone, with no Mac, works on the phone. The owner tested it on
 > 2026-12-21/22. Timing comparisons with the Mac debugger have not been made yet.
@@ -205,12 +205,12 @@ A bottle is a separate Windows environment with its own `C:` drive and settings.
 Programs must be **portable or already installed**: a folder with the `.exe` and its files.
 Installers don't run yet (see [Limitations](#limitations)).
 
-1. On the Mac or PC, put the program's folder, or a `.zip` of it, into the **WiniOS** folder in
+1. On the Mac or PC, put the program's folder, or a `.zip` of it, into the **Diorama** folder in
    the iOS **Files** app. Use AirDrop, iCloud Drive or the Finder's Files tab.
 2. In the bottle, tap **Import** and choose one of:
    - **Program or Zip Archive…**: a single `.exe` or a `.zip`
    - **Folder…**: a folder containing the program
-3. WiniOS copies it to `C:\Programs\<name>` and lists every `.exe` it found. Pick the ones to
+3. Diorama copies it to `C:\Programs\<name>` and lists every `.exe` it found. Pick the ones to
    add to the bottle's **Programs** list.
    - If a folder with that name already exists, choose **Keep Both** or **Replace**.
      **Replace** deletes the program's saved files in that folder.
@@ -247,7 +247,7 @@ Installers don't run yet (see [Limitations](#limitations)).
 5. After **Hide Desktop**, **Running now → Show …** in the bottle returns you to the program.
 6. **End Session…** stops the program at once, and unsaved work is lost.
 
-> **One Windows program per app launch.** When the program ends, WiniOS shows an end screen. Close
+> **One Windows program per app launch.** When the program ends, Diorama shows an end screen. Close
 > the app and open it again to run another program. Running several at once is
 > [upcoming](#upcoming-features).
 
@@ -255,13 +255,13 @@ Installers don't run yet (see [Limitations](#limitations)).
 
 | Path | Where it lives |
 |---|---|
-| `D:\` inside Windows | The app's **Documents** folder (**Files → On My iPhone → WiniOS**). Save documents there to reach them from other apps |
+| `D:\` inside Windows | The app's **Documents** folder (**Files → On My iPhone → Diorama**). Save documents there to reach them from other apps |
 | `C:\` | Private to the bottle |
 | `C:\Programs\` | Your imported programs |
 
 ### 6. When something goes wrong
 
-- Reopen WiniOS: **Last run** shows how the run ended and the end of its log.
+- Reopen Diorama: **Last run** shows how the run ended and the end of its log.
 - **Logs** in the bottle keeps one log per run. **Share Log** sends it.
 - Logs are also in Documents (`wine.log`, `selftest.txt`) and visible in the Files app.
 
@@ -330,7 +330,7 @@ files.
 
 1. On the Mac, run `scripts/prepare-doom.sh`. It downloads both with pinned checksums into
    `build/games/doom`.
-2. Copy that `doom` folder into **Files → WiniOS** on the device.
+2. Copy that `doom` folder into **Files → Diorama** on the device.
 3. In a bottle, choose **Import → Folder…**, pick `doom`, and add `crispy-doom.exe`.
 4. Set **Arguments** to `-iwad freedoom2.wad`. Set **Screen** to **Fit to device (landscape)**.
 5. Turn on JIT, then tap **Run**. The Doom controls appear by themselves:
@@ -361,7 +361,7 @@ On the phone this ran at 30 fps with JIT and 16.9 fps without JIT, before the la
 Tips:
 - Turn on JIT for anything heavier than a text editor.
 - Use **Fit to device (landscape)** for games.
-- Close other apps; WiniOS can use about 6 GB of memory.
+- Close other apps; Diorama can use about 6 GB of memory.
 
 Measurements and ideas:
 [`docs/perf/results.md`](docs/perf/results.md), [`docs/perf/`](docs/perf/), [`docs/IDEAS.md`](docs/IDEAS.md).
@@ -377,8 +377,8 @@ Measurements and ideas:
 | No 32-bit programs yet | iOS reserves all memory below 4 GB, where 32-bit programs must live. Experimental work exists |
 | No DirectInput controllers | Wine's controller stack needs driver processes. XInput works |
 | Pause/Break can't be sent | Wine's driver interface lacks that key's prefix |
-| Prebuilt ARM64 Windows programs are partly supported | iOS clears register x18, which Windows ARM64 code relies on. WiniOS emulates it, at some speed cost |
-| Old bottles keep their original setup | A new WiniOS version doesn't change an existing bottle's `C:` drive. Make a new bottle for new defaults |
+| Prebuilt ARM64 Windows programs are partly supported | iOS clears register x18, which Windows ARM64 code relies on. Diorama emulates it, at some speed cost |
+| Old bottles keep their original setup | A new Diorama version doesn't change an existing bottle's `C:` drive. Make a new bottle for new defaults |
 
 ---
 
@@ -390,7 +390,7 @@ Measurements and ideas:
 | App won't open after a week | Free Apple ID signatures last 7 days: sign again with Sideloadly |
 | A program is refused as 32-bit x86 | Look for its 64-bit version; 32-bit support is upcoming |
 | Program window wider than the screen | Set **Screen → Fit to device (landscape)** or a fixed size |
-| Nothing happens after Run | Reopen WiniOS → **Last run** and the log; share it in an issue |
+| Nothing happens after Run | Reopen Diorama → **Last run** and the log; share it in an issue |
 | ARM64 program won't start | Needs JIT |
 
 ---
@@ -418,7 +418,7 @@ scripts/build-prefix-template.sh
 
 # stage into the app and package
 scripts/stage-all.sh --x64 --apps --dotnet
-scripts/package-ipa.sh              # → build/WiniOS.ipa
+scripts/package-ipa.sh              # → build/Diorama.ipa
 xcodegen generate && open WiniOS.xcodeproj
 ```
 
@@ -466,8 +466,8 @@ Docs to read:
 
 ## Rules and legal
 
-- WiniOS ships **no Windows programs or games**. Use only software you have the right to run.
-- **Steam:** WiniOS will only ever use Valve's official client and steamcmd. It contains and
+- Diorama ships **no Windows programs or games**. Use only software you have the right to run.
+- **Steam:** Diorama will only ever use Valve's official client and steamcmd. It contains and
   supports **no Steam emulators or ownership bypasses**.
 - Never commit game files, third-party binaries or credentials to this repository.
 - Built on:
@@ -479,12 +479,12 @@ Docs to read:
   - [FreeType](https://freetype.org/)
   - [llvm-mingw](https://github.com/mstorsjo/llvm-mingw)
 
-  The app's **About** screen lists the licences. Windows is a trademark of Microsoft; WiniOS is
+  The app's **About** screen lists the licences. Windows is a trademark of Microsoft; Diorama is
   not affiliated with Microsoft, Valve, CodeWeavers or Apple.
 
 ## License
 
-WiniOS is free software, licensed under the **GNU General Public License v3.0 or later**
+Diorama is free software, licensed under the **GNU General Public License v3.0 or later**
 ([`LICENSE`](LICENSE)). You may use, change and share it. If you share a changed version, or an
 app built from it, you must share its source under the same licence. It comes with **no
 warranty**.
@@ -501,9 +501,9 @@ Some parts keep the licence of the project they change or come from:
 | `App/Runtime/winios_{host,display,input}.h` (copies of Wine headers) | LGPL-2.1-or-later | header of each file |
 | `scripts/root-certs/cacert-*.pem` (Mozilla's root certificates) | MPL-2.0 | [`scripts/root-certs/LICENSE.md`](scripts/root-certs/LICENSE.md) |
 
-The app's **About** screen shows WiniOS's licence and every bundled component's licence.
+The app's **About** screen shows Diorama's licence and every bundled component's licence.
 
-Anyone who gives others a built WiniOS app must also offer the matching source: this repository,
+Anyone who gives others a built Diorama app must also offer the matching source: this repository,
 plus Wine 12.0-rc3 and Box64 with the patches here.
 
 Contributions are accepted under the licence of the folder they change.
