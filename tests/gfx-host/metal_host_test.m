@@ -223,6 +223,24 @@ int main(int argc, char **argv) {
         spin_main(0.5);
         CHECK(g_frames > f3 + 10, "resumed: %lu frames in 0.5 s", g_frames - f3);
 
+        // a window of another process above it: that part is cut out, frames go on
+        int parts[2][4] = {{40, 30, 100, 270}, {100, 30, 360, 60}};
+        CALayer *layer = (__bridge CALayer *)g_layer;
+        wi_vulkan_surface_stack(g_layer, 3, 2, (const int (*)[4])parts);
+        unsigned long fc = g_frames;
+        spin_main(0.4);
+        CGPathRef path = ((CAShapeLayer *)layer.mask).path;
+        CHECK(path && layer.zPosition == 3 && CGPathContainsPoint(path, NULL, CGPointMake(10, 200), false) &&
+              CGPathContainsPoint(path, NULL, CGPointMake(200, 10), false) && !CGPathContainsPoint(path, NULL, CGPointMake(200, 200), false),
+              "partly covered: the layer's mask leaves the covered part out");
+        CHECK(!layer.hidden && g_frames > fc + 5, "and frames go on: %lu in 0.4 s", g_frames - fc);
+        wi_vulkan_surface_stack(g_layer, 3, 0, NULL);
+        spin_main(0.1);
+        CHECK(layer.hidden, "completely covered: hidden");
+        wi_vulkan_surface_stack(g_layer, 4, -1, NULL);
+        spin_main(0.1);
+        CHECK(!layer.hidden && !layer.mask, "uncovered: shown without a mask");
+
         // resize, as the driver reports it: the program recreates its swapchain at the new size
         unsigned long sub0 = g_suboptimal, f4 = g_frames;
         wi_vulkan_surface_update(g_layer, 0, 0, 400, 300, 1);

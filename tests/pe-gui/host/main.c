@@ -38,11 +38,13 @@ static void snapshot(const char *name) {
     printf("wrote %s\n", path);
 }
 
+int two_processes(const char *dir, const uint32_t *(*pixels)(void));    // two.c
+
 int main(int argc, char **argv) {
     if (argc < 3) { fprintf(stderr, "usage: %s <dir with wineuikit.so> <png output dir>\n", argv[0]); return 2; }
     g_outdir = argv[2];
     wi_display_configure(402, 780, 96);
-    if (wi_display_install(argv[1])) { fprintf(stderr, "install: %s\n", wi_display_error()); return 2; }
+    if (wi_display_install(0, argv[1])) { fprintf(stderr, "install: %s\n", wi_display_error()); return 2; }
     char path[1024];
     snprintf(path, sizeof path, "%s/wineuikit.so", argv[1]);
     void *drv = dlopen(path, RTLD_NOW);   // the same image wi_display_install() loaded
@@ -53,5 +55,7 @@ int main(int argc, char **argv) {
     wi_display_stats s = wi_display_get_stats();
     printf("presents %lu, %.2f Mpixels, %.2f ms in present, pointer events %lu, key events %lu\n", s.presents,
            s.pixels / 1e6, s.present_seconds * 1e3, s.pointer_events, s.key_events);
-    return rc;
+    dlclose(drv);
+    wi_display_uninstall(0);
+    return two_processes(argv[1], pixels) | rc;
 }

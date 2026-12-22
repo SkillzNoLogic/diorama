@@ -21,18 +21,13 @@
 /*
  * Plain C, no Wine headers needed: the app copies this file (App/Runtime/winios_input.h).
  *
- * An addition to winios_display.h, in a file of its own so that the display interface and
- * struct winios_display_host keep their layout. Three parts:
+ * An addition to winios_display.h. Two parts (the state of the cursor is in winios_display.h):
  *
  * 1. __wine_uikit_mouse_event: everything a mouse can do (relative motion, the two extra
  *    buttons, the horizontal wheel). __wine_uikit_pointer_event stays what it was: an
  *    absolute position with the left / right / middle buttons and the vertical wheel.
  *
- * 2. Cursor state: what the Windows program did with the cursor (ClipCursor, a hidden
- *    cursor, SetCursorPos). The app uses it to decide when a mouse is captured (relative
- *    motion) and where to draw its own pointer.
- *
- * 3. Gamepads: a block of memory owned by the app that the XInput DLLs read. The driver
+ * 2. Gamepads: a block of memory owned by the app that the XInput DLLs read. The driver
  *    stack (winebus.sys, HID) does not run on iOS, and everything is one process, so the
  *    DLLs find the block through an environment variable and read it directly.
  */
@@ -67,41 +62,18 @@ extern "C" {
 #define WINIOS_MOUSE_XBUTTON1      1        /* "back" */
 #define WINIOS_MOUSE_XBUTTON2      2        /* "forward" */
 
-/* Exported by wineuikit.so. May be called from any thread; queued and delivered by the Windows
- * desktop thread like the other events. Returns 0, or -1 if the driver isn't running.
+/* Exported by wineuikit.so. May be called from any thread; queued and delivered by the driver's
+ * input thread like the other events. Returns 0, or -1 if the driver isn't running.
  * Relative motion is in desktop pixels and is not accelerated: programs that read raw input
  * (WM_INPUT) get exactly these deltas, and the cursor moves by them. */
 extern WINIOS_DISPLAY_API int __wine_uikit_mouse_event( int x, int y, unsigned int flags, int data );
 typedef int (*winios_input_mouse_event_fn)( int x, int y, unsigned int flags, int data );
 
-/* ---- 2. cursor state --------------------------------------------------------------------- */
-
-struct winios_cursor_state
-{
-    unsigned int size;          /* in: sizeof(struct winios_cursor_state) */
-    unsigned int serial;        /* changes whenever a field below changes */
-    int          visible;       /* 0: the Windows program hides the cursor (ShowCursor / SetCursor(NULL)) */
-    int          clipped;       /* 1: the cursor is confined (ClipCursor, or a full-screen window is active) */
-    int          clip_left;     /* the rectangle, desktop pixels; valid if clipped */
-    int          clip_top;
-    int          clip_right;
-    int          clip_bottom;
-    unsigned int warp_serial;   /* changes with every SetCursorPos */
-    int          warp_x;        /* where the last SetCursorPos put the cursor */
-    int          warp_y;
-};
-
-/* Exported by wineuikit.so. Any thread. Returns 0, or -1 for a bad size. Before the driver
- * runs: visible, not clipped. */
-extern WINIOS_DISPLAY_API int __wine_uikit_get_cursor_state( struct winios_cursor_state *state );
-typedef int (*winios_input_get_cursor_state_fn)( struct winios_cursor_state *state );
-
-/* If the app has a function of this name (the driver looks it up once with
- * dlsym( RTLD_DEFAULT )), the driver calls it after every change of the cursor state, on the
- * Wine thread that made the change: don't block, don't call into Wine; fetch the state with
- * __wine_uikit_get_cursor_state() later or from there. */
-#define WINIOS_CURSOR_CHANGED_HOOK "wi_input_cursor_state_changed"
-typedef void (*winios_input_cursor_changed_fn)(void);
+/* ---- 2. cursor state ---------------------------------------------------------------------
+ *
+ * The driver reports changes through cursor_set / cursor_warp / cursor_clip of
+ * struct winios_display_host (winios_display.h). Several Windows processes can run; the app
+ * keeps the one state of the desktop. */
 
 /* ---- 3. gamepads ------------------------------------------------------------------------- */
 

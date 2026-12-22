@@ -1,6 +1,7 @@
 // Signed code for Wine's PE modules: ntdll's signed_image_find / signed_image_map host
 // hooks. See wi_signed.h and docs/m3/signed-dlls.md.
 #include "wi_signed.h"
+#include "wi_lock.h"
 
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
@@ -87,6 +88,20 @@ _Static_assert(sizeof(struct index_range) == 32, "index range");
 
 // ---- state ---------------------------------------------------------------------------------
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
+static sigset_t g_lock_mask;            // of the thread that holds it
+
+// Threads of every Windows process come here, and Wine ends threads with signals (wi_lock.h).
+static void lock_state(void) {
+    sigset_t old = wi_block_signals();
+    pthread_mutex_lock(&g_lock);
+    g_lock_mask = old;
+}
+
+static void unlock_state(void) {
+    sigset_t old = g_lock_mask;
+    pthread_mutex_unlock(&g_lock);
+    wi_restore_signals(old);
+}
 static const struct index_header *g_index;
 static const struct index_dylib *g_dylibs;
 static const struct index_entry *g_entries;
@@ -183,7 +198,7 @@ static void release_slot(const struct index_entry *e) {
 }
 
 int wi_signed_init(const char *dir) {
-    pthread_mutex_lock(&g_lock);
+    lock_state();
     int ret = -1;
     if (g_index) { ret = (int)g_index->entry_count; goto done; }
     const char *off = getenv("WINIOS_SIGNED");
@@ -290,7 +305,7 @@ int wi_signed_init(const char *dir) {
                     (unsigned long long)(total >> 10), h->dylib_count, g_dir);
     }
 done:
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
     return ret;
 }
 
@@ -338,7 +353,7 @@ int wi_signed_find(struct winios_signed_image *image) {
     struct stat st;
     if (fstat(image->fd, &st) || !S_ISREG(st.st_mode)) return 0;
 
-    pthread_mutex_lock(&g_lock);
+    lock_state();
     int ret = 0;
     g_stats.lookups++;
     // first entry with this file size; most files that aren't ours end here, unhashed
@@ -384,7 +399,7 @@ int wi_signed_find(struct winios_signed_image *image) {
     if (g_verbose) wi_wine_log("signed: %s = %s, %u range(s), base %p", name, g_strings + e->name, e->range_count, image->base);
     ret = 1;
 done:
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
     return ret;
 }
 
@@ -417,7 +432,7 @@ int wi_signed_map(const struct winios_signed_image *image, void *base) {
     }
     if ((uintptr_t)base & (g_index->page_size - 1)) { set_error("%s: base %p is not page aligned", name, base); return 0; }
 
-    pthread_mutex_lock(&g_lock);
+    lock_state();
     double t0 = now();
     int ret = 0;
     size_t total = 0;
@@ -441,13 +456,13 @@ int wi_signed_map(const struct winios_signed_image *image, void *base) {
 done:
     if (!ret) g_stats.failed++;
     g_stats.map_seconds += now() - t0;
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
     return ret;
 }
 
 wi_signed_stats wi_signed_get_stats(void) {
-    pthread_mutex_lock(&g_lock);
+    lock_state();
     wi_signed_stats s = g_stats;
-    pthread_mutex_unlock(&g_lock);
+    unlock_state();
     return s;
 }

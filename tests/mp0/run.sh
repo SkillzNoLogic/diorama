@@ -73,13 +73,13 @@ make -C "$BLD" -j"${JOBS:-4}" "${LIBS[@]}" > "$BLD/unixlibs-build.log" 2>&1 || d
 CC=(xcrun --sdk macosx clang -arch arm64)
 CFLAGS=(-std=gnu23 -I"$SRC/server" -I"$BLD/include" -I"$SRC/include" -D__WINESRC__ -DWINE_UNIX_LIB
         -DWINESERVER_LIBRARY -fvisibility=hidden -fno-strict-aliasing -fno-stack-protector -fno-common -g -O2 -w)
-if [[ ! -f "$OUT/server/wineserver_inproc.o" ]]; then
+if [[ ! -f "$OUT/server/wineserver_inproc.o" || -n "$(find "$SRC/server/" -name '*.[ch]' -newer "$OUT/server/wineserver_inproc.o" | head -1)" ]]; then
   for src in $(awk '/^SOURCES/{f=1;next} f&&/^$/{f=0} f' "$SRC/server/Makefile.in" | tr -d '\\\t ' | grep '\.c$'); do
     extra=(); [[ $src == unicode.c ]] && extra=(-DBINDIR='"/usr/local/bin"' -DDATADIR='"/usr/local/share"')
     "${CC[@]}" "${CFLAGS[@]}" ${extra[@]+"${extra[@]}"} -c "$SRC/server/$src" -o "$OUT/server/obj/${src%.c}.o" || die "server $src"
   done
   printf '%s\n' _wineserver_thread_start _wineserver_thread_stop _wineserver_inproc_new_client \
-    _wineserver_inproc_setenv _wineserver_inproc_mach_port > "$OUT/server/exports.txt"
+    _wineserver_inproc_setenv _wineserver_inproc_mach_port _wineserver_inproc_kill_all > "$OUT/server/exports.txt"
   "${CC[@]}" -r -nostdlib -Wl,-exported_symbols_list,"$OUT/server/exports.txt" "$OUT"/server/obj/*.o \
     -o "$OUT/server/wineserver_inproc.o" || die "server link"
 fi

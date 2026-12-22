@@ -265,7 +265,7 @@ fi
 if [ $GUI = 1 ]; then
   for t in "$ROOT"/tests/pe-hello/build/hello-gui-*.exe "$ROOT"/tests/pe-gui/build/*.exe \
            "$ROOT"/tests/pe-crash/build/*.exe "$ROOT"/tests/perf/build/*.exe "$ROOT"/tests/pe-gfx/build/*.exe \
-           "$ROOT"/tests/pe-input/build/*.exe; do
+           "$ROOT"/tests/pe-input/build/*.exe "$ROOT"/tests/pe-multiproc/build/*.exe; do
     [ -f "$t" ] && cp "$t" "$OUT/tests/"
   done
 fi

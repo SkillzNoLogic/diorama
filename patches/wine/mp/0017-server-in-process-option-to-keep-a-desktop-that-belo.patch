@@ -1,0 +1,89 @@
+From 1f17688ccda99dc3725de3bd498704bc05c2fafb Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Tue, 22 Dec 2026 14:39:23 +1100
+Subject: [PATCH 17/18] server: in-process option to keep a desktop that
+ belongs to a program
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ server/inproc.c            |  5 ++++-
+ server/wineserver_inproc.h |  4 ++++
+ server/winstation.c        | 10 +++++++++-
+ 3 files changed, 17 insertions(+), 2 deletions(-)
+
+diff --git a/server/inproc.c b/server/inproc.c
+index be2e131..11326e3 100644
+--- a/server/inproc.c
++++ b/server/inproc.c
+@@ -53,6 +53,7 @@
+ int inproc_server;                    /* running as a thread of the client process */
+ const char *inproc_config_dir;        /* prefix dir given to wineserver_thread_start() */
+ const char *inproc_nls_dir;           /* nls dir given to wineserver_thread_start() */
++int inproc_keep_desktop;              /* option keep_desktop */
+ 
+ #ifdef USE_MACH
+ extern mach_port_t get_server_mach_port(void);
+@@ -371,7 +372,7 @@ INPROC_API int wineserver_thread_start( int *client_fd_out, const char *prefix_d
+     server_argv0 = "wineserver (in-process)";
+     master_socket_timeout = TIMEOUT_INFINITE;
+     if (prefix_dir && !(inproc_config_dir = strdup( prefix_dir ))) goto failed;
+-    if (options && options->size >= sizeof(*options))
++    if (options && options->size >= offsetof( struct wineserver_inproc_options, keep_desktop ))
+     {
+         /* the server resolves relative names against its own dir, so make it absolute */
+         if (options->nls_dir && !(inproc_nls_dir = realpath( options->nls_dir, NULL ))) goto failed;
+@@ -380,6 +381,8 @@ INPROC_API int wineserver_thread_start( int *client_fd_out, const char *prefix_d
+             master_socket_timeout = (timeout_t)options->idle_timeout * -TICKS_PER_SEC;
+         exit_callback = options->on_exit;
+         exit_context = options->context;
++        if (options->size >= offsetof( struct wineserver_inproc_options, keep_desktop ) + sizeof(options->keep_desktop))
++            inproc_keep_desktop = options->keep_desktop;
+     }
+ 
+     if (pipe( start_pipe ) == -1 || pipe( ctl_pipe ) == -1 || pipe( ack_pipe ) == -1) goto failed;
+diff --git a/server/wineserver_inproc.h b/server/wineserver_inproc.h
+index a5e132a..dea1892 100644
+--- a/server/wineserver_inproc.h
++++ b/server/wineserver_inproc.h
+@@ -44,6 +44,10 @@ struct wineserver_inproc_options
+                                        0 (default) = persistent, run until wineserver_thread_stop() */
+     wineserver_exit_callback on_exit;
+     void        *context;           /* passed to on_exit */
++    /* the first options ended here; a shorter size leaves the rest 0 */
++    int          keep_desktop;      /* the desktop windows belong to one of the programs instead of
++                                       explorer.exe: never close a desktop because only that
++                                       program is left on it */
+ };
+ 
+ /* Initialize the server and start its main loop on a new thread.
+diff --git a/server/winstation.c b/server/winstation.c
+index e2aad1e..dd0f7de 100644
+--- a/server/winstation.c
++++ b/server/winstation.c
+@@ -413,6 +413,10 @@ static void add_desktop_thread( struct desktop *desktop, struct thread *thread )
+     if (desktop == desktop->winstation->input_desktop) set_rawinput_process( thread->process, 1 );
+ }
+ 
++#ifdef WINESERVER_LIBRARY
++extern int inproc_keep_desktop;  /* inproc.c */
++#endif
++
+ /* remove a user of the desktop and start the close timeout if necessary */
+ static void remove_desktop_user( struct desktop *desktop, struct thread *thread )
+ {
+@@ -420,7 +424,11 @@ static void remove_desktop_user( struct desktop *desktop, struct thread *thread
+ 
+     assert( desktop->users > 0 );
+     desktop->users--;
+-
++#ifdef WINESERVER_LIBRARY
++    /* the desktop window belongs to a program, not to explorer.exe: it isn't there only to manage
++     * the desktop, and what it starts later has to find the desktop by its name */
++    if (inproc_keep_desktop) return;
++#endif
+     /* if we have one remaining user, it has to be the manager of the desktop window */
+     if ((process = get_top_window_owner( desktop )) && desktop->users == process->running_threads && !desktop->close_timeout)
+         desktop->close_timeout = add_timeout_user( -TICKS_PER_SEC, close_desktop_timeout, desktop );
+-- 
+2.54.0 (Apple Git-157)
+

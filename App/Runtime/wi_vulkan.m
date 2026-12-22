@@ -1,6 +1,7 @@
 // Metal layers for Vulkan surfaces of Windows programs. See wi_vulkan.h and docs/m4/graphics.md.
 // Plain Objective-C (QuartzCore + Metal, no UIKit), so tests/gfx-host can run it on the Mac.
 #import "wi_vulkan.h"
+#import "wi_lock.h"
 
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -170,6 +171,8 @@ static void read_back(id<MTLTexture> tex, unsigned sid, unsigned long frame) {
     unsigned wi_id;
     int wi_left, wi_top, wi_right, wi_bottom, wi_visible;
     bool wi_dirty, wi_removed, wi_has_frame;
+    int wi_z, wi_part_count;                   // wi_vulkan_surface_stack; wi_part_count -1: no mask
+    int (*wi_parts)[4];
     // main thread only
     bool wi_attached;
     // rendering thread
@@ -181,17 +184,35 @@ static void read_back(id<MTLTexture> tex, unsigned sid, unsigned long frame) {
 }
 @end
 
+/// Holds a rendering thread while the app is paused. Signals get through between the waits: Wine
+/// must be able to end the thread.
+static void wait_while_paused(void) {
+    bool first = true, paused = true;
+    while (paused) {
+        WI_SIGNALS_WAIT;
+        pthread_mutex_lock(&g_pause_mutex);
+        if (g_paused) {
+            if (first) {
+                os_unfair_lock_lock(&g_lock);
+                g_stats.paused_waits++;
+                os_unfair_lock_unlock(&g_lock);
+            }
+            first = false;
+            struct timespec wait = { 0, 50 * 1000 * 1000 };
+            pthread_cond_timedwait_relative_np(&g_pause_cond, &g_pause_mutex, &wait);
+        }
+        paused = g_paused;
+        pthread_mutex_unlock(&g_pause_mutex);
+    }
+}
+
 @implementation WIMetalLayer
 
+- (void)dealloc { free(wi_parts); }
+
 - (id<CAMetalDrawable>)nextDrawable {
-    pthread_mutex_lock(&g_pause_mutex);
-    if (g_paused) {
-        os_unfair_lock_lock(&g_lock);
-        g_stats.paused_waits++;
-        os_unfair_lock_unlock(&g_lock);
-        while (g_paused) pthread_cond_wait(&g_pause_cond, &g_pause_mutex);
-    }
-    pthread_mutex_unlock(&g_pause_mutex);
+    wait_while_paused();
+    WI_SIGNALS_WAIT;    // at most a second (allowsNextDrawableTimeout)
 
     // MoltenVK sets the layer's device, pixel format and drawable size on this thread, a Wine
     // thread without a run loop, so Core Animation never commits those changes on its own and the
@@ -270,6 +291,7 @@ static void read_back(id<MTLTexture> tex, unsigned sid, unsigned long frame) {
 // MoltenVK makes the drawables framebuffer-only when the program doesn't read swapchain
 // images; the debug read-back needs to copy them.
 - (void)setFramebufferOnly:(BOOL)framebufferOnly {
+    WI_SIGNALS_WAIT;
     [super setFramebufferOnly:readback_every() ? NO : framebufferOnly];
     [CATransaction flush];
 }
@@ -278,14 +300,15 @@ static void read_back(id<MTLTexture> tex, unsigned sid, unsigned long frame) {
 // thread, committed only by that thread's run loop. MoltenVK sets these from whichever Wine
 // thread creates or resizes the swapchain (for Direct3D: not the thread that presents), and Wine
 // threads have no run loop, so commit each change at once on the thread that made it.
-- (void)setDevice:(id<MTLDevice>)device { [super setDevice:device]; [CATransaction flush]; }
-- (void)setPixelFormat:(MTLPixelFormat)pixelFormat { [super setPixelFormat:pixelFormat]; [CATransaction flush]; }
-- (void)setDrawableSize:(CGSize)drawableSize { [super setDrawableSize:drawableSize]; [CATransaction flush]; }
+- (void)setDevice:(id<MTLDevice>)device { WI_SIGNALS_WAIT; [super setDevice:device]; [CATransaction flush]; }
+- (void)setPixelFormat:(MTLPixelFormat)pixelFormat { WI_SIGNALS_WAIT; [super setPixelFormat:pixelFormat]; [CATransaction flush]; }
+- (void)setDrawableSize:(CGSize)drawableSize { WI_SIGNALS_WAIT; [super setDrawableSize:drawableSize]; [CATransaction flush]; }
 // WINIOS_VK_DRAWABLES raises MoltenVK's count (its swapchain's image count). MoltenVK takes a
 // drawable for an image only when it renders to it and lets go of it when the image is acquired
 // again, so the layer may have more drawables than the swapchain has images (not fewer: an image
 // keeps its drawable until it is acquired again).
 - (void)setMaximumDrawableCount:(NSUInteger)count {
+    WI_SIGNALS_WAIT;
     read_config();
     NSUInteger use = g_cfg_drawables > count ? g_cfg_drawables : count;
     wi_mvk_drawables = count;
@@ -294,16 +317,16 @@ static void read_back(id<MTLTexture> tex, unsigned sid, unsigned long frame) {
     wi_wine_log("vulkan: surface %u maximumDrawableCount %lu%s", wi_id, (unsigned long)use,
                 use != count ? " (MoltenVK asked for fewer)" : "");
 }
-- (void)setColorspace:(CGColorSpaceRef)colorspace { [super setColorspace:colorspace]; [CATransaction flush]; }
-- (void)setPresentsWithTransaction:(BOOL)value { [super setPresentsWithTransaction:value]; [CATransaction flush]; }
-- (void)setContentsScale:(CGFloat)scale { [super setContentsScale:scale]; [CATransaction flush]; }
-- (void)setWantsExtendedDynamicRangeContent:(BOOL)value { [super setWantsExtendedDynamicRangeContent:value]; [CATransaction flush]; }
+- (void)setColorspace:(CGColorSpaceRef)colorspace { WI_SIGNALS_WAIT; [super setColorspace:colorspace]; [CATransaction flush]; }
+- (void)setPresentsWithTransaction:(BOOL)value { WI_SIGNALS_WAIT; [super setPresentsWithTransaction:value]; [CATransaction flush]; }
+- (void)setContentsScale:(CGFloat)scale { WI_SIGNALS_WAIT; [super setContentsScale:scale]; [CATransaction flush]; }
+- (void)setWantsExtendedDynamicRangeContent:(BOOL)value { WI_SIGNALS_WAIT; [super setWantsExtendedDynamicRangeContent:value]; [CATransaction flush]; }
 
 @end
 
 // ---- host functions (Wine threads, win32u's surface lock held) ----------------------------
 // Wine threads have no autorelease pool: every function here drains its own.
-void *wi_vulkan_surface_create(unsigned long long hwnd) { @autoreleasepool {
+void *wi_vulkan_surface_create(unsigned long long hwnd) { WI_SIGNALS_WAIT; @autoreleasepool {
     read_config();
     WIMetalLayer *layer = [[WIMetalLayer alloc] init];
     if (!layer) return NULL;
@@ -317,6 +340,7 @@ void *wi_vulkan_surface_create(unsigned long long hwnd) { @autoreleasepool {
     layer.framebufferOnly = YES;            // (the override above decides)
     [CATransaction commit];
     layer->wi_created = now();
+    layer->wi_part_count = -1;
     os_unfair_lock_lock(&g_lock);
     if (!g_layers) g_layers = [NSMutableArray array];
     layer->wi_id = g_next_id++;
@@ -329,7 +353,7 @@ void *wi_vulkan_surface_create(unsigned long long hwnd) { @autoreleasepool {
     return (__bridge_retained void *)layer;
 }}
 
-void wi_vulkan_surface_update(void *handle, int left, int top, int right, int bottom, int visible) { @autoreleasepool {
+void wi_vulkan_surface_update(void *handle, int left, int top, int right, int bottom, int visible) { WI_SIGNALS_WAIT; @autoreleasepool {
     WIMetalLayer *layer = (__bridge WIMetalLayer *)handle;
     bool attached, moved;
     os_unfair_lock_lock(&g_lock);
@@ -351,6 +375,23 @@ void wi_vulkan_surface_update(void *handle, int left, int top, int right, int bo
     }
     if (moved) wi_wine_log("vulkan: surface %u at %d,%d %dx%d%s", layer->wi_id, left, top, right - left,
                            bottom - top, visible ? "" : " (hidden)");
+}}
+
+void wi_vulkan_surface_stack(void *handle, int z, int count, const int (*parts)[4]) { WI_SIGNALS_WAIT; @autoreleasepool {
+    WIMetalLayer *layer = (__bridge WIMetalLayer *)handle;
+    size_t size = count > 0 ? (size_t)count * sizeof *parts : 0;
+    os_unfair_lock_lock(&g_lock);
+    if (layer->wi_z != z || layer->wi_part_count != count || (size && memcmp(layer->wi_parts, parts, size))) {
+        int (*copy)[4] = size ? malloc(size) : NULL;
+        if (size && !copy) count = -1;
+        else if (size) memcpy(copy, parts, size);
+        free(layer->wi_parts);
+        layer->wi_parts = copy;
+        layer->wi_part_count = count;
+        layer->wi_z = z;
+        layer->wi_dirty = true;
+    }
+    os_unfair_lock_unlock(&g_lock);
 }}
 
 // "2v:57 3v:3": how many intervals lasted that many refresh periods (non-zero ones only; 0v = under
@@ -381,7 +422,7 @@ static void log_pacing(WIMetalLayer *layer, const struct pacing *p) {
                 (unsigned long)layer.maximumDrawableCount, (unsigned long)layer->wi_mvk_drawables);
 }
 
-void wi_vulkan_surface_presented(void *handle) { @autoreleasepool {
+void wi_vulkan_surface_presented(void *handle) { WI_SIGNALS_WAIT; @autoreleasepool {
     WIMetalLayer *layer = (__bridge WIMetalLayer *)handle;
     double t = now(), mt = CACurrentMediaTime();
     unsigned long n = ++layer->wi_frames;
@@ -424,7 +465,7 @@ void wi_vulkan_surface_presented(void *handle) { @autoreleasepool {
     if (report) log_pacing(layer, &snap);
 }}
 
-void wi_vulkan_surface_destroy(void *handle) { @autoreleasepool {
+void wi_vulkan_surface_destroy(void *handle) { WI_SIGNALS_WAIT; @autoreleasepool {
     WIMetalLayer *layer = (__bridge_transfer WIMetalLayer *)handle;   // drops Wine's reference
     os_unfair_lock_lock(&g_lock);
     layer->wi_removed = true;
@@ -468,8 +509,30 @@ void wi_vulkan_attach(void *container) {
     wi_vulkan_sync();
 }
 
+/// Windows above the surface show through where it has no part. A mask costs a render pass, so
+/// there is none while nothing covers the surface.
+static void set_mask(WIMetalLayer *layer, const int (*parts)[4], int count, int left, int top) {
+    CAShapeLayer *mask = (CAShapeLayer *)layer.mask;
+    if (count <= 0) {
+        if (mask) layer.mask = nil;
+        return;
+    }
+    CGMutablePathRef path = CGPathCreateMutable();
+    for (int i = 0; i < count; i++)
+        CGPathAddRect(path, NULL, CGRectMake(parts[i][0] - left, parts[i][1] - top,
+                                             parts[i][2] - parts[i][0], parts[i][3] - parts[i][1]));
+    if (!mask) {
+        mask = [CAShapeLayer layer];
+        mask.edgeAntialiasingMask = 0;
+        layer.mask = mask;
+        wi_wine_log("vulkan: surface %u is partly covered (%d visible part(s))", layer->wi_id, count);
+    }
+    mask.path = path;
+    CGPathRelease(path);
+}
+
 void wi_vulkan_sync(void) {
-    struct change { WIMetalLayer *layer; int l, t, r, b; bool show, remove, attach; };
+    struct change { int l, t, r, b, z, part_count; int (*parts)[4]; bool show, remove, attach; };
     NSMutableArray<WIMetalLayer *> *changed = [NSMutableArray array];
     struct change *changes = NULL;
     size_t count = 0;
@@ -481,7 +544,14 @@ void wi_vulkan_sync(void) {
         if (!changes) break;
         struct change *c = &changes[count++];
         c->l = l->wi_left; c->t = l->wi_top; c->r = l->wi_right; c->b = l->wi_bottom;
-        c->show = l->wi_visible && l->wi_has_frame && c->r > c->l && c->b > c->t;
+        c->z = l->wi_z;
+        c->part_count = l->wi_part_count;
+        if (c->part_count > 0) {
+            size_t size = (size_t)c->part_count * sizeof *c->parts;
+            if ((c->parts = malloc(size))) memcpy(c->parts, l->wi_parts, size);
+            else c->part_count = -1;
+        }
+        c->show = l->wi_visible && l->wi_has_frame && c->part_count && c->r > c->l && c->b > c->t;
         c->remove = l->wi_removed;
         c->attach = g_container && !l->wi_attached && !l->wi_removed;
         l->wi_dirty = false;
@@ -496,8 +566,11 @@ void wi_vulkan_sync(void) {
     for (size_t i = 0; i < count; i++) {
         WIMetalLayer *l = changed[i];
         struct change *c = &changes[i];
-        if (c->remove) { [l removeFromSuperlayer]; continue; }
+        if (c->remove) { [l removeFromSuperlayer]; free(c->parts); continue; }
         if (c->attach) [g_container addSublayer:l];
+        if (l.zPosition != c->z) l.zPosition = c->z;
+        set_mask(l, c->parts, c->part_count, c->l, c->t);
+        free(c->parts);
         if (c->r > c->l && c->b > c->t) {
             CGRect bounds = CGRectMake(0, 0, c->r - c->l, c->b - c->t);
             if (!CGRectEqualToRect(l.bounds, bounds)) l.bounds = bounds;

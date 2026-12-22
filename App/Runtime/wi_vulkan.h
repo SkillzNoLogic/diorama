@@ -38,6 +38,10 @@ extern "C" {
 // ---- host functions (struct winios_display_host, Wine threads) ----
 void *wi_vulkan_surface_create(unsigned long long hwnd);
 void wi_vulkan_surface_update(void *layer, int left, int top, int right, int bottom, int visible);
+/// wi_display.c, which knows the windows of all processes: the surface's place among the others
+/// (larger = nearer) and what of it can be seen: `count` rectangles {left, top, right, bottom} on
+/// the desktop, 0 = nothing, -1 = all of it. Until the first call a surface shows completely.
+void wi_vulkan_surface_stack(void *layer, int z, int count, const int (*parts)[4]);
 void wi_vulkan_surface_presented(void *layer);
 void wi_vulkan_surface_destroy(void *layer);
 
@@ -45,7 +49,7 @@ void wi_vulkan_surface_destroy(void *layer);
 /// The layer (a CALayer *) the Metal layers become sublayers of. Its coordinate space must be
 /// desktop pixels (bounds = desktop size, scaled to the view by a transform). NULL detaches.
 void wi_vulkan_attach(void *container);
-/// Any thread: the Windows process is gone; removes the surfaces it left behind.
+/// Any thread: every Windows process is gone; removes surfaces that are left and resets the counters.
 void wi_vulkan_reset(void);
 /// Main thread: one line in the Wine log ("vulkan: host: <text>"), for the Swift side.
 void wi_vulkan_note(const char *text);

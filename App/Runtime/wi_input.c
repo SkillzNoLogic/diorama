@@ -1,64 +1,81 @@
 // Host side of the input interface (wi_input.h, winios_input.h, docs/m4/input.md).
 #include "wi_input.h"
+#include "wi_display.h"
+#include "wi_lock.h"
 #include "winios_input.h"
 
-#include <dlfcn.h>
-#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
-// Calls into wineuikit.so hold g_driver_lock: the driver is unloaded when its Windows process has
-// ended, and the next program has another copy of it.
-static pthread_rwlock_t g_driver_lock = PTHREAD_RWLOCK_INITIALIZER;
-static winios_input_mouse_event_fn g_mouse;
-static winios_input_get_cursor_state_fn g_cursor;
-static atomic_bool g_cursor_changed;
+bool wi_input_driver_supported(void) { return wi_display_active(); }
 
-void wi_input_driver_loaded(void *driver) {
-    pthread_rwlock_wrlock(&g_driver_lock);
-    g_mouse = driver ? (winios_input_mouse_event_fn)dlsym(driver, "__wine_uikit_mouse_event") : NULL;
-    g_cursor = driver ? (winios_input_get_cursor_state_fn)dlsym(driver, "__wine_uikit_get_cursor_state") : NULL;
-    pthread_rwlock_unlock(&g_driver_lock);
-    atomic_store(&g_cursor_changed, true);      // the UI asks again
+int wi_input_mouse(int x, int y, unsigned int flags, int data) { return wi_display_mouse(x, y, flags, data); }
+
+// ---- the cursor --------------------------------------------------------------------------
+static os_unfair_lock g_cursor_lock = OS_UNFAIR_LOCK_INIT;
+static wi_cursor_state g_cursor = { .visible = true };
+static int g_hidden_by, g_clipped_by;       // slots
+static atomic_bool g_cursor_changed;        // the UI polls it from its display link
+
+/// g_cursor_lock held.
+static void cursor_changed(void) {
+    if (!++g_cursor.serial) g_cursor.serial = 1;
+    atomic_store(&g_cursor_changed, true);
 }
 
-bool wi_input_driver_supported(void) {
-    pthread_rwlock_rdlock(&g_driver_lock);
-    bool supported = g_mouse && g_cursor;
-    pthread_rwlock_unlock(&g_driver_lock);
-    return supported;
+void wi_input_cursor_set(int visible) {
+    int slot = wi_display_current_slot();
+    sigset_t old = wi_lock(&g_cursor_lock);
+    g_hidden_by = slot;
+    if (g_cursor.visible != (visible != 0)) {
+        g_cursor.visible = visible != 0;
+        cursor_changed();
+    }
+    wi_unlock(&g_cursor_lock, old);
 }
 
-int wi_input_mouse(int x, int y, unsigned int flags, int data) {
-    pthread_rwlock_rdlock(&g_driver_lock);
-    int rc = g_mouse ? g_mouse(x, y, flags, data) : -1;
-    pthread_rwlock_unlock(&g_driver_lock);
-    return rc;
+void wi_input_cursor_warp(int x, int y) {
+    sigset_t old = wi_lock(&g_cursor_lock);
+    g_cursor.warp_x = x;
+    g_cursor.warp_y = y;
+    g_cursor.warp_serial++;
+    cursor_changed();
+    wi_unlock(&g_cursor_lock, old);
+}
+
+void wi_input_cursor_clip(int clipped, int left, int top, int right, int bottom) {
+    int slot = wi_display_current_slot();
+    sigset_t old = wi_lock(&g_cursor_lock);
+    if (clipped) g_clipped_by = slot;
+    if (g_cursor.clipped != (clipped != 0) || g_cursor.clip_left != left || g_cursor.clip_top != top ||
+        g_cursor.clip_right != right || g_cursor.clip_bottom != bottom) {
+        g_cursor.clipped = clipped != 0;
+        g_cursor.clip_left = left; g_cursor.clip_top = top; g_cursor.clip_right = right; g_cursor.clip_bottom = bottom;
+        cursor_changed();
+    }
+    wi_unlock(&g_cursor_lock, old);
+}
+
+void wi_input_cursor_reset(int slot) {
+    sigset_t old = wi_lock(&g_cursor_lock);
+    if (slot < 0 || g_hidden_by == slot) g_cursor.visible = true;
+    if (slot < 0 || g_clipped_by == slot) {
+        g_cursor.clipped = false;
+        g_cursor.clip_left = g_cursor.clip_top = g_cursor.clip_right = g_cursor.clip_bottom = 0;
+    }
+    cursor_changed();
+    wi_unlock(&g_cursor_lock, old);
 }
 
 wi_cursor_state wi_input_cursor_state(void) {
-    wi_cursor_state s = { .known = false, .visible = true };
-    struct winios_cursor_state c = { .size = sizeof(c) };
-    pthread_rwlock_rdlock(&g_driver_lock);
-    int rc = g_cursor ? g_cursor(&c) : -1;
-    pthread_rwlock_unlock(&g_driver_lock);
-    if (rc) return s;
+    if (!wi_display_active()) return (wi_cursor_state){ .known = false, .visible = true };
+    sigset_t old = wi_lock(&g_cursor_lock);
+    wi_cursor_state s = g_cursor;
+    wi_unlock(&g_cursor_lock, old);
     s.known = true;
-    s.visible = c.visible != 0;
-    s.clipped = c.clipped != 0;
-    s.clip_left = c.clip_left; s.clip_top = c.clip_top; s.clip_right = c.clip_right; s.clip_bottom = c.clip_bottom;
-    s.serial = c.serial;
-    s.warp_serial = c.warp_serial;
-    s.warp_x = c.warp_x; s.warp_y = c.warp_y;
     return s;
-}
-
-// Looked up by the driver with dlsym(RTLD_DEFAULT, WINIOS_CURSOR_CHANGED_HOOK). Wine thread,
-// driver lock not held; only a flag (the app polls it from its display link).
-__attribute__((visibility("default"), used)) void wi_input_cursor_state_changed(void) {
-    atomic_store(&g_cursor_changed, true);
 }
 
 bool wi_input_cursor_take_changed(void) { return atomic_exchange(&g_cursor_changed, false); }

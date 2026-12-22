@@ -12,13 +12,19 @@
 extern "C" {
 #endif
 
-/// __wine_uikit_mouse_event (WINIOS_MOUSE_* flags). -1 if the driver has no such entry point
-/// (a Wine build without the input branch) or the desktop isn't running.
+/// __wine_uikit_mouse_event (WINIOS_MOUSE_* flags). -1 if the desktop isn't running.
 int wi_input_mouse(int x, int y, unsigned int flags, int data);
-/// The driver has the input branch's entry points (false before Wine started).
+/// A driver is loaded (false before Wine started).
 bool wi_input_driver_supported(void);
-/// wi_display.c: the driver's dlopen handle once it is loaded, NULL before it is unloaded.
-void wi_input_driver_loaded(void *driver);
+
+/// Host functions (struct winios_display_host, Wine threads). The cursor belongs to the desktop:
+/// the process whose window it is in, or that clips it, reports it.
+void wi_input_cursor_set(int visible);
+void wi_input_cursor_warp(int x, int y);
+void wi_input_cursor_clip(int clipped, int left, int top, int right, int bottom);
+/// wi_display.c: the process in `slot` is gone (what it clipped or hid is no longer), or -1: a new
+/// desktop.
+void wi_input_cursor_reset(int slot);
 
 typedef struct {
     bool known;          // false: no driver support (then: visible, not clipped)
@@ -30,7 +36,7 @@ typedef struct {
     int warp_x, warp_y;
 } wi_cursor_state;
 wi_cursor_state wi_input_cursor_state(void);
-/// True once after each change the driver reported (wi_input_cursor_state_changed).
+/// True once after each change.
 bool wi_input_cursor_take_changed(void);
 
 /// Puts the address of the gamepad block into WINIOS_GAMEPAD_BLOCK. Must run before Wine
