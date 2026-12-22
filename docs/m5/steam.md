@@ -227,7 +227,7 @@ a log line at every poll), `cryptowinrt.dll` missing, `gldriverquery` and `vulka
 
 **Deepest Sword (app 1647160, 64-bit, Unity 2021.1.4, Direct3D 11) reaches its title screen on the iPhone 18 Pro, started by
 the real Steam client** (`steam.exe -noverifyfiles -applaunch 1647160`), with the owner's own account and copy. Seen in
-1 run of 118 s; playing it was not tested by us. The owner signed in; downloading and installing through Steam works.
+2 runs; in the second one the owner was in the first level with 6:36 on the game's clock. The owner signed in; downloading and installing through Steam works.
 
 | Measured (JIT through lldb, 6 slots) | Result |
 |---|---|
