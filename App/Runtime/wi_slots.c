@@ -141,11 +141,15 @@ void wi_slots_set_server_port(unsigned int port) { g_server_port = port; }
 
 // ---- signals: one table of handlers per ntdll.so, chosen by the current thread --------------
 static bool defer_quit(const ucontext_t *uc);
+static atomic_int g_strays;             // SIGQUITs that reached a thread nobody wanted to end
 
 static void router(int sig, siginfo_t *info, void *uc) {
     struct slot *s = pthread_getspecific(g_key);
     if (sig == SIGQUIT && s && defer_quit(uc)) return;
     if (s && s->act[sig].sa_sigaction) { s->act[sig].sa_sigaction(sig, info, uc); return; }
+    // A thread that is on its way out has lost its key already, and the quitter may send SIGQUIT twice.
+    // The default action would end the app (seen on the phone when Steam's web helper was ended).
+    if (sig == SIGQUIT) { atomic_fetch_add(&g_strays, 1); return; }
     // A thread of the app, the server or a reaper: what the app had installed.
     const struct sigaction *p = &g_prev[sig];
     if (p->sa_handler == SIG_IGN) return;
@@ -439,6 +443,7 @@ static struct deferred {
 } g_deferred[MAX_DEFERRED];
 enum { DEFER_NEW, DEFER_PENDING, DEFER_SENT, DEFER_DONE };
 static atomic_int g_deferrals;
+static atomic_bool g_unlisted;          // a thread got its signal without an entry (no room)
 static semaphore_t g_quit_wake;
 
 extern int __pthread_kill(mach_port_t, int);
@@ -538,17 +543,24 @@ EXPORT int winios_mp_quit_thread(mach_port_t thread) {
             if (g_slots[i].threads[k] == thread) g_slots[i].quit_at = mach_absolute_time();
     unlock_slots(&old);
     struct deferred *d = quit_entry(thread, true);
-    if (!d) return __pthread_kill(thread, SIGQUIT);
+    if (!d) { atomic_store(&g_unlisted, true); return __pthread_kill(thread, SIGQUIT); }
     atomic_store(&d->state, DEFER_PENDING);
     semaphore_signal(g_quit_wake);
     return 0;
 }
 
 /// SIGQUIT handler, thread of a Windows process: true = not now, it will be sent again.
+/// Every thread that has to end has an entry. With a debugger attached a signal can arrive at another
+/// thread than the one it was sent to (docs/m5/suspend-hang.md): that one must not end, it can belong to
+/// another Windows process. The right one gets the signal again from the quitter.
 static bool defer_quit(const ucontext_t *uc) {
-    bool host = in_host_code(uc);
-    struct deferred *d = quit_entry(mach_thread_self(), host);
-    if (!d) return false;
+    bool host = in_host_code(uc), any = atomic_load(&g_unlisted);
+    struct deferred *d = quit_entry(mach_thread_self(), host && any);
+    if (!d) {
+        if (any) return false;
+        atomic_fetch_add(&g_strays, 1);
+        return true;
+    }
     if (!host || mach_absolute_time() - d->since > g_quit_grace) { atomic_store(&d->state, DEFER_DONE); return false; }
     atomic_store(&d->state, DEFER_PENDING);
     atomic_fetch_add(&g_deferrals, 1);
@@ -583,6 +595,8 @@ static void *quitter(void *arg) {
                 if (atomic_compare_exchange_strong(&d->state, &pending, DEFER_SENT) || (waited >= 50 && waited % 100 == 0)) __pthread_kill(th, SIGQUIT);
             }
         }
+        int strays = atomic_exchange(&g_strays, 0);
+        if (strays) slog("%d SIGQUIT(s) reached a thread that was not to end: ignored", strays);
     }
     return NULL;
 }

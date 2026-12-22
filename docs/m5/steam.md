@@ -262,3 +262,11 @@ from `steamapps\common` has started the web helper is ended, and Steam's attempt
 2 of 2 measured runs, 118 s each; the game went on. **Not tested: whether Steam's window comes back after the game.**
 With this the 12 GB of V8 need no trimming for games: they are gone while a game runs.
 `-silent` in Steam's arguments keeps its window away, so it no longer covers the game.
+
+**A crash this brought out:** in 1 of about 26 starts the whole app ended (SIGQUIT) while the web helper was being ended. A SIGQUIT had
+reached a thread without a slot, and `router()` then restored the default action. It ignores such a signal now; 44 starts since without
+that crash. Which thread it was is not known.
+
+**Open: the sword in the ground.** In about 1 of 3 starts (15 of 47 with normal settings) the sword is already in the ground on the title
+screen, and the character can only turn. Not the controls, not a hang. One changed Box64 setting does not prevent it (2 of 16);
+all strict ones together: 0 of 9, too few to say.
