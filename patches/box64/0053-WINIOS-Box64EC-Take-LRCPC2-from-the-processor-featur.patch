@@ -1,0 +1,31 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: winios <winios@localhost>
+Date: Wed, 23 Dec 2026 18:00:00 +1100
+Subject: [PATCH] WINIOS: Box64EC: Take LRCPC2 from the processor features with
+ BOX64_LRCPC=1
+
+Box64 uses LDAPUR/STLUR for STRONGMEM, volatile metadata and the Unity workaround if the CPU has
+LRCPC2 and LSE2. Wine writes neither ID register to the registry on iOS, so STRONGMEM=1 always used
+barriers. Off by default until it has been compared on the phone.
+---
+--- a/src/os/hostext_wine.c	2026-12-23 17:56:02
++++ b/src/os/hostext_wine.c	2026-12-23 17:56:02
+@@ -23,6 +23,18 @@
+     // it (see x64run_private.h)
+     if (IsProcessorFeaturePresent(PF_ARM_LSE2_AVAILABLE))
+         cpuext.uscat = 1;
++#ifdef BOX64EC
++#ifndef PF_ARM_V83_LRCPC_INSTRUCTIONS_AVAILABLE
++#define PF_ARM_V83_LRCPC_INSTRUCTIONS_AVAILABLE 45
++#endif
++    // The same for "CP 4031" (ID_AA64ISAR1_EL1). There is no processor feature for LRCPC2 (LDAPUR, STLUR), but
++    // like LSE2 it is mandatory from ARMv8.4 on, so a CPU with both LRCPC and LSE2 is taken to have it.
++    // Only with BOX64_LRCPC=1: it changes the code of every access under STRONGMEM or with a volatile fence.
++    char lrcpc[4];
++    DWORD len = GetEnvironmentVariableA("BOX64_LRCPC", lrcpc, sizeof(lrcpc));
++    if (len == 1 && lrcpc[0] == '1' && cpuext.uscat && IsProcessorFeaturePresent(PF_ARM_V83_LRCPC_INSTRUCTIONS_AVAILABLE))
++        cpuext.lrcpc = cpuext.lrcpc2 = 1;
++#endif
+ 
+     // Read from the registry to get the rest, consider as a success even if it fails
+     HKEY key;
