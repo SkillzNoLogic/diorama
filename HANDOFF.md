@@ -139,6 +139,21 @@ is what the phone runs.
   Known: about 155 MB stay per Doom ended that way (its Vulkan objects); quitting in the game frees them.
 - Next: steamcmd, then Steam in the app (`WINE_SLOTS=6`).
 
+### State at the end of 2026-12-23 (stopped at the owner's request)
+Stage 1 (Wine patches 0049-0063) is on the phone, normal mode. Phone results: winefix 10/10 without JIT, 8 of 10 with it (`suspend` ran
+out of time with lldb attached, `roots` not run); multiproc 37/37; viewformats 0 failures; 15 of 15 Steam starts, no 0x80000003; Deepest
+Sword's sword above the ground in 10 of 12 starts (1 of 5 before; cause unknown).
+Doom without JIT is **not** slower: release 0.1.0 against today, in turns, both fall from 35 to 31 fps as the phone warms up. Compare only
+runs taken in turns; one run says nothing.
+
+Next:
+1. **Mac suite again:** `mp-app` had 8 failures of 59 on the last run (51 passed), six in tests that play sound, while a call held the Mac's
+   audio at 24 kHz. Probably that, not confirmed. The run before the network fix failed only the TOS check, which 0063 fixes. Use main's
+   `tests/mp-app/run.sh`; `build/mp3-repo` has an older copy without the pool tests.
+2. **Built-in JIT helper on the phone:** Xcode has no Apple account signed in, so the second App ID couldn't be registered. The owner agreed to
+   the ID and has to sign in (Xcode, Settings, Accounts). Then `WINIOS_JIT_HELPER=1 scripts/device-build.sh ...`, pair, test.
+3. The list below, then stage 3 (keep Steam open between games).
+
 ### For later: JIT without a debugger (owner, 2026-12-23: optional, off by default, test later)
 | What | State | To test |
 |---|---|---|
