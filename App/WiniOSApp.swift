@@ -97,23 +97,24 @@ enum DiagnosticReport {
 
     /// The JIT screen's test. Blocks while the debugger primes the pool (call it off the
     /// main thread). The message is also in selftest.txt.
-    static func jitTest() -> String {
-        guard claim() else { return "Skipped: another diagnostic run is in progress." }
+    static func jitTest() -> JITTestOutcome {
+        guard claim() else { return JITTestOutcome(result: .skipped, message: "Skipped: another diagnostic run is in progress.") }
         defer { stateLock.withLock { running = false } }
         try? FileManager.default.removeItem(at: out)
         wi_spike_set_log(out.path)
         logHeader(what: "jit test (in app)")
-        let message = safeJITTest()
+        let outcome = safeJITTest()
         log("done")
-        return message
+        return outcome
     }
 
-    private static func safeJITTest() -> String {
+    @discardableResult
+    private static func safeJITTest() -> JITTestOutcome {
         var buffer = [CChar](repeating: 0, count: 600)
         let result = wi_diag_jit_test(4 << 20, &buffer, buffer.count)
         let message = String(cString: buffer)
         log("RESULT jit-test: \(result == WI_DIAG_PASSED ? "pass" : result == WI_DIAG_SKIPPED ? "skipped" : "FAIL"): \(message)")
-        return message
+        return JITTestOutcome(result: result == WI_DIAG_PASSED ? .passed : result == WI_DIAG_SKIPPED ? .skipped : .failed, message: message)
     }
 
     private static func logHeader(what: String) {

@@ -20,6 +20,8 @@ struct JITBanner: View {
 
 /// JIT status, and the checks that can be run on the phone without a Mac.
 struct JITStatusView: View {
+    /// Off when pushed from the setup check, which has a back button.
+    var showsDone = true
     @Environment(JITMonitor.self) private var jit
     @Environment(\.dismiss) private var dismiss
     @State private var runNote: String?
@@ -79,7 +81,7 @@ struct JITStatusView: View {
             }
         }
         .navigationTitle("JIT")
-        .toolbar { Button("Done") { dismiss() } }
+        .toolbar { if showsDone { Button("Done") { dismiss() } } }
         .onAppear {
             jit.refresh()
             logs = DiagnosticLogs.read()

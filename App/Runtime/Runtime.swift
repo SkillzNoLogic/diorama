@@ -14,7 +14,8 @@ final class JITMonitor {
     /// A debugger attached at some point (CS_DEBUGGED). Stays set after it leaves.
     private(set) var wasDebugged = false
     private(set) var codesignFlags: UInt32 = 0
-    private(set) var jitTest: String?
+    var jitTest: String? { jitTestOutcome?.message }
+    private(set) var jitTestOutcome: JITTestOutcome?
     private(set) var jitTestRunning = false
     private(set) var stikDebugNote: String?
 
@@ -106,6 +107,13 @@ final class JITMonitor {
         backgroundTask = .invalid
     }
 
+    /// Everything the setup check looks at, measured now. Reading the observed properties
+    /// makes the views that show it follow them.
+    func setupFacts() -> SetupFacts {
+        _ = (debuggerAttached, wasDebugged)
+        return InstallCheck.facts(jitTest: jitTestOutcome, helper: nil)
+    }
+
     // MARK: JIT test
 
     /// The safe JIT test (wi_diag.h): never executes anything unless wi_jit has a debugger
@@ -114,12 +122,12 @@ final class JITMonitor {
         guard !jitTestRunning else { return }
         refresh()
         jitTestRunning = true
-        jitTest = nil
+        jitTestOutcome = nil
         Thread.detachNewThread {
-            let message = DiagnosticReport.jitTest()
+            let outcome = DiagnosticReport.jitTest()
             DispatchQueue.main.async {
                 MainActor.assumeIsolated {
-                    self.jitTest = message
+                    self.jitTestOutcome = outcome
                     self.jitTestRunning = false
                     self.refresh()
                 }
