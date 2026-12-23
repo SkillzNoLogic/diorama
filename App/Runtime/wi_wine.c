@@ -2,6 +2,7 @@
 // See wi_wine.h and docs/m2/first-device-run.md.
 #include "wi_wine.h"
 #include "wi_jit.h"
+#include "wi_jit_plan.h"
 #include "wi_signed.h"
 #include "wi_display.h"
 #include "wi_slots.h"
@@ -14,6 +15,7 @@
 #include <copyfile.h>
 #include <crt_externs.h>
 #include <removefile.h>
+#include <TargetConditionals.h>
 #include <dirent.h>
 #include <strings.h>
 #include <dlfcn.h>
@@ -21,6 +23,7 @@
 #include <fcntl.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
+#include <os/proc.h>
 #include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
@@ -412,8 +415,13 @@ static void server_exited(int status, const char *message, void *ctx) {
 //   no-jit signed-only  no debugger: only the signed code in the bundle runs (Wine's own
 //                       modules and box64ec, docs/m3/signed-dlls.md); x86-64 programs go
 //                       through the Box64 interpreter (docs/m2/box64ec-port.md section 6)
+//   jit pool            memory for the dynarec is prepared before Wine starts, then the debugger
+//                       leaves; otherwise as no-jit (docs/m5/jit-detach.md)
 static bool g_no_jit;       // no debugger was attached when Wine was launched
 static bool g_no_dynarec;   // no code cache: BOX64_DYNAREC=0
+static bool g_pool;         // jit pool: the code cache serves Box64 after the debugger has left
+static bool g_pool_wanted;  // wi_wine_set_jit_pool
+static size_t g_pool_bytes;
 
 // Value of the launch argument -<name>=<value> ("" for a bare -<name>), or NULL. The code
 // cache knobs are read here from the process arguments, so every way of starting Wine has
@@ -426,6 +434,7 @@ static bool g_no_dynarec;   // no code cache: BOX64_DYNAREC=0
 //   -wine-jit-fixed         prime -wine-jit-mb up front and never grow (the old behaviour)
 //   -wine-jit-rw-low        let the kernel place the RW alias (default: above 64 GB)
 //   -wine-jit-reclaim       MADV_FREE_REUSABLE the pages of freed blocks
+//   -wine-jit-pool-mb=<n>   -wine-jit=pool: prepared before the debugger leaves (default: by program)
 //   -wine-jit-prime=<mode>  how the Mac lldb server primes: byte (default), pair, byte-raw, pair-raw, zero
 static const char *launch_arg(const char *name) {
     int argc = *_NSGetArgc();
@@ -447,15 +456,102 @@ static size_t launch_arg_mb(const char *name, size_t fallback) {
 
 static void jit_log(const char *line) { wi_wine_log("jit: %s", line); }
 
-static int setup_jit(const wi_wine_options *o) {
+wi_wine_jit_mode wi_wine_jit_mode_named(const char *name) {
+    return !strcmp(name, "attached") ? WI_WINE_JIT_ATTACHED : !strcmp(name, "detach") ? WI_WINE_JIT_DETACH
+         : !strcmp(name, "pool") ? WI_WINE_JIT_POOL : WI_WINE_JIT_NONE;
+}
+
+void wi_wine_set_jit_pool(bool on, size_t bytes) {
+    g_pool_wanted = on;
+    g_pool_bytes = bytes;
+}
+
+bool wi_wine_jit_pool_ready(void) {
+    wi_jit_status s = wi_jit_get_status();
+    return g_pool && s.initialized && s.detached;
+}
+
+static double footprint_mb(void) {
+    task_vm_info_data_t info;
+    mach_msg_type_number_t count = TASK_VM_INFO_COUNT;
+    if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&info, &count) != KERN_SUCCESS) return 0;
+    return (double)info.phys_footprint / 1048576;
+}
+
+/// Bytes to prepare for this program before the debugger leaves, or 0 if it has to stay.
+static size_t plan_pool(const char *prefix_dir, const char *exe, bool attached) {
+    char pe_dir[1200];
+    size_t available = 0;
+#if TARGET_OS_IPHONE
+    available = os_proc_available_memory();
+#endif
+    bundle_path(pe_dir, sizeof pe_dir, PEDIR_REL);
+    wi_jit_program kind = wi_jit_program_kind(prefix_dir, exe, pe_dir);
+    size_t size = wi_jit_pool_size(kind, available);
+    if (!size) {
+        if (attached) wi_wine_log("jit: %s: the debugger stays attached (it has to prepare the program's own code)", wi_jit_program_name(kind));
+        else wi_wine_log("jit: %s: needs an attached debugger for its own code, and it has left: enable JIT again before the start", wi_jit_program_name(kind));
+        return 0;
+    }
+    if (!wi_wine_signed_code_present()) {
+        wi_wine_log("jit: no signed code for Wine's modules in the app: the debugger has to stay attached");
+        return 0;
+    }
+    if (g_pool_bytes) size = g_pool_bytes;
+    size_t asked = launch_arg_mb("wine-jit-pool-mb", 0);
+    if (asked) size = asked;
+    wi_wine_log("jit: %s: pool of %zu MB%s (%zu MB of memory available)", wi_jit_program_name(kind), size >> 20,
+                asked || g_pool_bytes ? ", as set" : "", available >> 20);
+    return size;
+}
+
+/// The code cache is there: fill it up to `size` and let the debugger go.
+static void pool_detach(size_t size) {
+    double before = footprint_mb();
+    if (!wi_jit_prepare_pool(size)) wi_wine_log("jit: pool smaller than wanted: %s", wi_jit_error());
+    double after = footprint_mb();
+    g_pool = true;
+    if (!wi_jit_detach(false)) {
+        // It has left on its own (or crashed). What is prepared works just the same.
+        wi_wine_log("jit: the debugger could not be asked to leave: %s", wi_jit_error());
+    }
+    wi_jit_status s = wi_jit_get_status();
+    if (s.detached)
+        wi_wine_log("jit: debugger %s (%.0f ms after it was asked)", s.debugger_left ? "has left" : "STILL ATTACHED", s.detach_seconds * 1000);
+    wi_wine_log("mode: jit pool (%zu MB prepared for the Box64 dynarec, %zu MB in use; no debugger from here on: imported ARM64 "
+                "code can't be loaded); footprint %.0f -> %.0f MB", s.primed >> 20, s.used >> 20, before, after);
+}
+
+static int setup_jit(const wi_wine_options *o, const char *prefix_dir, const char *exe) {
     g_no_jit = g_no_dynarec = false;
+    wi_wine_jit_mode mode = o->jit_mode;
+    if (mode == WI_WINE_JIT_ATTACHED && g_pool_wanted && !launch_arg("wine-jit")) mode = WI_WINE_JIT_POOL;
+    bool attached = wi_jit_debugger_attached();
+    if (!attached && wi_wine_jit_pool_ready() && (mode == WI_WINE_JIT_POOL || mode == WI_WINE_JIT_ATTACHED)) {
+        // A later program of the same app run: the blocks of the earlier ones are free again.
+        wi_jit_reattach();      // (notes that the debugger is gone)
+        wi_jit_status s = wi_jit_get_status();
+        size_t want = plan_pool(prefix_dir, exe, false);
+        if (want > s.primed)
+            wi_wine_log("jit: only %zu MB were prepared before the debugger left; enable JIT again before the start to get %zu MB",
+                        s.primed >> 20, want >> 20);
+        wi_wine_log("mode: jit pool (%zu MB prepared by an earlier launch, %zu MB in use; no debugger)", s.primed >> 20, s.used >> 20);
+        return 0;
+    }
+    if (attached && wi_jit_get_status().detached) {
+        if (wi_jit_reattach()) wi_wine_log("jit: a debugger is attached again");
+        else wi_wine_log("jit: %s", wi_jit_error());
+    }
+    g_pool = g_pool && mode != WI_WINE_JIT_DETACH && wi_jit_get_status().detached;
+    size_t pool = 0;
+    if (attached && mode == WI_WINE_JIT_POOL && !(pool = plan_pool(prefix_dir, exe, true))) mode = WI_WINE_JIT_ATTACHED;
     if (!wi_jit_debugger_attached()) {
         // Never touch wi_jit here: there is nobody to prime a pool. Whatever mode was asked for.
         g_no_jit = g_no_dynarec = true;
-        wi_wine_log("mode: no-jit signed-only (no debugger attached; requested jit mode %d ignored)", o->jit_mode);
+        wi_wine_log("mode: no-jit signed-only (no debugger attached; requested jit mode %d ignored)", mode);
         return 0;
     }
-    if (o->jit_mode == WI_WINE_JIT_NONE) {
+    if (mode == WI_WINE_JIT_NONE) {
         g_no_dynarec = true;
         wi_wine_log("mode: jit attached, no code cache (jit mode none): native code is primed on demand, "
                     "Box64 runs its interpreter");
@@ -466,7 +562,7 @@ static int setup_jit(const wi_wine_options *o) {
     // demand up to `max`. A pool that will be detached can't grow, so it stays fixed.
     wi_jit_options jo = { .reserve = reserve };
     size_t max = launch_arg_mb("wine-jit-max-mb", o->jit_max ? o->jit_max : (640u << 20));
-    if (!o->jit_fixed && !launch_arg("wine-jit-fixed") && o->jit_mode != WI_WINE_JIT_DETACH && max > reserve) {
+    if (!o->jit_fixed && !launch_arg("wine-jit-fixed") && mode != WI_WINE_JIT_DETACH && max > reserve) {
         jo.reserve = max;
         jo.initial = reserve;
         jo.prime_chunk = launch_arg_mb("wine-jit-chunk-mb", o->jit_chunk ? o->jit_chunk : (4u << 20));
@@ -474,6 +570,14 @@ static int setup_jit(const wi_wine_options *o) {
         jo.low_water = launch_arg_mb("wine-jit-low-mb", o->jit_low_water ? o->jit_low_water : (3u << 20));
         jo.rw_hint = launch_arg("wine-jit-rw-low") ? NULL : WI_JIT_RW_HIGH;
         jo.reclaim_idle = launch_arg("wine-jit-reclaim") != NULL;
+    }
+    if (pool) {
+        // The range is larger than the pool, so that more can be prepared if JIT is enabled again
+        // for a later program. No primer thread: there is nobody to ask while Wine runs.
+        jo = (wi_jit_options){
+            .reserve = max > pool ? max : pool, .prime_chunk = 4u << 20, .initial = pool < (16u << 20) ? pool : 16u << 20,
+            .rw_hint = launch_arg("wine-jit-rw-low") ? NULL : WI_JIT_RW_HIGH, .reclaim_idle = launch_arg("wine-jit-reclaim") != NULL,
+        };
     }
     wi_jit_set_log(jit_log);   // one "jit: ..." line per grow
     const char *prime = launch_arg("wine-jit-prime");
@@ -486,6 +590,7 @@ static int setup_jit(const wi_wine_options *o) {
         const char *err = wi_jit_init_ex(&jo);
         if (err) { set_error("jit: wi_jit_init(%zu MB): %s", reserve >> 20, err); return -1; }
     }
+    if (pool) { pool_detach(pool); return 0; }
     wi_jit_status s = wi_jit_get_status();
     bool grows = s.chunk && s.primed < s.reserve;
     char growth[160] = "";
@@ -494,7 +599,7 @@ static int setup_jit(const wi_wine_options *o) {
                  s.reserve >> 20, (double)s.chunk / 1048576, (double)s.low_water / 1048576);
     wi_wine_log("jit: %zu MB code cache primed in %.2f s (server ext %d)%s", s.primed >> 20,
                 s.prime_seconds, s.server_extensions, growth);
-    if (o->jit_mode == WI_WINE_JIT_DETACH) {
+    if (mode == WI_WINE_JIT_DETACH) {
         if (!wi_jit_detach(true)) { set_error("jit: detach: %s", wi_jit_error()); return -1; }
         wi_wine_log("jit: debugger detached (signals no longer go through it)");
         wi_wine_log("mode: jit detached (%zu MB code cache for the Box64 dynarec; nothing new can be primed)",
@@ -521,7 +626,8 @@ static int h_release(void *a) { return wi_jit_release_alias(a); }
 static void h_flush(void *rx, size_t n) { wi_jit_flush(rx, n); }
 static int h_available(void) { return wi_jit_debugger_attached() && !wi_jit_get_status().detached; }
 static int h_alloc(size_t n, size_t al, void **rx, void **rw) {
-    if (!wi_jit_is_initialized() || wi_jit_get_status().detached) return WINIOS_JIT_UNAVAILABLE;
+    // -wine-jit=detach keeps the interpreter (it is a test mode); a pool goes on without the debugger.
+    if (!wi_jit_is_initialized() || (!g_pool && wi_jit_get_status().detached)) return WINIOS_JIT_UNAVAILABLE;
     wi_jit_block b = wi_jit_alloc(n, al);
     if (!b.rx) return WINIOS_JIT_NO_MEMORY;
     *rx = b.rx;
@@ -1112,7 +1218,7 @@ int wi_wine_launch_ex(const wi_wine_options *o, const char *prefix_dir,
 
     // 1. Executable memory. Before stdio capture so failures show in the app's own stderr too.
     g_launch_started = true;
-    if (setup_jit(o)) return -1;
+    if (setup_jit(o, prefix_dir, exe_windows_path)) return -1;
 
     // With slots, 2 and 2b are done for each process by slot_prepare().
     if (g_slot_mode) wi_wine_log("slots: %d copies of the unix libraries", wi_wine_slot_count());

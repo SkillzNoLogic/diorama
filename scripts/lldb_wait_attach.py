@@ -229,9 +229,12 @@ def jit_serve(debugger, command, result, internal_dict):
             if cmd == CMD_DETACH:
                 _finish(thread, pc)
                 out("detach requested")
-                proc.Detach()
-                out("process state: detached")
-                return
+                # The app sees that we are gone by P_TRACED (docs/m5/jit-detach.md): no reply.
+                e = proc.Detach()
+                if e.Success():
+                    out("process state: detached")
+                    return
+                out("detach failed: %s; serving on" % e.GetCString())
             elif cmd == CMD_PREPARE:
                 _finish(thread, pc, _prepare(proc, x0, x1, mode, out, debugger))
             elif cmd == CMD_SCRIPT:

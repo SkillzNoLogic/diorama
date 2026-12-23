@@ -88,6 +88,11 @@ typedef struct {
     double grow_max_seconds;
     unsigned alloc_waits;    // allocations that had to wait for a chunk
     double alloc_wait_seconds;
+    unsigned refused;        // allocations refused after the detach: the prepared memory was used up
+    size_t refused_bytes;
+    // ---- wi_jit_detach ----
+    bool debugger_left;      // detached, and P_TRACED was seen clear since: it is really gone
+    double detach_seconds;   // from asking to seeing that
     // ---- wi_jit_make_executable_at ----
     size_t fixed_bytes;      // bytes prepared at fixed addresses so far
     double fixed_seconds;
@@ -152,7 +157,22 @@ bool wi_jit_release_alias(void *addr);
 /// debugger to detach (StikDebug: script ends, debugger leaves; signals then no
 /// longer go through the debugger). Afterwards no new memory can be made
 /// executable: the pool keeps serving what is prepared and stops growing.
+/// Waits up to 2 s until the kernel says that the debugger has left (P_TRACED clear);
+/// `debugger_left` in the status tells if it did. If it did not, the app must still never
+/// trap again: nobody may be listening. Protocol: docs/m5/jit-detach.md.
 bool wi_jit_detach(bool prime_rest);
+
+/// Prepares more of a growing pool until at least `total` bytes are prepared (never more than
+/// `reserve`), in steps so that the UI gets a turn between two debugger stops. For "prepare N MB,
+/// then detach": afterwards wi_jit_detach(false). With `reclaim_idle` the prepared but unused
+/// pages are then marked reusable, so they don't count as used memory. Returns false
+/// (wi_jit_error()) if it ends with less than `total`; what was prepared stays usable.
+bool wi_jit_prepare_pool(size_t total);
+
+/// After wi_jit_detach: a debugger is attached again (the user enabled JIT once more), and it may
+/// be asked for memory from now on. Only between two programs, never while Wine runs. False if no
+/// debugger is attached now, or if the old one was never seen to leave.
+bool wi_jit_reattach(void);
 
 wi_jit_status wi_jit_get_status(void);
 /// One line for logs: prepared / used / peak, grows and the time they took.

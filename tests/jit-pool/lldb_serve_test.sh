@@ -8,9 +8,10 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 SCRIPT="${1:-${ROOT}/scripts/lldb_wait_attach.py}"
 ARGS="${2:---pass-signals}"
 OUT="${ROOT}/build/jit-pool-test"
+serve() {   # $1: how the app ends ("": SIGSTOP, "detach": asks lldb to leave)
 mkdir -p "${OUT}"
 rm -f "${OUT}/port" "${OUT}/lldb-serve.json"
-python3 "${ROOT}/tests/jit-pool/fake_debugserver.py" "${OUT}/port" "${OUT}/lldb-serve.json" > "${OUT}/fake-debugserver.out" 2>&1 &
+python3 "${ROOT}/tests/jit-pool/fake_debugserver.py" "${OUT}/port" "${OUT}/lldb-serve.json" $1 > "${OUT}/fake-debugserver.out" 2>&1 &
 SERVER=$!
 for _ in $(seq 1 50); do [ -s "${OUT}/port" ] && break; sleep 0.1; done
 PORT="$(cat "${OUT}/port")"
@@ -22,7 +23,11 @@ perl -e 'alarm 90; exec @ARGV' xcrun lldb --batch \
   -o "process kill" > "${OUT}/lldb-serve.log" 2>&1 || true
 RC=0
 wait "${SERVER}" || RC=$?
-echo "== jit_serve against the fake debugserver (${SCRIPT#"${ROOT}/"}, ${ARGS})"
+echo "== jit_serve against the fake debugserver (${SCRIPT#"${ROOT}/"}, ${ARGS}${1:+, $1})"
 cat "${OUT}/fake-debugserver.out"
-grep -E "^prepare|^stopped:|^process state|^passing|^prime mode|^unknown|failed" "${OUT}/lldb-serve.log" | sed 's/^/  lldb: /' || true
+grep -E "^prepare|^stopped:|^process state|^passing|^prime mode|^unknown|^detach|failed" "${OUT}/lldb-serve.log" | sed 's/^/  lldb: /' || true
+[ -z "$1" ] || grep -q "^process state: detached" "${OUT}/lldb-serve.log" || RC=1
 [ "${RC}" = 0 ] && echo "ok" || { echo "FAILED (lldb output: ${OUT}/lldb-serve.log)"; exit 1; }
+}
+serve ""
+serve detach

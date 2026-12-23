@@ -16,6 +16,7 @@
 #include "wi_jit.h"
 
 #include <errno.h>
+#include <limits.h>
 #include <libkern/OSCacheControl.h>
 #include <mach/mach.h>
 #include <mach/vm_map.h>
@@ -50,6 +51,7 @@ static atomic_bool dbg_allow_again;        // a range may be prepared twice (aft
 static atomic_uint dbg_prepares, dbg_prepares_primer, dbg_pings, dbg_detaches;
 static atomic_ullong dbg_pages;
 static atomic_int dbg_mode;
+static atomic_uint dbg_leave_us;           // the debugger needs this long to leave; UINT_MAX: it stays
 static _Atomic uint8_t *dbg_prepared;      // one byte per 16 KB page below 64 GB
 
 static void die(const char *fmt, ...) __attribute__((format(printf, 1, 2), noreturn));
@@ -91,6 +93,13 @@ static vm_prot_t protection_at(uintptr_t addr, size_t len) {
     return prot;
 }
 
+static void *leave_later(void *arg) {
+    (void)arg;
+    usleep(atomic_load(&dbg_leave_us));
+    atomic_store(&dbg_attached, false);
+    return NULL;
+}
+
 uint64_t wi_jit_test_trap(uint64_t cmd, uint64_t a0, uint64_t a1, uint64_t a2) {
     (void)a2;
     if (!atomic_load(&dbg_attached)) die("trap 0x%llx with no debugger attached: the app would be killed", (unsigned long long)cmd);
@@ -103,7 +112,13 @@ uint64_t wi_jit_test_trap(uint64_t cmd, uint64_t a0, uint64_t a1, uint64_t a2) {
         if (atomic_load(&dbg_server) == 2 && a0 < 5) { atomic_store(&dbg_mode, (int)a0); r = WI_JIT_PRIME_MODE_REPLY + a0; }
     } else if (cmd == WI_JIT_CMD_DETACH) {
         atomic_fetch_add(&dbg_detaches, 1);
-        atomic_store(&dbg_attached, false);
+        unsigned us = atomic_load(&dbg_leave_us);
+        if (!us) atomic_store(&dbg_attached, false);
+        else if (us != UINT_MAX) {
+            pthread_t th;
+            pthread_create(&th, NULL, leave_later, NULL);
+            pthread_detach(th);
+        }
     } else if (cmd == WI_JIT_CMD_PREPARE) {
         uintptr_t addr = (uintptr_t)a0;
         size_t len = (size_t)a1, pages = len / PAGE;
@@ -677,6 +692,165 @@ static void t_stikdebug(void) {
     shutdown_pool();
 }
 
+// "Prepare N MB, then detach" (docs/m5/jit-detach.md), as the launcher does it.
+static void make_pool(size_t reserve, size_t pool, bool reclaim) {
+    wi_jit_set_log(keep_log);
+    wi_jit_options o = { .reserve = reserve, .prime_chunk = 4 * MB, .initial = 16 * MB, .rw_hint = WI_JIT_RW_HIGH, .reclaim_idle = reclaim };
+    must_init(&o);
+    CHECK(wi_jit_prepare_pool(pool), "prepare_pool: %s", wi_jit_error());
+    CHECK(wi_jit_detach(false), "detach: %s", wi_jit_error());
+    wi_jit_status s = wi_jit_get_status();
+    CHECK(s.primed == pool && s.detached && s.debugger_left && s.reserve == reserve, "pool: prepared %zu MB of %zu", s.primed >> 20, s.reserve >> 20);
+    consistent();
+}
+
+// Several Windows processes (slots) with Box64's pattern: 128 KB, then 2 MB at a time, several
+// threads each. A process that ends gives all its blocks back at once (ntdll's teardown).
+typedef struct { pthread_mutex_t lock; wi_jit_block b[64]; uint32_t tag[64]; int n, id; atomic_int refused; } slot_t;
+static void *slot_thread(void *arg) {
+    slot_t *s = arg;
+    for (int i = 0; i < 12; i++) {
+        uint32_t tag = (uint32_t)(s->id * 1000 + i * 2);
+        wi_jit_block b = take(i ? 2 * MB : 128 * KB, PAGE, tag);
+        if (!b.rx) { atomic_fetch_add(&s->refused, 1); usleep(200); continue; }
+        pthread_mutex_lock(&s->lock);
+        s->b[s->n] = b;
+        s->tag[s->n++] = tag;
+        pthread_mutex_unlock(&s->lock);
+        usleep(100);
+        verify(b, tag);
+    }
+    return NULL;
+}
+static void *slot_main(void *arg) {
+    slot_t *s = arg;
+    for (int life = 0; life < 6; life++) {
+        pthread_t th[3];
+        s->n = 0;
+        for (int i = 0; i < 3; i++) pthread_create(&th[i], NULL, slot_thread, s);
+        for (int i = 0; i < 3; i++) pthread_join(th[i], NULL);
+        for (int i = 0; i < s->n; i++) { verify(s->b[i], s->tag[i]); wi_jit_free(s->b[i]); }
+    }
+    return NULL;
+}
+static void run_slots(int count, int *refused) {
+    static slot_t slots[6];
+    pthread_t th[6];
+    for (int i = 0; i < count; i++) {
+        slots[i].id = i + 1;
+        atomic_store(&slots[i].refused, 0);
+        pthread_mutex_init(&slots[i].lock, NULL);
+        pthread_create(&th[i], NULL, slot_main, &slots[i]);
+    }
+    for (int i = 0; i < 30; i++) { usleep(1000); consistent(); }
+    *refused = 0;
+    for (int i = 0; i < count; i++) { pthread_join(th[i], NULL); *refused += atomic_load(&slots[i].refused); }
+    consistent();
+    wi_jit_status s = wi_jit_get_status();
+    CHECK(s.used == 0 && wi_jit_test_free_nodes() == 1, "a slot left memory behind: %zu KB, %zu free nodes", s.used >> 10, wi_jit_test_free_nodes());
+    CHECK(s.grows == 0 && s.grow_failures == 0, "%u grows, %u failed: nobody is there to ask", s.grows, s.grow_failures);
+}
+static void t_pool_slots(void) {
+    int refused;
+    make_pool(640 * MB, 448 * MB, false);           // 6 slots x 3 threads x 22 MB = 407 MB at most
+    CHECK(atomic_load(&dbg_prepares) == 8, "16 MB, then steps of 64: %u requests", atomic_load(&dbg_prepares));
+    CHECK(logged("pool: 448 MB prepared (+432 MB in"), "the pool's log line");
+    run_slots(6, &refused);
+    wi_jit_status s = wi_jit_get_status();
+    CHECK(refused == 0 && s.refused == 0, "%d requests refused although there was room", refused);
+    CHECK(atomic_load(&dbg_detaches) == 1, "detaches");
+    printf("    (6 slots, peak %zu of %zu MB)\n", s.peak_used >> 20, s.primed >> 20);
+    shutdown_pool();
+}
+static void t_pool_short(void) {
+    int refused;
+    make_pool(640 * MB, 64 * MB, true);
+    run_slots(6, &refused);
+    wi_jit_status s = wi_jit_get_status();
+    CHECK(refused > 0 && s.refused == (unsigned)refused && s.refused_bytes >= (size_t)refused * 128 * KB, "%d refused, %u counted", refused, s.refused);
+    CHECK(s.primed == 64 * MB && s.peak_used <= s.primed, "prepared %zu, peak %zu", s.primed, s.peak_used);
+    CHECK(logged("code cache exhausted (only 64 MB was prepared before detaching): ") && logged("is interpreted"), "exhaustion is logged");
+    CHECK(atomic_load(&g_log_n) < 20, "%d log lines for %d refusals", atomic_load(&g_log_n), refused);
+    char line[640];
+    wi_jit_status_line(line, sizeof(line));
+    CHECK(strstr(line, "; detached, ") && strstr(line, " refused"), "status line: %s", line);
+    // all of it can be had again, in one piece
+    wi_jit_block all = take(64 * MB, PAGE, 9);
+    CHECK(all.rx, "the whole pool after the slots ended: %s", wi_jit_error());
+    verify(all, 9);
+    printf("    (%d of 1296 requests refused, %d log lines)\n", refused, atomic_load(&g_log_n));
+    shutdown_pool();
+}
+
+// The next program of the same app run: the pool as it is, or more after JIT was enabled again.
+static void t_pool_again(void) {
+    make_pool(64 * MB, 20 * MB, false);
+    wi_jit_block a = take(18 * MB, PAGE, 1);
+    CHECK(!wi_jit_alloc(4 * MB, PAGE).rx, "4 MB can't fit");
+    CHECK(!wi_jit_prepare_pool(40 * MB) && strstr(wi_jit_error(), "finalized"), "prepare after detach: %s", wi_jit_error());
+    CHECK(!wi_jit_reattach() && wi_jit_get_status().detached, "no debugger to go back to");
+    atomic_store(&dbg_attached, true);
+    atomic_store(&dbg_server, 1);                   // another one: StikDebug this time
+    CHECK(!wi_jit_alloc(4 * MB, PAGE).rx, "a debugger that nobody announced must not be asked");
+    CHECK(wi_jit_reattach(), "reattach: %s", wi_jit_error());
+    CHECK(wi_jit_prepare_pool(40 * MB), "more: %s", wi_jit_error());
+    CHECK(!wi_jit_get_status().server_extensions && atomic_load(&dbg_pings) == 2, "the new debugger is asked what it is");
+    CHECK(!wi_jit_prepare_pool(100 * MB) && strstr(wi_jit_error(), "address space"), "beyond the range: %s", wi_jit_error());
+    CHECK(wi_jit_get_status().primed == 64 * MB, "the range is used up to its end");
+    CHECK(wi_jit_detach(false) && atomic_load(&dbg_detaches) == 2, "second detach");
+    wi_jit_block b = take(40 * MB, PAGE, 3);
+    CHECK(b.rx, "%s", wi_jit_error());
+    verify(a, 1);
+    verify(b, 3);
+    consistent();
+    shutdown_pool();
+}
+
+// The debugger takes its time to leave, never leaves, or dies while it prepares.
+static void t_pool_leave(void) {
+    atomic_store(&dbg_leave_us, 100000);
+    make_pool(32 * MB, 16 * MB, false);
+    wi_jit_status s = wi_jit_get_status();
+    CHECK(s.detach_seconds >= 0.09 && s.detach_seconds < 1.5, "waited %.3f s", s.detach_seconds);
+    shutdown_pool();
+    atomic_store(&dbg_attached, true);
+    CHECK(wi_jit_reattach(), "%s", wi_jit_error());
+    atomic_store(&dbg_leave_us, UINT_MAX);
+    wi_jit_options o = { .reserve = 32 * MB, .prime_chunk = 1 * MB, .initial = 2 * MB };
+    must_init(&o);
+    CHECK(wi_jit_detach(false), "%s", wi_jit_error());
+    s = wi_jit_get_status();
+    CHECK(s.detached && s.traced && !s.debugger_left && logged("still attached"), "a debugger that does not leave is reported");
+    unsigned prepares = atomic_load(&dbg_prepares);
+    CHECK(!wi_jit_alloc(4 * MB, PAGE).rx && !wi_jit_reattach() && atomic_load(&dbg_prepares) == prepares, "and never asked again");
+    CHECK(take(1 * MB, PAGE, 5).rx, "%s", wi_jit_error());
+    shutdown_pool();
+    atomic_store(&dbg_attached, false);
+    CHECK(!wi_jit_reattach(), "gone at last");
+    atomic_store(&dbg_attached, true);
+    CHECK(wi_jit_reattach(), "%s", wi_jit_error());
+    must_init(&(wi_jit_options){ .reserve = 256 * MB, .prime_chunk = 1 * MB, .initial = 2 * MB });
+    CHECK(wi_jit_prepare_pool(66 * MB), "%s", wi_jit_error());
+    atomic_store(&dbg_fail_prepares, 1);
+    CHECK(!wi_jit_prepare_pool(200 * MB) && strstr(wi_jit_error(), "didn't prepare"), "failed step: %s", wi_jit_error());
+    CHECK(wi_jit_get_status().primed == 66 * MB && take(60 * MB, PAGE, 6).rx, "what was prepared before stays usable");
+    consistent();
+    shutdown_pool();
+}
+
+// reclaim_idle: the unused part of the pool is marked too, and comes back page by page.
+static void t_pool_reclaim(void) {
+    make_pool(64 * MB, 32 * MB, true);
+    CHECK(wi_jit_get_status().reusable == 32 * MB, "%zu KB marked", wi_jit_get_status().reusable >> 10);
+    wi_jit_block a = take(2 * MB, PAGE, 1);
+    CHECK(wi_jit_get_status().reusable == 30 * MB, "%zu KB marked", wi_jit_get_status().reusable >> 10);
+    verify(a, 1);
+    wi_jit_free(a);
+    consistent();
+    CHECK(wi_jit_get_status().reusable == 32 * MB, "%zu KB marked", wi_jit_get_status().reusable >> 10);
+    shutdown_pool();
+}
+
 static const struct { const char *name; void (*run)(void); const char *what; } TESTS[] = {
     { "fixed", t_fixed, "fixed pool: one prepare, 3000 blocks, free/realloc, errors" },
     { "lazy", t_lazy, "prime_chunk only: chunks prepared by the allocating thread" },
@@ -694,6 +868,11 @@ static const struct { const char *name; void (*run)(void); const char *what; } T
     { "cycles", t_cycles, "40 init/shutdown cycles with the primer running" },
     { "modes", t_modes, "prime mode command" },
     { "stikdebug", t_stikdebug, "stock StikDebug: no extensions" },
+    { "pool-slots", t_pool_slots, "prepare and detach: 6 slots of 3 threads share the pool, 6 lives each" },
+    { "pool-short", t_pool_short, "the same with too little: refused, counted, reused, never a trap" },
+    { "pool-again", t_pool_again, "a later program: same pool, or more with a new debugger" },
+    { "pool-leave", t_pool_leave, "the debugger leaves late, never, or fails half way" },
+    { "pool-reclaim", t_pool_reclaim, "unused pool pages marked reusable" },
 };
 
 extern char **environ;

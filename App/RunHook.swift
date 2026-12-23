@@ -178,8 +178,8 @@ enum RunHook {
             options.screen = mode
         }
         options.winedebug = arg("winedebug")
-        let jit = arg("wine-jit") ?? (wi_jit_debugger_attached() ? "attached" : "none")
-        options.jitMode = jit == "attached" ? WI_WINE_JIT_ATTACHED : jit == "detach" ? WI_WINE_JIT_DETACH : WI_WINE_JIT_NONE
+        let jit = arg("wine-jit") ?? (wi_jit_debugger_attached() || wi_wine_jit_pool_ready() ? "attached" : "none")
+        options.jitMode = wi_wine_jit_mode_named(jit)
         if let mb = arg("wine-jit-mb").flatMap(Int.init) { options.jitReserveMB = mb }
         options.serverDebug = Int32(arg("wine-server-debug").flatMap(Int.init) ?? 0)
         options.scale = Double(arg("wine-scale") ?? "") ?? 0
