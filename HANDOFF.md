@@ -43,12 +43,10 @@ The list below is from the morning; its items 1 and 3 and the two Steam blockers
    - Steam's next blocker is the web helper's memory corruption: `lock` ops crossing 16 bytes,
      in `docs/m5/exception-loop.md` section 11.
    - For speed: finish Native-SDL2, then the interpreter `suspend_context` crash.
-3. **Free Mac disk before any new Wine build.** Only 7.7 GB is free; one Wine build dir is
-   about 3.4 GB.
-   - Candidates are the merged M4 workstream builds `build/wine-ios-{graphics,dotnet,audio,input}`
-     (13.6 GB, all merged into `build/wine-ios`), `build/ma-wine-ios`, and
-     `build/steam-scout` (8.3 GB).
-   - Ask the owner before deleting.
+3. **Disk:** old build output was deleted on 2026-12-23 at the owner's request: the merged M4 and agents' Wine builds,
+   `steam-scout`'s and `suspend-hang`'s builds and prefixes, `DD-*`, merged worktrees. Kept: what scripts and tests name, `ma-steam`,
+   `el-steam`, `sw-prefix0`, and source copies with edits or commits that are nowhere else (`lo-*-src`, `sw-*-src`, `mp2-wine-src`,
+   `el-*-src`, `ma-*-src`, `mp-wine-src`). One Wine build dir is about 3.4 GB. Ask the owner before deleting more.
 
 **Rules from the owner (keep them):**
 - Up to 5 sub-agents in parallel, each named after its job; report by that name.
@@ -199,7 +197,6 @@ demo 58 fps with JIT and 45 without, `suspend_hang` passes without JIT. Still op
   (`build/sdl2-arm64ec/sdl2/`, CMake toolchain `toolchain-arm64ec.cmake`, export lists
   `orig-`/`new-SDL2.exports` not yet compared). Not measured. Next: compare exports, check the
   machine type, put it in a copy of `build/games/doom` and run `tests/games/host-doom-bench.sh`.
-- Disk on the Mac is low (7.7 GB free on 2026-12-22): old `build/*` clones from earlier sessions can go.
 
 
 ## M4 status (2026-12-21 19:15)
