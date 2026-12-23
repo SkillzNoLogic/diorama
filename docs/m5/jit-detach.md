@@ -135,3 +135,21 @@ bookkeeping, not that iOS plays along.
 Step 3 needs `multiproc-x86_64.exe` in the app's Documents. Good: `jit: debugger has left (... ms ...)`, then
 `mode: jit pool (...)`, and no "refused" in `jit: final:`. After that a game, and Steam last (lldb needs about 23 s before
 Wine starts).
+
+## Phone results, 2026-12-23 (iPhone 18 Pro, lldb asked to leave, `-wine-jit=pool`)
+
+| Test | Result |
+|---|---|
+| `hello-x86_64`, 16 MB | runs; debugger gone 25 ms after it was asked |
+| `perf-x86_64`, 39 tests | 99 % of the attached speed (geometric mean, lowest 95 %) |
+| Doom timed demo, `-noblit` | 961 fps, as attached |
+| `hello-aarch64` | stays attached by itself |
+| `multiproc` stress (20 programs) | pass |
+| Steam and Deepest Sword, 512 MB | 2 of 2 starts run at 60 fps. **The game's window comes 19 s after Wine's start, attached 54 s** |
+| Memory | +111 MB for the 128 MB pool, +496 MB for 512 MB |
+| Preparing over USB with lldb | 128 MB 4.6 to 5.8 s, 512 MB 16.7 s |
+
+`STRONGMEM=1` on the phone (Doom, `-noblit`): barriers 586 fps, LRCPC2 459 fps, off 961 fps, the same with and without a debugger for
+the first and the last. So LRCPC2 is slower than barriers on this chip, the opposite of the Mac (M2 Pro: 125, 325, 504).
+
+Not run yet: StikDebug and the built-in helper with a pool, long sessions, a pool that runs out.
