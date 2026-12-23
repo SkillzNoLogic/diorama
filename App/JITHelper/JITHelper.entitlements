@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- Nothing a free Apple ID can't have; no memory entitlement, so its App ID needs no capability. -->
+	<key>get-task-allow</key>
+	<true/>
+</dict>
+</plist>
