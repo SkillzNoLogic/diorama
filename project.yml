@@ -9,12 +9,17 @@ settings:
     SWIFT_VERSION: "5.0"
     MARKETING_VERSION: "0.1.0"
     CURRENT_PROJECT_VERSION: "1"
+    # The app's bundle ID and entitlements. Override these two on xcodebuild's command line, not
+    # PRODUCT_BUNDLE_IDENTIFIER / CODE_SIGN_ENTITLEMENTS: those would hit the JIT helper too.
+    WINIOS_BUNDLE_ID: dev.winios.app
+    WINIOS_ENTITLEMENTS: App/Resources/WiniOS.entitlements
 targets:
   WiniOS:
     type: application
     platform: iOS
     sources:
       - path: App
+        excludes: ["JITHelper/**"]
       # In-process wineserver test harness (scripts/build-inproc-device-test.sh), run with -inproc.
       - path: build/inproc-device/libinproc_test.dylib
         optional: true
@@ -28,6 +33,8 @@ targets:
           copyFiles:
             destination: resources
             subpath: nls
+    dependencies:
+      - target: DioramaJITHelper      # embedded in PlugIns/
     postBuildScripts:
       # Wine runtime staged by scripts/stage-all.sh (build/wine-runtime/). A script
       # rather than file references so the app still builds when nothing is staged, and so
@@ -96,10 +103,29 @@ targets:
           fi
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: dev.winios.app
+        PRODUCT_BUNDLE_IDENTIFIER: $(WINIOS_BUNDLE_ID)
         INFOPLIST_FILE: App/Resources/Info.plist
-        CODE_SIGN_ENTITLEMENTS: App/Resources/WiniOS.entitlements
+        CODE_SIGN_ENTITLEMENTS: $(WINIOS_ENTITLEMENTS)
         SWIFT_OBJC_BRIDGING_HEADER: App/Runtime/WiniOS-Bridging-Header.h
         TARGETED_DEVICE_FAMILY: "1,2"
         GENERATE_INFOPLIST_FILE: NO
         ENABLE_USER_SCRIPT_SANDBOXING: NO   # "Bundle Wine runtime" reads build/wine-runtime
+  # The built-in JIT's debugger (App/JIT/BuiltInJIT.swift): a process of its own, because a
+  # process can't debug itself. Links libidevice_ffi.a from scripts/bootstrap-idevice.sh; without
+  # it the helper still builds and says so when it is asked.
+  DioramaJITHelper:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: App/JITHelper
+      - path: App/JIT/JITHelperMessages.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(WINIOS_BUNDLE_ID).JITHelper
+        INFOPLIST_FILE: App/JITHelper/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/JITHelper/JITHelper.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_INCLUDE_PATHS: $(SRCROOT)/build/idevice/out
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/build/idevice/out
+        SKIP_INSTALL: YES

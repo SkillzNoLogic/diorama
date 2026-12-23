@@ -57,6 +57,15 @@ final class JITMonitor {
         }
     }
 
+    /// Asks for JIT the way chosen on the JIT screen.
+    func requestJIT() {
+        refresh()
+        switch JITMethod.current {
+        case .stikDebug: requestJITFromStikDebug()
+        case .builtIn: BuiltInJIT.shared.enable()
+        }
+    }
+
     // MARK: StikDebug
 
     /// `stikdebug://enable-jit?...`: asks StikDebug (on the device) to attach to this
@@ -111,7 +120,7 @@ final class JITMonitor {
     /// makes the views that show it follow them.
     func setupFacts() -> SetupFacts {
         _ = (debuggerAttached, wasDebugged)
-        return InstallCheck.facts(jitTest: jitTestOutcome, helper: nil)
+        return InstallCheck.facts(jitTest: jitTestOutcome, helper: JITMethod.current == .builtIn ? BuiltInJIT.facts : nil)
     }
 
     // MARK: JIT test

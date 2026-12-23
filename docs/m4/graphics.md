@@ -238,7 +238,7 @@ WINE_SRC=$PWD/vendor/wine-graphics WINE_OUT=$PWD/build/wine-ios-graphics scripts
   `vendor/MoltenVK/ios/MoltenVK.xcframework/ios-arm64/MoltenVK.framework` to `WiniOS.app/Frameworks`
   and signs it, device builds only; without `vendor/MoltenVK` the app builds as before).
 - App build check (without installing):
-  `xcodegen generate && xcodebuild -project WiniOS.xcodeproj -scheme WiniOS -configuration Debug -destination generic/platform=iOS -derivedDataPath build/DD-graphics -allowProvisioningUpdates DEVELOPMENT_TEAM=46656N78RW CODE_SIGN_STYLE=Automatic CODE_SIGN_ENTITLEMENTS=App/Resources/WiniOS-FreeTeam.entitlements PRODUCT_BUNDLE_IDENTIFIER=dev.winios.app.46656N78RW build`.
+  `xcodegen generate && xcodebuild -project WiniOS.xcodeproj -scheme WiniOS -configuration Debug -destination generic/platform=iOS -derivedDataPath build/DD-graphics -allowProvisioningUpdates DEVELOPMENT_TEAM=46656N78RW CODE_SIGN_STYLE=Automatic WINIOS_ENTITLEMENTS=App/Resources/WiniOS-FreeTeam.entitlements WINIOS_BUNDLE_ID=dev.winios.app.46656N78RW build`.
   At 18:40 the shared tree did not compile because of another workstream's half-done edit
   (`App/Runtime/Runtime.swift:154: argument 'wineOwn' must precede argument 'dotNet'`), so the
   check was run on a snapshot: `git archive HEAD App project.yml` + this workstream's files on top

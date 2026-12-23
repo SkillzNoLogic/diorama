@@ -100,3 +100,5 @@ printf 'module idevice {\n    header "idevice.h"\n    link "idevice_ffi"\n    ex
 } > "$OUT/BUILD-INFO.txt"
 echo "$STAMP" > "$OUT/.stamp"
 cat "$OUT/BUILD-INFO.txt"
+cmp -s "$OUT/idevice-licenses.txt" "$ROOT/App/Resources/Licenses/idevice-licenses.txt" \
+  || echo "note: the licences changed; copy build/idevice/out/idevice-licenses.txt to App/Resources/Licenses/" >&2

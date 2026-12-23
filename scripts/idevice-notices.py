@@ -52,13 +52,15 @@ for key in sorted(used):
     if not body:
         body = [f"(The crate has no licence file; its manifest says {licence}. Authors: {', '.join(p.get('authors') or []) or 'see the repository'})"]
     for text in body:
-        texts.setdefault(text, []).append(f"{key[0]} {key[1]}")
+        # Many crates have the same text with other line breaks.
+        same = " ".join(text.split())
+        texts.setdefault(same, (text, []))[1].append(f"{key[0]} {key[1]}")
 
 (out / "idevice-crates.txt").write_text("\n".join(rows) + "\n")
 with open(out / "idevice-licenses.txt", "w") as f:
     f.write("The JIT helper contains idevice and these Rust crates:\n\n" + "\n".join(rows) + "\n")
     f.write("\nIt also contains the Rust standard library (MIT or Apache-2.0, https://github.com/rust-lang/rust).\n")
-    for text, users in texts.items():
+    for text, users in texts.values():
         f.write("\n" + "=" * 78 + "\n" + ", ".join(users) + "\n" + "-" * 78 + "\n" + text + "\n")
 print(f"{len(rows)} crates in the library. Packages that run code while building:")
 print("\n".join("  " + a for a in active))

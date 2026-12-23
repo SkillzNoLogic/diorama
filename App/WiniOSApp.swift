@@ -35,6 +35,8 @@ struct WiniOSApp: App {
 ///   -stikdebug           ask StikDebug for JIT from inside the app (opens the
 ///                        stikdebug://enable-jit link once the app is active, keeps the app
 ///                        running in the background meanwhile) and wait up to 120 s
+///   -builtin-jit         the same with the built-in JIT helper (App/JIT/BuiltInJIT.swift); needs
+///                        a pairing, made once on the JIT screen
 ///   -jit-mprotect        the M0 self-test (mprotect to r-x). Crashes on TXM devices even
 ///                        with working JIT; kept only to show that
 ///   -jit-assisted        debugger-assisted JIT basics + throughput
@@ -142,6 +144,22 @@ enum DiagnosticReport {
         log("stikdebug: \(asked ? "opened" : "app never became active; did not open") \(JITMonitor.stikDebugURL?.absoluteString ?? "")")
     }
 
+    /// The same for the built-in helper.
+    private static func askBuiltInJIT() {
+        for _ in 0..<75 {
+            let asked = DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    guard UIApplication.shared.applicationState == .active else { return false }
+                    BuiltInJIT.shared.enable()
+                    return true
+                }
+            }
+            if asked { log("built-in jit: asked"); return }
+            usleep(200_000)
+        }
+        log("built-in jit: app never became active; did not ask")
+    }
+
     /// Appends through the C logger so Swift and C lines share one file and clock.
     static func log(_ s: String) {
         s.withCString { wi_spike_log_line($0) }
@@ -151,8 +169,9 @@ enum DiagnosticReport {
         logHeader(what: "args " + args.dropFirst().joined(separator: " "))
 
         if args.contains("-stikdebug") && !wi_jit_debugger_attached() { askStikDebug() }
+        if args.contains("-builtin-jit") && !wi_jit_debugger_attached() { askBuiltInJIT() }
         if !args.contains("-no-wait") {
-            let limit = Double(arg("wait") ?? "") ?? (args.contains("-stikdebug") ? 120 : 30)
+            let limit = Double(arg("wait") ?? "") ?? (args.contains("-stikdebug") || args.contains("-builtin-jit") ? 120 : 30)
             let start = Date()
             while !wi_jit_debugger_attached() && Date().timeIntervalSince(start) < limit { usleep(200_000) }
             log(String(format: "waited %.1f s for a debugger", Date().timeIntervalSince(start)))
