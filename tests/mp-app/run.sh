@@ -71,7 +71,7 @@ WINE_RUNTIME="$B" scripts/stage-slots.sh "$N"
   -fvisibility=hidden "$ROOT/shared/slots/mp_slot_zone.c" "$ROOT/build/mp0-run/server/wineserver_inproc.o"
 R="$ROOT/App/Runtime"
 "${CC[@]}" -g -O1 -Wall -fobjc-arc -DWI_JIT_HOST_TEST -DLEFTOVER_SECONDS=3 -I"$R" -o "$B/mp_app" tests/mp-app/mp_app.c \
-  "$R/wi_wine.c" "$R/wi_slots.c" "$R/wi_mem.c" "$R/wi_stacks.c" "$R/wi_jit.c" "$R/wi_signed.c" "$R/wi_display.c" "$R/wi_input.c" "$R/wi_vulkan.m" \
+  "$R/wi_wine.c" "$R/wi_slots.c" "$R/wi_mem.c" "$R/wi_stacks.c" "$R/wi_jit.c" "$R/wi_jit_plan.c" "$R/wi_signed.c" "$R/wi_display.c" "$R/wi_input.c" "$R/wi_vulkan.m" \
   -framework Foundation -framework CoreGraphics -framework ImageIO -framework QuartzCore -framework Metal
 for p in a b g; do      # g: with the display driver
   cp -cR "$B/wine/prefix-template" "$OUT/prefix-$p"
@@ -148,6 +148,29 @@ export MP_APP_SCRIPT='log:LOOK 1;pix:20,15,e02020;pix:80,50,20c020;log:LOOK 4;pi
 run multi-nojit 0 nojit "$G" 'C:\mp\multiproc-x86_64.exe all'
 check "without a debugger (x64 interpreted): $(passes 1 2>/dev/null) checks passed, none failed" 'clean 1 && log 1 | grep -q "PASS all: " && log 1 | grep -q "PASS orphan: " && ! log 1 | grep "user: FAIL"'
 unset MP_APP_DISPLAY MULTIPROC_FAST MP_APP_SCRIPT
+# "Prepare N MB, then detach" (docs/m5/jit-detach.md)
+X='C:\mp\hello-x86_64.exe'
+export MP_APP_JIT=pool
+used() { log "$1" | grep 'jit: final' | sed -E 's/.*\(peak ([0-9.]+)\).*/\1/'; }
+run pool 0 jit "$A" "$X" "$P" "$X" "$A" 'C:\mp\mp_parent.exe'
+check "x64 program: 128 MB, then the debugger leaves" 'log 1 | grep -q "mode: jit pool (128 MB prepared" && log 1 | grep -q "debugger has left"'
+check "the next one runs from the same pool" 'log 2 | grep -q "mode: jit pool (128 MB prepared by an earlier launch, 0 MB in use"'
+check "both used translated code (peak $(used 1), $(used 2) MB)" '[[ $(used 1) != 0.0 && $(used 2) != 0.0 ]]'
+check "an imported ARM64 program after that is refused, with the reason" 'log 3 | grep -q "native code needs JIT"'
+export MP_APP_REATTACH=2
+run pool-arm64 0 jit "$A" "$X" "$A" 'C:\mp\mp_parent.exe' "$A" "$X"
+check "JIT enabled again: the ARM64 program runs with the debugger attached" 'log 2 | grep -q "imported ARM64 program: the debugger stays" && log 2 | grep -q "mode: jit attached" && out | grep -q "run 2.*exit 0x7, 2 process"'
+check "and an x64 one lets it go again" 'log 3 | grep -q "debugger has left"'
+unset MP_APP_REATTACH
+run pool-multi 0 jit "$A" 'C:\mp\multiproc-x86_64.exe console' "$A" "$X"
+check "several x64 processes (peak $(used 1) MB): $(passes 1 2>/dev/null) checks passed, none failed" 'clean 1 && log 1 | grep -q "PASS console: " && log 1 | grep -q "mode: jit pool"'
+check "all blocks came back" '! cat "$OUT/$CUR"/run-*.log | grep "jit: final" | grep -v "used 0.0 MB"'
+run pool-short 0 -wine-jit-pool-mb=3 jit "$A" 'C:\mp\multiproc-x86_64.exe console'
+check "3 MB are too little: said in the log, the rest is interpreted, $(passes 1 2>/dev/null) checks passed" 'clean 1 && log 1 | grep -q "PASS console: " && log 1 | grep -q "code cache exhausted (only 3 MB"'
+export MP_APP_JIT=detach
+run detach 0 jit "$A" "$X"
+check "-wine-jit=detach still interprets" '[[ $(used 1) == 0.0 ]] && log 1 | grep -q "mode: jit detached"'
+unset MP_APP_JIT
 run leftover 0 jit "$A" 'C:\mp\multiproc-aarch64.exe leftover' "$A" 'C:\mp\hello-aarch64-64k.exe'
 check "a child without a window is ended some time after the program, then another can start" 'log 1 | grep -q "ending the 1 process" && [[ $(out | grep -c "can launch again") -eq 2 ]]'
 run one-slot 0 -wine-slots=1 jit "$A" 'C:\mp\hello-aarch64-64k.exe'

@@ -3,6 +3,8 @@
 //
 //   mp_app [-wine-slots=<n>] jit|nojit <prefix> <C:\program.exe[ args]> [<prefix> <program>]...
 //
+// MP_APP_JIT=<attached|detach|pool>: the launch's JIT mode. After a detach the debugger is gone (a trap
+// then ends the test with 99) until the program number MP_APP_REATTACH.
 // MP_APP_DISPLAY=<w>x<h>: with a desktop, as DesktopView has it on the phone (the layers are in no
 // window here). MP_APP_SCRIPT, steps separated by ';', then plays the user (for the first program;
 // the results are in its log):
@@ -31,6 +33,7 @@ bool wi_jit_test_traced(void) { return g_debugger; }
 uint64_t wi_jit_test_trap(uint64_t cmd, uint64_t a0, uint64_t a1, uint64_t a2) {
     (void)a1; (void)a2;
     if (!g_debugger) { fprintf(stderr, "FAIL: debugger trap without a debugger\n"); _exit(99); }
+    if (cmd == WI_JIT_CMD_DETACH) g_debugger = false;
     if (cmd == WI_JIT_CMD_PING) return WI_JIT_PING_REPLY;
     if (cmd == WI_JIT_CMD_PRIME_MODE) return WI_JIT_PRIME_MODE_REPLY + a0;
     return a0;
@@ -129,7 +132,9 @@ int main(int argc, char **argv) {
         setenv("MP_APP_RUN", program, 1);
         chdir(argv[i]);
         wi_wine_options o = wi_wine_default_options();
-        o.jit_mode = WI_WINE_JIT_ATTACHED;
+        const char *mode = getenv("MP_APP_JIT"), *again = getenv("MP_APP_REATTACH");
+        o.jit_mode = mode ? wi_wine_jit_mode_named(mode) : WI_WINE_JIT_ATTACHED;
+        if (again && atoi(again) == n) g_debugger = true;       // the user enabled JIT once more
         snprintf(log, sizeof log, "%s/run-%d.log", getenv("MP_APP_LOGS"), n);
         strlcpy(g_log, log, sizeof g_log);
         o.log_path = log;

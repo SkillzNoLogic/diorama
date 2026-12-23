@@ -12,7 +12,9 @@ did (register writes, pc, every memory write packet) before it reports the next 
 It also counts the packets each prepare costs, which is what the per-page time over USB
 is made of.
 
-Usage: fake_debugserver.py <port-file> [report.json]   (writes the port it listens on)
+Usage: fake_debugserver.py <port-file> [report.json] [detach]
+(writes the port it listens on). With "detach" the app ends by asking lldb to leave (x16 = 0)
+instead of stopping.
 Exit status 0 if lldb did everything as expected.
 """
 import json
@@ -59,12 +61,20 @@ EVENTS = [
 ]
 
 
+DETACH = 0
+DETACH_EVENTS = [
+    brk(PING, expect_x0=PING_REPLY, name="ping"),
+    brk(PREPARE, 0x110000000, 5 * PAGE, expect_x0=0x110000000, pages=(0x110000000, 5), name="prepare byte"),
+    brk(DETACH, 0x1234, expect_x0=0x1234, leaves=True, name="detach"),
+]
+
+
 def le(value, size=8):
     return value.to_bytes(size, "little").hex()
 
 
 class Stub:
-    def __init__(self, conn):
+    def __init__(self, conn, events=EVENTS):
         self.conn = conn
         self.buf = b""
         self.noack = False
@@ -73,11 +83,12 @@ class Stub:
             self.regs[t][31] = 0x16F000000 + t * 0x100000   # sp
             self.regs[t][32] = IDLE                          # pc
         self.event = None          # the stop lldb is looking at
-        self.todo = list(EVENTS)
+        self.todo = list(events)
         self.writes = []           # (addr, len, data) since the last stop
         self.counts = {}           # packet kind -> count since the last stop
         self.last_vcont = ""
         self.report = []
+        self.left = False          # detached, as it should
         self.failures = []
         self.packets = 0
 
@@ -264,6 +275,10 @@ class Stub:
             self.send("X09")
             return False
         if p[0] == "D":
+            ev = self.event or {}
+            if ev.get("leaves"):
+                self.check_event()     # pc past the brk and x0 untouched before the app is let go
+                self.left = True
             self.send("OK")
             return False
         return self.send("")       # unsupported (x, X, jThreadsInfo, qXfer, dyld queries, ...)
@@ -275,7 +290,7 @@ class Stub:
                 break
             if self.handle(p) is False:
                 break
-        if self.todo or (self.event and self.event["kind"] == "brk"):
+        if self.todo or (self.event and self.event["kind"] == "brk" and not self.left):
             self.failures.append("lldb stopped serving at: %s (%d stops not reached)" % (
                 self.event.get("name") if self.event else "start", len(self.todo)))
 
@@ -290,7 +305,7 @@ def main():
     srv.settimeout(60)
     conn, _ = srv.accept()
     conn.settimeout(60)
-    stub = Stub(conn)
+    stub = Stub(conn, DETACH_EVENTS if sys.argv[3:] == ["detach"] else EVENTS)
     try:
         stub.run()
     except (socket.timeout, ConnectionError) as e:

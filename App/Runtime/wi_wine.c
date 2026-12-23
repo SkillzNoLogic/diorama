@@ -479,7 +479,7 @@ static double footprint_mb(void) {
 }
 
 /// Bytes to prepare for this program before the debugger leaves, or 0 if it has to stay.
-static size_t plan_pool(const char *prefix_dir, const char *exe) {
+static size_t plan_pool(const char *prefix_dir, const char *exe, bool attached) {
     char pe_dir[1200];
     size_t available = 0;
 #if TARGET_OS_IPHONE
@@ -489,11 +489,12 @@ static size_t plan_pool(const char *prefix_dir, const char *exe) {
     wi_jit_program kind = wi_jit_program_kind(prefix_dir, exe, pe_dir);
     size_t size = wi_jit_pool_size(kind, available);
     if (!size) {
-        wi_wine_log("jit: %s: the debugger stays attached (it has to prepare the program's own code)", wi_jit_program_name(kind));
+        if (attached) wi_wine_log("jit: %s: the debugger stays attached (it has to prepare the program's own code)", wi_jit_program_name(kind));
+        else wi_wine_log("jit: %s: needs an attached debugger for its own code, and it has left: enable JIT again before the start", wi_jit_program_name(kind));
         return 0;
     }
     if (!wi_wine_signed_code_present()) {
-        wi_wine_log("jit: no signed code for Wine's modules in the app: the debugger stays attached");
+        wi_wine_log("jit: no signed code for Wine's modules in the app: the debugger has to stay attached");
         return 0;
     }
     if (g_pool_bytes) size = g_pool_bytes;
@@ -530,7 +531,7 @@ static int setup_jit(const wi_wine_options *o, const char *prefix_dir, const cha
         // A later program of the same app run: the blocks of the earlier ones are free again.
         wi_jit_reattach();      // (notes that the debugger is gone)
         wi_jit_status s = wi_jit_get_status();
-        size_t want = plan_pool(prefix_dir, exe);
+        size_t want = plan_pool(prefix_dir, exe, false);
         if (want > s.primed)
             wi_wine_log("jit: only %zu MB were prepared before the debugger left; enable JIT again before the start to get %zu MB",
                         s.primed >> 20, want >> 20);
@@ -543,7 +544,7 @@ static int setup_jit(const wi_wine_options *o, const char *prefix_dir, const cha
     }
     g_pool = g_pool && mode != WI_WINE_JIT_DETACH && wi_jit_get_status().detached;
     size_t pool = 0;
-    if (attached && mode == WI_WINE_JIT_POOL && !(pool = plan_pool(prefix_dir, exe))) mode = WI_WINE_JIT_ATTACHED;
+    if (attached && mode == WI_WINE_JIT_POOL && !(pool = plan_pool(prefix_dir, exe, true))) mode = WI_WINE_JIT_ATTACHED;
     if (!wi_jit_debugger_attached()) {
         // Never touch wi_jit here: there is nobody to prime a pool. Whatever mode was asked for.
         g_no_jit = g_no_dynarec = true;

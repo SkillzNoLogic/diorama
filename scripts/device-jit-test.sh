@@ -17,7 +17,7 @@
 #                     pair, byte-raw, pair-raw (fewer packets; docs/perf/jit-pool.md) or
 #                     zero (bulk zero write). The app can also switch it itself
 #                     (-wine-jit-prime=<mode>, -spike=prime-modes). See lldb_wait_attach.py
-#      WAIT=<s>    -> how long to wait for the app (no debugger / after detach)
+#      WAIT=<s>    -> how long to wait for the app (no debugger: 20 / after a detach: 300)
 #      PASS_SIGNALS=1 -> lldb hands Wine's signals/exceptions to the app instead of stopping
 #                     (automatic for -wine* args); see jit_serve --pass-signals
 #      SHOTS="6 12" -> take device screenshots that many seconds after the launch, into
@@ -115,20 +115,27 @@ for d in json.load(open("build/devices.json"))["result"]["devices"]:
     -o "wait_attached" \
     -o "jit_serve $SERVE_ARGS" \
     -o "process kill" > build/lldb.log 2>&1 || true
-  if [ -n "$SHOT_PID" ]; then kill "$SHOT_PID" 2>/dev/null || true; wait "$SHOT_PID" 2>/dev/null || true; fi
   grep -E "^stopped:|^process state|^prepare|^prime mode|^detach|^passing|^thread #|^  #|^  regs|failed" build/lldb.log | sed 's/^/lldb: /' || true
-  # If the app asked the debugger to detach (wi_jit_detach) it is still running: wait for it.
+  # If the app asked the debugger to detach (wi_jit_detach, -wine-jit=pool) it is still
+  # running: wait for it, up to WAIT seconds.
   if grep -q "^process state: detached" build/lldb.log; then
-    WAIT="${WAIT:-60}"
+    WAIT="${WAIT:-300}"
+    gone=0
     for _ in $(seq 1 "$WAIT"); do
       sleep 1
       xcrun devicectl device copy from --device "$DEV" --domain-type appDataContainer \
-        --domain-identifier "$BUNDLE" --source Documents/selftest.txt --destination "$OUT" >/dev/null 2>&1 || continue
-      grep -qE "\] done$" "$OUT" && break
-      # Wine runs end the app with exit(): stop waiting once it is gone.
-      xcrun devicectl device info processes --device "$DEV" 2>/dev/null | grep -q "WiniOS.app/WiniOS" || break
+        --domain-identifier "$BUNDLE" --source Documents/selftest.txt --destination "$OUT" >/dev/null 2>&1 \
+        && grep -qE "\] done$" "$OUT" && break
+      # Wine runs end the app with exit(): three real process lists in a row without it, as above.
+      procs=$(xcrun devicectl device info processes --device "$DEV" 2>/dev/null || true)
+      case "$procs" in
+        *WiniOS.app/WiniOS*) gone=0 ;;
+        *launchd*) gone=$((gone + 1)); [ $gone -ge 3 ] && break ;;
+        *) ;;
+      esac
     done
   fi
+  if [ -n "$SHOT_PID" ]; then kill "$SHOT_PID" 2>/dev/null || true; wait "$SHOT_PID" 2>/dev/null || true; fi
 fi
 
 xcrun devicectl device copy from --device "$DEV" --domain-type appDataContainer \
