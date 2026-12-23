@@ -1,0 +1,49 @@
+From 5f5dd625d384af4acc84229df58b37b6e4376d3b Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Wed, 23 Dec 2026 18:18:23 +1100
+Subject: [PATCH 58/62] winevulkan: End the chain of the Vulkan properties of a
+ layered API
+
+The host copy of VkPhysicalDeviceLayeredApiVulkanPropertiesKHR comes from
+memory that isn't cleared, and only its outer sType and pNext were set. The
+driver and the conversion back followed whatever properties.pNext held.
+vkd3d-proton asks for this structure when it creates a device.
+
+vulkan_thunks.c is generated: make_vulkan doesn't write these lines yet, so
+they have to be added again after running it.
+
+Ported from Playport (patches/wine-unix/0004, "winevulkan: end the chain of a
+layered API's Vulkan properties", the Playport authors, LGPL-2.1-or-later).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/winevulkan/vulkan_thunks.c | 6 ++++++
+ 1 file changed, 6 insertions(+)
+
+diff --git a/dlls/winevulkan/vulkan_thunks.c b/dlls/winevulkan/vulkan_thunks.c
+index 7bb1cf1..3052027 100644
+--- a/dlls/winevulkan/vulkan_thunks.c
++++ b/dlls/winevulkan/vulkan_thunks.c
+@@ -40934,6 +40934,9 @@ static void convert_VkPhysicalDeviceLayeredApiPropertiesKHR_win64_to_host(struct
+             VkPhysicalDeviceLayeredApiVulkanPropertiesKHR *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
+             out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_VULKAN_PROPERTIES_KHR;
+             out_ext->pNext = NULL;
++            /* The driver fills properties and walks its chain; it is not converted, so end it here. */
++            out_ext->properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
++            out_ext->properties.pNext = NULL;
+             out_header->pNext = (void *)out_ext;
+             out_header = (void *)out_ext;
+             break;
+@@ -43781,6 +43784,9 @@ static void convert_VkPhysicalDeviceLayeredApiPropertiesKHR_win32_to_host(struct
+             VkPhysicalDeviceLayeredApiVulkanPropertiesKHR *out_ext = conversion_context_alloc(ctx, sizeof(*out_ext));
+             out_ext->sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_LAYERED_API_VULKAN_PROPERTIES_KHR;
+             out_ext->pNext = NULL;
++            /* The driver fills properties and walks its chain; it is not converted, so end it here. */
++            out_ext->properties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
++            out_ext->properties.pNext = NULL;
+             out_header->pNext = (void *)out_ext;
+             out_header = (void *)out_ext;
+             break;
+-- 
+2.54.0 (Apple Git-157)
+

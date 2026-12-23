@@ -1,0 +1,394 @@
+From f4336a83027815b195b4a20d20ab9b58220de339 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Wed, 23 Dec 2026 18:01:49 +1100
+Subject: [PATCH 59/62] wined3d: Name the view formats of render targets, so
+ that Metal can compress them
+
+wined3d allows views of any format on typeless textures and back buffers. MoltenVK then sets
+MTLTextureUsagePixelFormatView, which turns off Metal's lossless compression. Unity's render targets are typeless.
+
+Render targets now get a VkImageFormatListCreateInfo with their own format and its sRGB variant. When a view of
+another format comes up, the image is replaced by one without a list and its contents are copied. UAVs, planar and
+depth/stencil textures stay as they were. WINIOS_NO_FORMAT_LIST=1 turns the list off.
+
+The cause was first described by the Playport authors for DXMT and KosmicKrisp; no code is taken from there.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/wined3d/adapter_vk.c |   6 ++
+ dlls/wined3d/texture_vk.c | 176 ++++++++++++++++++++++++++++++++++++++
+ dlls/wined3d/view.c       |  41 +++++++--
+ dlls/wined3d/wined3d_vk.h |  14 +++
+ 4 files changed, 231 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/wined3d/adapter_vk.c b/dlls/wined3d/adapter_vk.c
+index 9e540cc..b245b68 100644
+--- a/dlls/wined3d/adapter_vk.c
++++ b/dlls/wined3d/adapter_vk.c
+@@ -2444,6 +2444,7 @@ static bool wined3d_adapter_vk_init_device_extensions(struct wined3d_adapter_vk
+     const char **enabled_extensions = NULL;
+     VkExtensionProperties *extensions;
+     bool found, success = false;
++    const char *env;
+     SIZE_T enable_size = 0;
+     VkResult vr;
+ 
+@@ -2469,6 +2470,7 @@ static bool wined3d_adapter_vk_init_device_extensions(struct wined3d_adapter_vk
+          * fd extension by enabling the win32 extension. */
+         {VK_KHR_EXTERNAL_MEMORY_EXTENSION_NAME,             ~0u},
+         {VK_KHR_EXTERNAL_MEMORY_WIN32_EXTENSION_NAME,       ~0u},
++        {VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,           VK_API_VERSION_1_2},
+         {VK_KHR_MAINTENANCE1_EXTENSION_NAME,                VK_API_VERSION_1_1, true},
+         {VK_KHR_MAINTENANCE2_EXTENSION_NAME,                VK_API_VERSION_1_1},
+         {VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME,VK_API_VERSION_1_2},
+@@ -2497,6 +2499,7 @@ static bool wined3d_adapter_vk_init_device_extensions(struct wined3d_adapter_vk
+         {VK_EXT_SHADER_STENCIL_EXPORT_EXTENSION_NAME,        WINED3D_VK_EXT_SHADER_STENCIL_EXPORT},
+         {VK_EXT_TRANSFORM_FEEDBACK_EXTENSION_NAME,           WINED3D_VK_EXT_TRANSFORM_FEEDBACK},
+         {VK_EXT_VERTEX_ATTRIBUTE_DIVISOR_EXTENSION_NAME,     WINED3D_VK_EXT_VERTEX_ATTRIBUTE_DIVISOR},
++        {VK_KHR_IMAGE_FORMAT_LIST_EXTENSION_NAME,            WINED3D_VK_KHR_IMAGE_FORMAT_LIST},
+         {VK_KHR_MAINTENANCE2_EXTENSION_NAME,                 WINED3D_VK_KHR_MAINTENANCE2},
+         {VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE_EXTENSION_NAME, WINED3D_VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE},
+         {VK_KHR_SAMPLER_YCBCR_CONVERSION_EXTENSION_NAME,     WINED3D_VK_KHR_SAMPLER_YCBCR_CONVERSION},
+@@ -2574,6 +2577,9 @@ static bool wined3d_adapter_vk_init_device_extensions(struct wined3d_adapter_vk
+         }
+     }
+ 
++    if ((env = getenv("WINIOS_NO_FORMAT_LIST")) && *env && *env != '0')
++        vk_info->supported[WINED3D_VK_KHR_IMAGE_FORMAT_LIST] = FALSE;
++
+ done:
+     if (success)
+     {
+diff --git a/dlls/wined3d/texture_vk.c b/dlls/wined3d/texture_vk.c
+index 1d07d6f..f154ec2 100644
+--- a/dlls/wined3d/texture_vk.c
++++ b/dlls/wined3d/texture_vk.c
+@@ -782,9 +782,176 @@ static BOOL wined3d_texture_vk_load_sysmem(struct wined3d_texture_vk *texture_vk
+     return TRUE;
+ }
+ 
++static VkFormat vk_format_get_srgb_variant(VkFormat vk_format)
++{
++    switch (vk_format)
++    {
++        case VK_FORMAT_R8G8B8A8_UNORM: return VK_FORMAT_R8G8B8A8_SRGB;
++        case VK_FORMAT_R8G8B8A8_SRGB:  return VK_FORMAT_R8G8B8A8_UNORM;
++        case VK_FORMAT_B8G8R8A8_UNORM: return VK_FORMAT_B8G8R8A8_SRGB;
++        case VK_FORMAT_B8G8R8A8_SRGB:  return VK_FORMAT_B8G8R8A8_UNORM;
++        default: return VK_FORMAT_UNDEFINED;
++    }
++}
++
++/* Drivers may have to turn off framebuffer compression for an image that can
++ * have views of any format. MoltenVK does (MTLTextureUsagePixelFormatView)
++ * unless all formats in a format list are the image's own format or its sRGB
++ * variant. So name only those for render targets.
++ *
++ * We don't know yet which views the application will create.
++ * wined3d_texture_vk_allow_view_format() replaces the image when another
++ * format comes up. Left out are UAVs, because a clear may need a view with an
++ * integer format, planar formats, whose views have the formats of the planes,
++ * and depth/stencil formats, whose views always use the image's own format. */
++static void wined3d_texture_vk_init_view_formats(struct wined3d_texture_vk *texture_vk,
++        const struct wined3d_vk_info *vk_info)
++{
++    const struct wined3d_resource *resource = &texture_vk->t.resource;
++    VkFormat srgb_format;
++
++    texture_vk->view_format_count = 0;
++    if (!vk_info->supported[WINED3D_VK_KHR_IMAGE_FORMAT_LIST] || texture_vk->any_view_format)
++        return;
++    if (!(resource->bind_flags & WINED3D_BIND_RENDER_TARGET)
++            || (resource->bind_flags & (WINED3D_BIND_UNORDERED_ACCESS | WINED3D_BIND_DEPTH_STENCIL))
++            || (resource->format->attrs & WINED3D_FORMAT_ATTR_PLANAR))
++        return;
++
++    texture_vk->view_formats[texture_vk->view_format_count++] = wined3d_format_vk(resource->format)->vk_format;
++    if ((srgb_format = vk_format_get_srgb_variant(texture_vk->view_formats[0])))
++        texture_vk->view_formats[texture_vk->view_format_count++] = srgb_format;
++}
++
++/* Copies all sub-resources to the texture's current image, and leaves that
++ * image in the texture's layout. */
++static void wined3d_texture_vk_copy_image(struct wined3d_texture_vk *texture_vk,
++        struct wined3d_context_vk *context_vk, VkImage src_image, VkImageLayout src_layout)
++{
++    const struct wined3d_vk_info *vk_info = context_vk->vk_info;
++    VkCommandBuffer vk_command_buffer;
++    VkImageSubresourceRange vk_range;
++    VkImageCopy region;
++    unsigned int i;
++
++    if (!(vk_command_buffer = wined3d_context_vk_get_command_buffer(context_vk)))
++    {
++        ERR("Failed to get command buffer.\n");
++        return;
++    }
++
++    vk_range.aspectMask = vk_aspect_mask_from_format(texture_vk->t.resource.format);
++    vk_range.baseMipLevel = 0;
++    vk_range.levelCount = VK_REMAINING_MIP_LEVELS;
++    vk_range.baseArrayLayer = 0;
++    vk_range.layerCount = VK_REMAINING_ARRAY_LAYERS;
++
++    wined3d_context_vk_image_barrier(context_vk, vk_command_buffer,
++            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++            VK_ACCESS_MEMORY_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
++            src_layout, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, src_image, &vk_range);
++    wined3d_context_vk_image_barrier(context_vk, vk_command_buffer,
++            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
++            0, VK_ACCESS_TRANSFER_WRITE_BIT,
++            texture_vk->layout, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, texture_vk->image.vk_image, &vk_range);
++
++    memset(&region, 0, sizeof(region));
++    region.srcSubresource.aspectMask = vk_range.aspectMask;
++    region.srcSubresource.layerCount = texture_vk->t.layer_count;
++    for (i = 0; i < texture_vk->t.level_count; ++i)
++    {
++        region.srcSubresource.mipLevel = i;
++        region.dstSubresource = region.srcSubresource;
++        region.extent.width = wined3d_texture_get_level_width(&texture_vk->t, i);
++        region.extent.height = wined3d_texture_get_level_height(&texture_vk->t, i);
++        region.extent.depth = wined3d_texture_get_level_depth(&texture_vk->t, i);
++        VK_CALL(vkCmdCopyImage(vk_command_buffer, src_image, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
++                texture_vk->image.vk_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region));
++    }
++
++    wined3d_context_vk_image_barrier(context_vk, vk_command_buffer,
++            VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
++            VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
++            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, texture_vk->layout, texture_vk->image.vk_image, &vk_range);
++    wined3d_context_vk_reference_texture(context_vk, texture_vk);
++}
++
++/* Call before a view with this format is created. If the image was created
++ * for other formats only, it is replaced by one that allows any format. Other
++ * views of the texture notice by the image generation. */
++bool wined3d_texture_vk_allow_view_format(struct wined3d_texture_vk *texture_vk,
++        struct wined3d_context_vk *context_vk, VkFormat vk_format)
++{
++    struct wined3d_image_vk old_image;
++    VkImageLayout old_layout;
++    unsigned int i;
++
++    if (texture_vk->any_view_format)
++        return true;
++
++    if (!(texture_vk->t.flags & WINED3D_TEXTURE_RGB_ALLOCATED))
++        wined3d_texture_vk_init_view_formats(texture_vk, context_vk->vk_info);
++    if (!texture_vk->view_format_count)
++        return true;
++    for (i = 0; i < texture_vk->view_format_count; ++i)
++    {
++        if (texture_vk->view_formats[i] == vk_format)
++            return true;
++    }
++
++    TRACE("texture_vk %p needs a view with format %#x.\n", texture_vk, vk_format);
++
++    texture_vk->any_view_format = true;
++    if (!(texture_vk->t.flags & WINED3D_TEXTURE_RGB_ALLOCATED))
++        return true;
++
++    /* The images of swapchain textures move between textures. Their views can
++     * only have the formats in the list, see validate_resource_view(). */
++    if (texture_vk->t.swapchain)
++    {
++        ERR("Unexpected view format %#x for swapchain texture %p.\n", vk_format, texture_vk);
++        return false;
++    }
++
++    /* This also destroys the framebuffer, which has views of the old image. */
++    wined3d_context_vk_end_current_render_pass(context_vk);
++
++    old_image = texture_vk->image;
++    old_layout = texture_vk->layout;
++    memset(&texture_vk->image, 0, sizeof(texture_vk->image));
++    texture_vk->t.flags &= ~WINED3D_TEXTURE_RGB_ALLOCATED;
++    if (!wined3d_texture_vk_prepare_texture(texture_vk, context_vk))
++    {
++        ERR("Failed to create a new image for texture %p.\n", texture_vk);
++        texture_vk->image = old_image;
++        texture_vk->layout = old_layout;
++        texture_vk->t.flags |= WINED3D_TEXTURE_RGB_ALLOCATED;
++        return false;
++    }
++
++    wined3d_texture_vk_copy_image(texture_vk, context_vk, old_image.vk_image, old_layout);
++
++    if (texture_vk->default_image_info.imageView)
++    {
++        wined3d_context_vk_reference_image(context_vk, &old_image);
++        wined3d_context_vk_destroy_vk_image_view(context_vk,
++                texture_vk->default_image_info.imageView, old_image.command_buffer_id);
++        texture_vk->default_image_info.imageView = VK_NULL_HANDLE;
++    }
++    wined3d_context_vk_reference_image(context_vk, &old_image);
++    wined3d_context_vk_destroy_image(context_vk, &old_image);
++
++    /* Descriptor sets in use have views of the old image. */
++    context_vk->c.update_shader_resource_bindings = 1;
++    context_vk->c.update_compute_shader_resource_bindings = 1;
++
++    return true;
++}
++
+ BOOL wined3d_texture_vk_prepare_texture(struct wined3d_texture_vk *texture_vk,
+         struct wined3d_context_vk *context_vk)
+ {
++    VkImageFormatListCreateInfo format_list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO};
+     const struct wined3d_format_vk *format_vk;
+     struct wined3d_resource *resource;
+     VkCommandBuffer vk_command_buffer;
+@@ -868,6 +1035,15 @@ BOOL wined3d_texture_vk_prepare_texture(struct wined3d_texture_vk *texture_vk,
+     desc.samples = max(1, wined3d_resource_get_sample_count(resource));
+     desc.mipLevels = texture_vk->t.level_count;
+     desc.arrayLayers = texture_vk->t.layer_count;
++    texture_vk->view_format_count = 0;
++    if (flags & VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT)
++        wined3d_texture_vk_init_view_formats(texture_vk, context_vk->vk_info);
++    if (texture_vk->view_format_count)
++    {
++        format_list.viewFormatCount = texture_vk->view_format_count;
++        format_list.pViewFormats = texture_vk->view_formats;
++        desc.pNext = &format_list;
++    }
+     if (!wined3d_context_vk_create_image(context_vk, &desc, &texture_vk->image))
+         return FALSE;
+ 
+diff --git a/dlls/wined3d/view.c b/dlls/wined3d/view.c
+index 233ea66..e0bf701 100644
+--- a/dlls/wined3d/view.c
++++ b/dlls/wined3d/view.c
+@@ -802,12 +802,6 @@ static VkImageView wined3d_view_vk_create_vk_image_view(struct wined3d_context_v
+ 
+     device_vk = wined3d_device_vk(resource->device);
+ 
+-    if (!wined3d_texture_vk_prepare_texture(texture_vk, context_vk))
+-    {
+-        ERR("Failed to prepare texture.\n");
+-        return VK_NULL_HANDLE;
+-    }
+-
+     /* Depth formats are a little complicated. For example, the typeless
+      * format corresponding to depth/stencil view format WINED3DFMT_D32_FLOAT
+      * is WINED3DFMT_R32_TYPELESS, and the corresponding shader resource view
+@@ -827,6 +821,13 @@ static VkImageView wined3d_view_vk_create_vk_image_view(struct wined3d_context_v
+     else
+         format_vk = view_format_vk;
+ 
++    if (!wined3d_texture_vk_allow_view_format(texture_vk, context_vk, format_vk->vk_format)
++            || !wined3d_texture_vk_prepare_texture(texture_vk, context_vk))
++    {
++        ERR("Failed to prepare texture.\n");
++        return VK_NULL_HANDLE;
++    }
++
+     create_info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+     create_info.pNext = NULL;
+     create_info.flags = 0;
+@@ -964,6 +965,7 @@ static void wined3d_render_target_view_vk_cs_init(void *object)
+             desc, texture_vk, format_vk, COLOR_FIXUP_IDENTITY, true, vk_usage);
+     if (!view_vk->vk_image_view[buffer_idx])
+         goto release;
++    view_vk->image_generation = texture_vk->image_generation;
+ 
+     TRACE("Created image view 0x%s.\n", wine_dbgstr_longlong(view_vk->vk_image_view[buffer_idx]));
+ 
+@@ -986,6 +988,33 @@ release:
+     context_release(context);
+ }
+ 
++/* The texture got a new image, see wined3d_texture_vk_allow_view_format(). */
++void wined3d_rendertarget_view_vk_update_image_view(struct wined3d_rendertarget_view_vk *rtv_vk,
++        struct wined3d_context_vk *context_vk)
++{
++    struct wined3d_resource *resource = rtv_vk->v.resource;
++    VkImageUsageFlags vk_usage = 0;
++    struct wined3d_texture_vk *texture_vk;
++    VkImageView vk_image_view;
++
++    TRACE("rtv_vk %p.\n", rtv_vk);
++
++    texture_vk = wined3d_texture_vk(texture_from_resource(resource));
++
++    if (resource->bind_flags & WINED3D_BIND_RENDER_TARGET)
++        vk_usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;
++    if (resource->bind_flags & WINED3D_BIND_DEPTH_STENCIL)
++        vk_usage |= VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT;
++
++    if (!(vk_image_view = wined3d_view_vk_create_vk_image_view(context_vk, &rtv_vk->v.desc, texture_vk,
++            wined3d_format_vk(rtv_vk->v.format), COLOR_FIXUP_IDENTITY, true, vk_usage)))
++        return;
++
++    wined3d_context_vk_destroy_vk_image_view(context_vk, rtv_vk->vk_image_view[0], rtv_vk->command_buffer_id);
++    rtv_vk->vk_image_view[0] = vk_image_view;
++    rtv_vk->image_generation = texture_vk->image_generation;
++}
++
+ HRESULT wined3d_rendertarget_view_vk_init(struct wined3d_rendertarget_view_vk *view_vk,
+         const struct wined3d_view_desc *desc, struct wined3d_resource *resource,
+         void *parent, const struct wined3d_parent_ops *parent_ops)
+diff --git a/dlls/wined3d/wined3d_vk.h b/dlls/wined3d/wined3d_vk.h
+index 340311d..c9fa6f6 100644
+--- a/dlls/wined3d/wined3d_vk.h
++++ b/dlls/wined3d/wined3d_vk.h
+@@ -260,6 +260,7 @@ enum wined3d_vk_extension
+     WINED3D_VK_EXT_SHADER_STENCIL_EXPORT,
+     WINED3D_VK_EXT_TRANSFORM_FEEDBACK,
+     WINED3D_VK_EXT_VERTEX_ATTRIBUTE_DIVISOR,
++    WINED3D_VK_KHR_IMAGE_FORMAT_LIST,
+     WINED3D_VK_KHR_MAINTENANCE2,
+     WINED3D_VK_KHR_SAMPLER_MIRROR_CLAMP_TO_EDGE,
+     WINED3D_VK_KHR_SAMPLER_YCBCR_CONVERSION,
+@@ -991,6 +992,11 @@ struct wined3d_texture_vk
+     uint32_t bind_mask;
+     uint64_t image_generation;
+ 
++    /* The view formats the image was created for; none means any format. */
++    VkFormat view_formats[2];
++    unsigned int view_format_count;
++    bool any_view_format;
++
+     VkDescriptorImageInfo default_image_info;
+ };
+ 
+@@ -1008,6 +1014,8 @@ HRESULT wined3d_texture_vk_init(struct wined3d_texture_vk *texture_vk, struct wi
+         uint32_t flags, void *parent, const struct wined3d_parent_ops *parent_ops);
+ void wined3d_texture_vk_make_generic(struct wined3d_texture_vk *texture_vk,
+         struct wined3d_context_vk *context_vk);
++bool wined3d_texture_vk_allow_view_format(struct wined3d_texture_vk *texture_vk,
++        struct wined3d_context_vk *context_vk, VkFormat vk_format);
+ BOOL wined3d_texture_vk_prepare_texture(struct wined3d_texture_vk *texture_vk,
+         struct wined3d_context_vk *context_vk);
+ 
+@@ -1063,6 +1071,7 @@ struct wined3d_rendertarget_view_vk
+ 
+     unsigned int view_count;
+     uint64_t command_buffer_id;
++    uint64_t image_generation;
+     VkImageView vk_image_view[1];
+ };
+ 
+@@ -1078,6 +1087,9 @@ static inline void wined3d_rendertarget_view_vk_barrier(struct wined3d_rendertar
+     wined3d_resource_vk_barrier(rtv_vk->v.resource, context_vk, bind_mask);
+ }
+ 
++void wined3d_rendertarget_view_vk_update_image_view(struct wined3d_rendertarget_view_vk *rtv_vk,
++        struct wined3d_context_vk *context_vk);
++
+ static inline VkImageView wined3d_rendertarget_view_vk_get_image_view(struct wined3d_rendertarget_view_vk *rtv_vk,
+         struct wined3d_context_vk *context_vk)
+ {
+@@ -1088,6 +1100,8 @@ static inline VkImageView wined3d_rendertarget_view_vk_get_image_view(struct win
+     {
+         if (texture_vk->t.swapchain)
+             return rtv_vk->vk_image_view[texture_vk->t.swapchain->current_buffer_index];
++        if (rtv_vk->image_generation != texture_vk->image_generation)
++            wined3d_rendertarget_view_vk_update_image_view(rtv_vk, context_vk);
+         return rtv_vk->vk_image_view[0];
+     }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

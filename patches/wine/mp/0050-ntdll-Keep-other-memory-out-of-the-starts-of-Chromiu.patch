@@ -1,0 +1,70 @@
+From d13fe2a0a6f4cc671ea1cca9637ab919b67ac412 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Wed, 23 Dec 2026 18:04:47 +1100
+Subject: [PATCH 50/62] ntdll: Keep other memory out of the starts of
+ Chromium's blocks on iOS while there is other room
+
+Data goes to the first free address, so when a game fills the lowest 16 GB, the next small allocation of
+steam.exe lands at the start of the next block and stays there, and the web helper can't come back after the game.
+Skip these 3 x 4 GB in the first try. Nothing is reserved: a program that needs them gets them.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/virtual.c | 25 +++++++++++++++++++------
+ 1 file changed, 19 insertions(+), 6 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 11c6cad..92f89af 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2410,21 +2410,28 @@ static void *winios_map_top_down( void *start, void *end, size_t size, int unix_
+  */
+ static void *winios_map_data_area( void *start, void *end, size_t size, int unix_prot, size_t align_mask )
+ {
+-    char *hint = (char *)winios_exec_limit();
++    char *first = max( (char *)winios_exec_limit(), (char *)start );
++    char *hint = first, *zone_start, *zone_end;
+     size_t total_size = size + align_mask + 1;
++    BOOL avoid = TRUE;  /* keep out of the starts of Chromium's blocks while there is other room */
+     char *ptr;
+ 
+-    if (hint < (char *)start) hint = start;
+ again:
+-    if (hint >= (char *)end || (char *)end - hint < total_size) return NULL;
+-    if (hint >= (char *)host_addr_space_limit) return NULL;  /* no limit, or nothing above it */
++    if (hint >= (char *)end || (char *)end - hint < total_size) goto no_room;
++    if (hint >= (char *)host_addr_space_limit) goto no_room;  /* no limit, or nothing above it */
+ 
+     ptr = mmap( hint, total_size, unix_prot, MAP_PRIVATE | MAP_ANON, -1, 0 );
+-    if (ptr == MAP_FAILED) return NULL;
++    if (ptr == MAP_FAILED) goto no_room;
+     if (ptr < hint || ptr + total_size > (char *)end)
+     {
+         munmap( ptr, total_size );
+-        return NULL;
++        goto no_room;
++    }
++    if (avoid && overlaps_pool_start( ptr, ptr + total_size, &zone_start, &zone_end ))
++    {
++        munmap( ptr, total_size );
++        hint = zone_end;
++        goto again;
+     }
+     if (ptr < pool_tail_end && ptr + total_size > pool_tail_start)
+     {
+@@ -2441,6 +2448,12 @@ again:
+     }
+     if (total_size > size) munmap( ptr + size, total_size - size );
+     return ptr;
++
++no_room:
++    if (!avoid) return NULL;
++    avoid = FALSE;
++    hint = first;
++    goto again;
+ }
+ 
+ #endif  /* __WINIOS__ */
+-- 
+2.54.0 (Apple Git-157)
+

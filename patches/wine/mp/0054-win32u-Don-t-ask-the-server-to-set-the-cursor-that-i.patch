@@ -1,0 +1,63 @@
+From c6445d58a1e5d384480a2b620a7421dd8a1853a5 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Wed, 23 Dec 2026 18:11:30 +1100
+Subject: [PATCH 54/62] win32u: Don't ask the server to set the cursor that is
+ already set
+
+Games set their cursor again for every WM_SETCURSOR. The server changes nothing
+then, but the request costs about 9 us on the Mac.
+
+Ported from Playport (patches/wine-unix/0014, "win32u: answer NtUserSetCursor
+for the cursor the thread already has", Playport, LGPL-2.1-or-later). Unlike
+there, SetCursor(NULL) as the first call is remembered, so that GetCursor()
+doesn't return the wait cursor afterwards.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/win32u/cursoricon.c | 23 +++++++++++++++++++++++
+ 1 file changed, 23 insertions(+)
+
+diff --git a/dlls/win32u/cursoricon.c b/dlls/win32u/cursoricon.c
+index 1dfcb6e..cb68d6b 100644
+--- a/dlls/win32u/cursoricon.c
++++ b/dlls/win32u/cursoricon.c
+@@ -104,6 +104,19 @@ INT WINAPI NtUserShowCursor( BOOL show )
+     return count;
+ }
+ 
++/* check in the shared memory of the server if cursor is already the cursor of the thread input */
++static BOOL is_current_cursor( HCURSOR cursor )
++{
++    struct object_lock lock = OBJECT_LOCK_INIT;
++    const input_shm_t *input_shm;
++    NTSTATUS status;
++    BOOL ret = FALSE;
++
++    while ((status = get_shared_input( GetCurrentThreadId(), &lock, &input_shm )) == STATUS_PENDING)
++        ret = wine_server_ptr_handle( input_shm->cursor ) == cursor;
++    return !status && ret;
++}
++
+ /***********************************************************************
+  *	     NtUserSetCursor (win32u.@)
+  */
+@@ -115,6 +128,16 @@ HCURSOR WINAPI NtUserSetCursor( HCURSOR cursor )
+ 
+     TRACE( "%p\n", cursor );
+ 
++    /* Setting the cursor that the thread input already has changes nothing in the server, and the previous
++     * cursor is the same one. A handle that isn't a live cursor of this process still goes to the server. */
++    if (is_current_cursor( cursor ) && (!cursor || (obj = get_icon_ptr( cursor ))))
++    {
++        if (cursor) release_user_handle_ptr( obj );
++        InterlockedExchange( &has_set_cursor, 1 );
++        check_for_events( QS_INPUT );
++        return cursor;
++    }
++
+     SERVER_START_REQ( set_cursor )
+     {
+         req->flags = SET_CURSOR_HANDLE;
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,185 @@
+From 738784328733c2d8cf33b037a3a6568721dbe254 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Wed, 23 Dec 2026 18:05:01 +1100
+Subject: [PATCH 51/62] ntdll: Say what is in the way when Chromium's memory
+ pool finds no place on iOS
+
+One line per process, with the owner of each block's start. Wine's anonymous memory gets the slot number as its
+VM tag for that.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/loader.c       | 10 +++++
+ dlls/ntdll/unix/unix_private.h |  1 +
+ dlls/ntdll/unix/virtual.c      | 72 ++++++++++++++++++++++++++++++++--
+ 3 files changed, 79 insertions(+), 4 deletions(-)
+
+diff --git a/dlls/ntdll/unix/loader.c b/dlls/ntdll/unix/loader.c
+index f537da9..3a315ed 100644
+--- a/dlls/ntdll/unix/loader.c
++++ b/dlls/ntdll/unix/loader.c
+@@ -245,6 +245,16 @@ static char *build_relative_path( const char *base, const char *from, const char
+     return ret;
+ }
+ 
++/***********************************************************************
++ *           get_slot_number
++ *
++ * Which copy of the unix libraries this is, -1 for the only one.
++ */
++int get_slot_number(void)
++{
++    return *slot_dir ? atoi( slot_dir + 5 ) : -1;
++}
++
+ /* build a path to a binary and exec it */
+ static int build_path_and_exec( pid_t *pid, const char *dir, const char *name, char **argv )
+ {
+diff --git a/dlls/ntdll/unix/unix_private.h b/dlls/ntdll/unix/unix_private.h
+index 7929ecf..01d4578 100644
+--- a/dlls/ntdll/unix/unix_private.h
++++ b/dlls/ntdll/unix/unix_private.h
+@@ -253,6 +253,7 @@ extern ULONG_PTR redirect_arm64ec_rva( void *module, ULONG_PTR rva, const IMAGE_
+ extern void start_server( BOOL debug );
+ extern BOOL is_inproc_server(void);
+ extern BOOL is_mp_process(void);
++extern int get_slot_number(void);
+ extern void set_inproc_server_args( int fd, unsigned int port );
+ extern BOOL process_ended;
+ extern void mp_cwd_lock( BOOL lock );
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 92f89af..6f76e68 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -260,6 +260,16 @@ static BOOL image_signed_anywhere;
+ #define MAP_NORESERVE 0
+ #endif
+ 
++#ifdef __WINIOS__
++/* Anonymous memory carries the number of the process's slot, so that report_pool_blocks() of another process
++ * can tell whose it is. */
++#define FIRST_SLOT_TAG VM_MEMORY_APPLICATION_SPECIFIC_1  /* 240, up to 255 */
++static int anon_tag;
++#define ANON_FD (anon_tag ? anon_tag : -1)
++#else
++#define ANON_FD (-1)
++#endif
++
+ #undef MAP_FIXED_NOREPLACE
+ #ifndef MAP_FIXED_NOREPLACE
+ # ifdef linux
+@@ -358,7 +368,7 @@ void *anon_mmap_fixed( void *start, size_t size, int prot, int flags )
+     assert( !((UINT_PTR)start & host_page_mask) );
+     assert( !(size & host_page_mask) );
+ 
+-    return mmap( start, size, prot, MAP_PRIVATE | MAP_ANON | MAP_FIXED | flags, -1, 0 );
++    return mmap( start, size, prot, MAP_PRIVATE | MAP_ANON | MAP_FIXED | flags, ANON_FD, 0 );
+ }
+ 
+ /* allocate anonymous mmap() memory at any address */
+@@ -366,7 +376,7 @@ void *anon_mmap_alloc( size_t size, int prot )
+ {
+     assert( !(size & host_page_mask) );
+ 
+-    return mmap( NULL, size, prot, MAP_PRIVATE | MAP_ANON, -1, 0 );
++    return mmap( NULL, size, prot, MAP_PRIVATE | MAP_ANON, ANON_FD, 0 );
+ }
+ 
+ static inline UINT_PTR make_mem_area( void *base, enum area_state state )
+@@ -712,7 +722,11 @@ static void reserve_area( void *addr, void *end )
+             /* found a hole, attempt to reserve it. */
+             mach_vm_address_t alloc_address = hole_address;
+ 
++#ifdef __WINIOS__
++            ret = mach_vm_map( mach_task_self(), &alloc_address, hole_size, 0, VM_FLAGS_FIXED | anon_tag,
++#else
+             ret = mach_vm_map( mach_task_self(), &alloc_address, hole_size, 0, VM_FLAGS_FIXED,
++#endif
+                                MEMORY_OBJECT_NULL, 0, 0, PROT_NONE, VM_PROT_ALL, VM_INHERIT_COPY );
+             if (!ret) set_mem_area_state( (void*)hole_address, hole_size, AREA_RESERVED );
+             else if (ret == KERN_NO_SPACE)
+@@ -2420,7 +2434,7 @@ again:
+     if (hint >= (char *)end || (char *)end - hint < total_size) goto no_room;
+     if (hint >= (char *)host_addr_space_limit) goto no_room;  /* no limit, or nothing above it */
+ 
+-    ptr = mmap( hint, total_size, unix_prot, MAP_PRIVATE | MAP_ANON, -1, 0 );
++    ptr = mmap( hint, total_size, unix_prot, MAP_PRIVATE | MAP_ANON, ANON_FD, 0 );
+     if (ptr == MAP_FAILED) goto no_room;
+     if (ptr < hint || ptr + total_size > (char *)end)
+     {
+@@ -4754,6 +4768,9 @@ void virtual_init(void)
+     host_page_size = sysconf( _SC_PAGESIZE );
+     host_page_mask = host_page_size - 1;
+     TRACE( "host page size: %uk\n", (UINT)host_page_size / 1024 );
++#endif
++#ifdef __WINIOS__
++    if (get_slot_number() >= 0 && get_slot_number() < 16) anon_tag = VM_MAKE_TAG( FIRST_SLOT_TAG + get_slot_number() );
+ #endif
+     winios_init( host_page_size );
+     host_addr_space_limit = get_host_addr_space_limit();
+@@ -6433,6 +6450,46 @@ static BOOL is_steam_webhelper(void)
+     return TRUE;
+ }
+ 
++/***********************************************************************
++ *           report_pool_blocks
++ *
++ * Log what is in the way in each of the blocks that reserve_chromium_pool() tried (those in the 64 GB below the
++ * host's limit; there is nothing for apps between them and the exec limit).
++ */
++static void report_pool_blocks( SIZE_T block, SIZE_T view_size )
++{
++    static const SIZE_T gb = (SIZE_T)1 << 30;
++    char *limit = ROUND_ADDR( host_addr_space_limit, block - 1 ), *base, line[1024];
++    int len = 0;
++
++    line[0] = 0;
++    for (base = limit - block; base >= limit - 64 * gb && len < (int)sizeof(line) - 100; base -= block)
++    {
++        mach_vm_address_t addr = (mach_vm_address_t)base;
++        mach_vm_size_t size = 0;
++        vm_region_extended_info_data_t info;
++        mach_msg_type_number_t count = VM_REGION_EXTENDED_INFO_COUNT;
++        mach_port_t object_name = MACH_PORT_NULL;
++        char owner[32];
++
++        if (mach_vm_region( mach_task_self(), &addr, &size, VM_REGION_EXTENDED_INFO,
++                            (vm_region_info_t)&info, &count, &object_name ) ||
++            addr >= (mach_vm_address_t)base + view_size)
++        {
++            len += snprintf( line + len, sizeof(line) - len, " %p: free now or kept for the pool before;", base );
++            continue;
++        }
++        if (info.user_tag >= FIRST_SLOT_TAG)
++            snprintf( owner, sizeof(owner), "slot %u%s", info.user_tag - FIRST_SLOT_TAG,
++                      anon_tag == VM_MAKE_TAG( info.user_tag ) ? " (this process)" : "" );
++        else snprintf( owner, sizeof(owner), "not Wine's, tag %u", info.user_tag );
++        len += snprintf( line + len, sizeof(line) - len, " %p: %p-%p prot %d, %s;", base, (void *)addr,
++                         (void *)(addr + size), info.protection, owner );
++    }
++    ERR_(winediag)( "no block of %lu GB with %lu MB free at its start:%s\n", (unsigned long)(block / gb),
++                    (unsigned long)(view_size >> 20), line );
++}
++
+ /***********************************************************************
+  *           reserve_chromium_pool
+  *
+@@ -6498,7 +6555,14 @@ static NTSTATUS reserve_chromium_pool( void **ret, SIZE_T size )
+                     pool_tail_end = (char *)view->base + block;
+                 }
+             }
+-        if (status) status = STATUS_NOT_SUPPORTED;
++        if (status)
++        {
++            static BOOL reported;  /* Chromium tries several times */
++
++            if (!reported) report_pool_blocks( block, view_size );
++            reported = TRUE;
++            status = STATUS_NOT_SUPPORTED;
++        }
+     }
+     if (!status && block == 16 * gb) count++;
+     server_leave_uninterrupted_section( &virtual_mutex, &sigset );
+-- 
+2.54.0 (Apple Git-157)
+

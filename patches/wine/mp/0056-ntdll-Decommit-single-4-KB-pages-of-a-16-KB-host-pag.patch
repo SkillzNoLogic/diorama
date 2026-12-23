@@ -1,0 +1,84 @@
+From ad93e3503ae0635b40cebe321da1a9b76ba11a35 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Wed, 23 Dec 2026 18:14:54 +1100
+Subject: [PATCH 56/62] ntdll: Decommit single 4 KB pages of a 16 KB host page
+
+- Pages that only cover a part of a host page kept their contents, and had them
+  again after the next commit. Windows gives zeroed pages. The part is cleared
+  now, and the host page is freed with the last page that is in use.
+- VirtualFree( p, 0, MEM_DECOMMIT ) of an allocation that is no multiple of
+  16 KB failed an assertion in anon_mmap_fixed(), which ends the whole app.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/virtual.c | 40 +++++++++++++++++++++++++++++++++++++--
+ 1 file changed, 38 insertions(+), 2 deletions(-)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 61d8962..62d615d 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2787,6 +2787,39 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
+ }
+ 
+ 
++/***********************************************************************
++ *           decommit_partial_host_page
++ *
++ * Decommit a range inside one host page (larger than a Windows page) that is only partly covered by it.
++ * The contents have to be gone when the range is committed again.
++ * virtual_mutex must be held by caller.
++ */
++static void decommit_partial_host_page( struct file_view *view, char *base, size_t size )
++{
++    char *host_base = ROUND_ADDR( base, host_page_mask );
++    BYTE old_vprot = get_host_page_vprot( host_base ), vprot;
++
++    if (!(old_vprot & VPROT_COMMITTED)) return;
++    reset_page_vprot( base, size );
++    vprot = get_host_page_vprot( host_base );
++
++    if (!(vprot & VPROT_COMMITTED))  /* that was the last one, free the host page */
++    {
++        WINIOS_FORGET_EXEC( host_base, host_page_size );
++        anon_mmap_fixed( host_base, host_page_size, PROT_NONE, 0 );
++        kernel_writewatch_register_range( view, host_base, host_page_size );
++        return;
++    }
++#ifdef __WINIOS__
++    if (winios_exec_is_primed( host_base )) return;  /* native code beside it, can't be made writable */
++#endif
++    if (!(get_unix_prot( old_vprot ) & PROT_WRITE) &&
++        mprotect( host_base, host_page_size, PROT_READ | PROT_WRITE )) return;
++    memset( base, 0, size );
++    mprotect_range( host_base, host_page_size, 0, 0 );
++}
++
++
+ /***********************************************************************
+  *           decommit_pages
+  *
+@@ -2795,15 +2828,18 @@ static SIZE_T get_committed_size( struct file_view *view, void *base, size_t max
+  */
+ static NTSTATUS decommit_pages( struct file_view *view, char *base, size_t size )
+ {
+-    char *host_end, *host_start = (char *)ROUND_SIZE( 0, base, host_page_mask );
++    char *end, *host_end, *host_start = (char *)ROUND_SIZE( 0, base, host_page_mask );
+ 
+     if (!size)
+     {
+         size = view->size;
+-        host_end = host_start + view->size;
++        host_end = host_start + ROUND_SIZE( 0, view->size, host_page_mask );
+     }
+     else host_end = ROUND_ADDR( base + size, host_page_mask );
++    end = base + size;
+ 
++    if (base < host_start) decommit_partial_host_page( view, base, min( end, host_start ) - base );
++    if (base <= host_end && host_end < end) decommit_partial_host_page( view, host_end, end - host_end );
+     if (host_start < host_end)
+     {
+         WINIOS_FORGET_EXEC( host_start, host_end - host_start );
+-- 
+2.54.0 (Apple Git-157)
+

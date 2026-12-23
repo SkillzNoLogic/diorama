@@ -1,0 +1,140 @@
+From 3ef6a2638eed7f32e0199e866dcfd476b3fa8e8e Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Wed, 23 Dec 2026 18:04:18 +1100
+Subject: [PATCH 49/62] ntdll: Don't let top-down memory take the blocks that
+ Chromium needs on iOS
+
+Every x64 process has an ARM64EC code map of 4 GB, mapped top-down, and the first small top-down mapping after it
+made the process reserve 4 GB more. With steam.exe and steamsysinfo.exe running, the web helper's own map then
+filled the last block aligned to 16 GB that its allocator needed: it ended with 0x80000003.
+
+Ask the kernel for the highest free address instead, reserve nothing, and use the starts of the three highest
+blocks only when there is no other room.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/virtual.c | 94 +++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 94 insertions(+)
+
+diff --git a/dlls/ntdll/unix/virtual.c b/dlls/ntdll/unix/virtual.c
+index 61d8962..11c6cad 100644
+--- a/dlls/ntdll/unix/virtual.c
++++ b/dlls/ntdll/unix/virtual.c
+@@ -2314,6 +2314,91 @@ static void *map_anon_area( size_t size, int unix_prot, size_t align_mask )
+  * but this one must not have memory of its own there. */
+ static char *pool_tail_start, *pool_tail_end;
+ 
++/***********************************************************************
++ *           overlaps_pool_start
++ *
++ * Whether a range touches the first 4 GB of one of the three highest blocks aligned to 16 GB. An iOS app has
++ * 64 GB for data, and Chromium's allocator needs the start of these three blocks (see reserve_chromium_pool):
++ * one small mapping there, of any process, makes the whole block useless for it.
++ */
++static BOOL overlaps_pool_start( const char *start, const char *end, char **zone_start, char **zone_end )
++{
++    static const SIZE_T gb = (SIZE_T)1 << 30;
++    char *zone = ROUND_ADDR( host_addr_space_limit, 16 * gb - 1 );
++    unsigned int i;
++
++    for (i = 0; i < 3; i++)
++    {
++        zone -= 16 * gb;
++        if (start >= zone + 4 * gb || end <= zone) continue;
++        *zone_start = zone;
++        *zone_end = zone + 4 * gb;
++        return TRUE;
++    }
++    return FALSE;
++}
++
++
++/***********************************************************************
++ *           winios_map_top_down
++ *
++ * Map memory at the highest free address above the exec limit. The other processes of this unix process are
++ * not in our list of views, so ask the kernel what is free. The starts of Chromium's blocks are only used
++ * when there is no other room. Returns NULL to fall back to the normal placement.
++ */
++static void *winios_map_top_down( void *start, void *end, size_t size, int unix_prot, size_t align_mask )
++{
++    unsigned int retries = 0;
++    int avoid = 1;
++
++    start = max( start, (void *)winios_exec_limit() );
++    while (avoid >= 0)
++    {
++        mach_vm_address_t addr = (mach_vm_address_t)start, hole = addr;
++        char *best = NULL;
++        void *ptr;
++
++        while (hole < (mach_vm_address_t)end)
++        {
++            vm_region_basic_info_data_64_t info;
++            mach_msg_type_number_t count = VM_REGION_BASIC_INFO_COUNT_64;
++            mach_port_t object_name = MACH_PORT_NULL;
++            mach_vm_size_t region_size = 0;
++            char *zone_start, *zone_end, *hole_end, *top;
++
++            if (mach_vm_region( mach_task_self(), &addr, &region_size, VM_REGION_BASIC_INFO_64,
++                                (vm_region_info_t)&info, &count, &object_name ))
++            {
++                addr = (mach_vm_address_t)end;
++                region_size = 0;
++            }
++            top = hole_end = (char *)min( addr, (mach_vm_address_t)end );
++            while (top > (char *)hole && (SIZE_T)(top - (char *)hole) >= size)
++            {
++                char *base = ROUND_ADDR( top - size, align_mask );
++
++                if (base < (char *)hole) break;
++                if (base < pool_tail_end && base + size > pool_tail_start) top = pool_tail_start;
++                else if (avoid && overlaps_pool_start( base, base + size, &zone_start, &zone_end )) top = zone_start;
++                else
++                {
++                    best = base;
++                    break;
++                }
++            }
++            if (hole_end == (char *)end) break;
++            hole = addr += region_size;
++        }
++
++        if (!best) avoid--;
++        else if ((ptr = anon_mmap_tryfixed( best, size, unix_prot, 0 )) != MAP_FAILED) return ptr;
++        else if (errno != EEXIST || ++retries > 16) return NULL;
++        /* else another process was faster, look again */
++    }
++    return NULL;
++}
++
++
+ /***********************************************************************
+  *           winios_map_data_area
+  *
+@@ -2453,6 +2538,9 @@ static void *alloc_reserved_area( void *limit_low, void *limit_high, size_t size
+         if (limit_high < high_range.start) return NULL;
+         if (limit_low >= high_range.start) return NULL;
+         if ((UINT_PTR)high_range.start <= (UINT_PTR)host_addr_space_limit / 2) return NULL;
++#ifdef __WINIOS__
++        break;  /* 4 GB for each process are too much of the 64 GB that they share, see winios_map_top_down */
++#endif
+ 
+         TRACE( "reserving %p-%p\n", (char *)high_range.start - reserve_size, high_range.start );
+         reserve_area( (char *)high_range.start - reserve_size, high_range.start );
+@@ -2628,6 +2716,12 @@ static NTSTATUS map_view( struct file_view **view_ret, void *base, size_t size,
+         if (top_down && limit_high == user_space_wow_limit) end = (char *)end - top_down_wow_offset;
+ 
+ #ifdef __WINIOS__
++        if (top_down && !((vprot & VPROT_NATIVE_CODE) && (vprot & VPROT_EXEC)) &&
++            (ptr = winios_map_top_down( start, end, host_size, unix_prot, align_mask )))
++        {
++            TRACE( "got top-down mem above the exec limit %p-%p\n", ptr, (char *)ptr + size );
++            goto done;
++        }
+         if (!top_down && (image_signed_anywhere || !((vprot & VPROT_NATIVE_CODE) && (vprot & VPROT_EXEC))) &&
+             (ptr = winios_map_data_area( start, end, host_size, unix_prot, align_mask )))
+         {
+-- 
+2.54.0 (Apple Git-157)
+

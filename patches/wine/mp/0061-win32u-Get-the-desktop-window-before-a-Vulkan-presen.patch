@@ -1,0 +1,34 @@
+From 2a10b7b9ee89f011737f415e3e1821a260d255a2 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Wed, 23 Dec 2026 18:34:02 +1100
+Subject: [PATCH 61/62] win32u: Get the desktop window before a Vulkan present
+
+A thread that only presents, like wined3d's, never asked for the desktop window. is_desktop_window() then didn't
+know it, and each frame asked the server for the window's parents and rectangles: about 4 requests per frame in a
+D3D11 test on the Mac, now none.
+
+The idea is from the Playport project (wine-unix patch 0021, LGPL-2.1+, The Playport authors <dev@playport.dev>).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/win32u/vulkan.c | 4 ++++
+ 1 file changed, 4 insertions(+)
+
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 34a5471..68c653a 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -2073,6 +2073,10 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+     client_swapchains = present_info->pSwapchains;
+     present_info->pSwapchains = swapchains;
+ 
++    /* The thread may never have asked for the desktop window. Then is_desktop_window() doesn't know it, and
++     * every client surface update asks the server about the window's parents and position. */
++    get_desktop_window();
++
+     for (uint32_t i = 0; i < present_info->swapchainCount; i++)
+     {
+         struct swapchain *swapchain = swapchain_from_handle( client_swapchains[i] );
+-- 
+2.54.0 (Apple Git-157)
+

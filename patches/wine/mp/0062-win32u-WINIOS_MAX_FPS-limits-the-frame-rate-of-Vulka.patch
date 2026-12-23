@@ -1,0 +1,93 @@
+From f985e33e1d0cb6dff61ed222eb89231629110f8c Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Wed, 23 Dec 2026 18:34:02 +1100
+Subject: [PATCH 62/62] win32u: WINIOS_MAX_FPS limits the frame rate of Vulkan
+ and Direct3D programs
+
+vkQueuePresentKHR waits until the frame is due, for each swapchain. wined3d presents through it, too. Values from 1
+to 1000 are used; without the variable nothing changes.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/win32u/vulkan.c | 44 ++++++++++++++++++++++++++++++++++++++++++++
+ 1 file changed, 44 insertions(+)
+
+diff --git a/dlls/win32u/vulkan.c b/dlls/win32u/vulkan.c
+index 68c653a..d8018dc 100644
+--- a/dlls/win32u/vulkan.c
++++ b/dlls/win32u/vulkan.c
+@@ -26,6 +26,8 @@
+ 
+ #include <dlfcn.h>
+ #include <pthread.h>
++#include <stdlib.h>
++#include <time.h>
+ #include <unistd.h>
+ 
+ #include "ntstatus.h"
+@@ -155,6 +157,7 @@ struct swapchain
+     struct vulkan_swapchain obj;
+     struct surface *surface;
+     VkExtent2D extents;
++    UINT64 next_present; /* with a frame limit: earliest time of the next present, ns */
+ };
+ 
+ static struct swapchain *swapchain_from_handle( VkSwapchainKHR handle )
+@@ -2042,6 +2045,46 @@ static VkResult win32u_vkAcquireNextImageKHR( VkDevice client_device, VkSwapchai
+     return res;
+ }
+ 
++/* WINIOS_MAX_FPS: present at most this often */
++static UINT64 get_min_frame_time(void)
++{
++    static UINT64 frame_time = ~(UINT64)0;
++
++    if (frame_time == ~(UINT64)0)
++    {
++        const char *env = getenv( "WINIOS_MAX_FPS" );
++        double fps = env ? atof( env ) : 0;
++        frame_time = fps >= 1 && fps <= 1000 ? 1000000000 / fps : 0;
++    }
++    return frame_time;
++}
++
++static UINT64 get_monotonic_time(void)
++{
++    struct timespec ts;
++    clock_gettime( CLOCK_MONOTONIC, &ts );
++    return ts.tv_sec * (UINT64)1000000000 + ts.tv_nsec;
++}
++
++/* Vulkan wants the application to synchronize access to the swapchain, so this needs no lock. */
++static void limit_frame_rate( struct swapchain *swapchain )
++{
++    UINT64 frame_time, now, wait;
++    struct timespec ts;
++
++    if (!(frame_time = get_min_frame_time())) return;
++
++    while ((now = get_monotonic_time()) < swapchain->next_present)
++    {
++        wait = min( swapchain->next_present - now, frame_time );
++        ts.tv_sec = wait / 1000000000;
++        ts.tv_nsec = wait % 1000000000;
++        nanosleep( &ts, NULL );  /* signals interrupt it */
++    }
++    /* A late frame doesn't shorten the time until the next one by more than half a frame. */
++    swapchain->next_present = max( swapchain->next_present, now - min( now, frame_time / 2 ) ) + frame_time;
++}
++
+ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentInfoKHR *client_present_info )
+ {
+     VkPresentInfoKHR *present_info = (VkPresentInfoKHR *)client_present_info; /* cast away const, it has been copied in the thunks */
+@@ -2081,6 +2124,7 @@ static VkResult win32u_vkQueuePresentKHR( VkQueue client_queue, const VkPresentI
+     {
+         struct swapchain *swapchain = swapchain_from_handle( client_swapchains[i] );
+         struct surface *surface = swapchain->surface;
++        limit_frame_rate( swapchain );
+         client_surface_update( surface->client );
+     }
+ 
+-- 
+2.54.0 (Apple Git-157)
+

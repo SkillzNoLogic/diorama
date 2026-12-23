@@ -1,0 +1,40 @@
+From b931735038108b34e37311bc4a2f4a2940bb2985 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Wed, 23 Dec 2026 18:11:30 +1100
+Subject: [PATCH 55/62] ntdll: Make the first region of the process heap 1 MB,
+ as on Windows
+
+It was 64 KB. A block could end where the mapped memory ends, and a game that
+reads a few bytes too far crashed (Red Dead Redemption 2 in one of three starts,
+according to Playport).
+
+Ported from Playport (patches/wine-pe/0051, "ntdll: make the process heap's
+first region HeapSegmentReserve, as Windows does", the Playport authors,
+LGPL-2.1-or-later).
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/ntdll/loader.c | 7 ++++++-
+ 1 file changed, 6 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/loader.c b/dlls/ntdll/loader.c
+index 187e19f..91acfa5 100644
+--- a/dlls/ntdll/loader.c
++++ b/dlls/ntdll/loader.c
+@@ -4497,7 +4497,12 @@ void loader_init( CONTEXT *context, void **entry )
+         peb->TlsBitmap          = &tls_bitmap;
+         peb->TlsExpansionBitmap = &tls_expansion_bitmap;
+         peb->LoaderLock         = &loader_section;
+-        peb->ProcessHeap        = RtlCreateHeap( HEAP_GROWABLE, NULL, 0, 0, NULL, NULL );
++        /* Windows defaults if there are no values, wine.inf sets them to 0. Some games read a few bytes past
++         * the end of a block, with a first region of 64 KB that can be the end of the mapped memory. */
++        peb->ProcessHeap        = RtlCreateHeap( HEAP_GROWABLE, NULL,
++                                                 peb->HeapSegmentReserve ? peb->HeapSegmentReserve : 0x100000,
++                                                 peb->HeapSegmentCommit ? peb->HeapSegmentCommit : 0x10000,
++                                                 NULL, NULL );
+ 
+         RtlInitializeBitMap( &tls_bitmap, peb->TlsBitmapBits, sizeof(peb->TlsBitmapBits) * 8 );
+         RtlInitializeBitMap( &tls_expansion_bitmap, peb->TlsExpansionBitmapBits,
+-- 
+2.54.0 (Apple Git-157)
+

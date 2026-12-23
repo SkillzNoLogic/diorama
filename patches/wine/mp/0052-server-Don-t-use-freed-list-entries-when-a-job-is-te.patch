@@ -1,0 +1,74 @@
+From c5342a93b2971b3a3004e9a1b979f366054c33fb Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Wed, 23 Dec 2026 18:11:04 +1100
+Subject: [PATCH 52/62] server: Don't use freed list entries when a job is
+ terminated
+
+Ending a process closes its handles. If one of them was the last reference to
+another process of the job that had already ended (a child that it started), that
+process was destroyed, and with it the next entry of the list. The assertion
+"process->job == job" then failed, which ends the whole app on iOS, as the server
+is part of it. A child job that only the process had a handle to was the same.
+
+The problem was found by the Playport authors (Playport, patches/wine-unix/0038,
+"server: restart a job's termination from the head after each process",
+LGPL-2.1-or-later). The fix here is a different one: it holds references, so that
+a process that is already about to end is still terminated.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ server/process.c | 29 +++++++++++++++++++++--------
+ 1 file changed, 21 insertions(+), 8 deletions(-)
+
+diff --git a/server/process.c b/server/process.c
+index 2aecc77..cb1ab04 100644
+--- a/server/process.c
++++ b/server/process.c
+@@ -318,23 +318,36 @@ static void release_job_process( struct process *process )
+ 
+ static void terminate_job( struct job *job, int exit_code )
+ {
+-    struct process *process, *next_process;
+-    struct job *j, *next_job;
++    struct list *ptr, *next;
++
++    /* Ending a process closes its handles. That can destroy other processes of the job that have already
++     * ended, and other jobs, so hold a reference to the current entry and to the next one. */
+ 
+-    LIST_FOR_EACH_ENTRY_SAFE( j, next_job, &job->child_job_list, struct job, parent_job_entry )
++    if ((ptr = list_head( &job->child_job_list ))) grab_object( LIST_ENTRY( ptr, struct job, parent_job_entry ));
++    while (ptr)
+     {
+-        assert( j->parent == job );
++        struct job *child = LIST_ENTRY( ptr, struct job, parent_job_entry );
+ 
+-        grab_object( j );
+-        terminate_job( j, exit_code );
+-        release_object( j );
++        assert( child->parent == job );
++        terminate_job( child, exit_code );
++        if ((next = list_next( &job->child_job_list, ptr )))
++            grab_object( LIST_ENTRY( next, struct job, parent_job_entry ));
++        release_object( child );
++        ptr = next;
+     }
+ 
+     job->terminating = 1;
+-    LIST_FOR_EACH_ENTRY_SAFE( process, next_process, &job->process_list, struct process, job_entry )
++    if ((ptr = list_head( &job->process_list ))) grab_object( LIST_ENTRY( ptr, struct process, job_entry ));
++    while (ptr)
+     {
++        struct process *process = LIST_ENTRY( ptr, struct process, job_entry );
++
+         assert( process->job == job );
+         if (process->running_threads) terminate_process( process, NULL, exit_code );
++        if ((next = list_next( &job->process_list, ptr )))
++            grab_object( LIST_ENTRY( next, struct process, job_entry ));
++        release_object( process );
++        ptr = next;
+     }
+     job->terminating = 0;
+     signal_sync( job->sync );
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,0 +1,542 @@
+From 8a9ea4bde008d269671c2b7d60daa355afa8dd77 Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Wed, 23 Dec 2026 18:17:57 +1100
+Subject: [PATCH 57/62] ntdll: Keep directory listings for file names in
+ another case and missing files
+
+On a case-sensitive volume, as on iOS, such a lookup read the whole directory
+twice: once for the name and once for "name?", a possible reparse point. Games
+do that thousands of times while they load. Beside 1500 files a missing file
+took 1.7 ms on the Mac, now 11 us.
+
+A listing is used only while the times and the inode of its directory are the
+same, and kept only if the directory hasn't changed for 2 seconds.
+
+Ported from Playport (patches/wine-unix/0208, "ntdll: iOS: case-insensitive
+lookups from a cached directory listing, and a [file-miss] census", the Playport
+authors, LGPL-2.1-or-later): the cache in dir_cache.h is theirs, with less
+memory (8 MB per process) and without the counters. What the caller already
+knows is passed as parameters instead of in thread variables, and a listing
+that couldn't be read to the end is not used.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/dir_cache.h | 270 ++++++++++++++++++++++++++++++++++++
+ dlls/ntdll/unix/file.c      | 164 +++++++++++++++++++++-
+ 2 files changed, 428 insertions(+), 6 deletions(-)
+ create mode 100644 dlls/ntdll/unix/dir_cache.h
+
+diff --git a/dlls/ntdll/unix/dir_cache.h b/dlls/ntdll/unix/dir_cache.h
+new file mode 100644
+index 0000000..30c0ef3
+--- /dev/null
++++ b/dlls/ntdll/unix/dir_cache.h
+@@ -0,0 +1,270 @@
++/*
++ * Cache of directory listings for case-insensitive file name lookups
++ *
++ * Copyright 2026 The Playport authors
++ *
++ * This library is free software; you can redistribute it and/or
++ * modify it under the terms of the GNU Lesser General Public
++ * License as published by the Free Software Foundation; either
++ * version 2.1 of the License, or (at your option) any later version.
++ *
++ * This library is distributed in the hope that it will be useful,
++ * but WITHOUT ANY WARRANTY; without even the implied warranty of
++ * MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the GNU
++ * Lesser General Public License for more details.
++ *
++ * You should have received a copy of the GNU Lesser General Public
++ * License along with this library; if not, write to the Free Software
++ * Foundation, Inc., 51 Franklin St, Fifth Floor, Boston, MA 02110-1301, USA
++ */
++
++/* The names of a directory are kept in upper case (as wcsnicmp compares them) in a hash table, with the
++ * directory's device, inode, mtime and ctime as the key. Adding, removing or renaming an entry changes
++ * the times, so a key that still matches a fresh stat of the directory is still its listing. A listing
++ * is kept only if the directory did not change while it was read, and its times are older than
++ * DIR_CACHE_RACY_NS: a change within the same clock tick could leave both times as they were. */
++
++#ifndef DIR_CACHE_H
++#define DIR_CACHE_H
++
++#include <stdint.h>
++#include <stdlib.h>
++#include <string.h>
++
++#define DIR_CACHE_MAX_DIRS 256
++#define DIR_CACHE_MAX_BYTES (8u << 20)        /* all listings together */
++#define DIR_CACHE_MAX_ENTRIES 200000u         /* a bigger directory is not cached */
++#define DIR_CACHE_RACY_NS 2000000000ull       /* 2 s */
++
++struct dir_cache_key
++{
++    uint64_t dev, ino;
++    int64_t mtime_sec, mtime_nsec, ctime_sec, ctime_nsec;
++};
++
++struct dir_cache_slot
++{
++    uint32_t hash;
++    uint32_t name;    /* offset of the NUL-terminated unix name in names; UINT32_MAX: empty */
++    uint32_t upper;   /* offset of the upper-cased name in uppers */
++    uint32_t len;     /* its length in WCHARs */
++};
++
++struct dir_cache_dir
++{
++    struct dir_cache_key key;
++    int case_sensitive;           /* 0: the volume folds case itself; nothing to look up */
++    uint32_t count, size;         /* entries, slots (a power of two) */
++    struct dir_cache_slot *slots;
++    char *names;
++    uint16_t *uppers;
++    uint32_t names_len, names_cap, uppers_len, uppers_cap;
++    size_t bytes;
++    uint64_t used;                /* the cache's clock at the last use */
++};
++
++struct dir_cache
++{
++    struct dir_cache_dir *dirs[DIR_CACHE_MAX_DIRS];
++    unsigned count;
++    size_t bytes;
++    uint64_t clock;
++};
++
++static inline uint32_t dir_cache_hash( const uint16_t *upper, uint32_t len )
++{
++    uint32_t h = 2166136261u;
++    while (len--) { h ^= *upper++; h *= 16777619u; }
++    return h ? h : 1;
++}
++
++static inline int dir_cache_key_equal( const struct dir_cache_key *a, const struct dir_cache_key *b )
++{
++    return a->dev == b->dev && a->ino == b->ino && a->mtime_sec == b->mtime_sec && a->mtime_nsec == b->mtime_nsec &&
++           a->ctime_sec == b->ctime_sec && a->ctime_nsec == b->ctime_nsec;
++}
++
++/* Whether a listing read now could miss a change made in the same tick: the
++ * directory's mtime or ctime is within DIR_CACHE_RACY_NS of now (or after it). */
++static inline int dir_cache_racy( const struct dir_cache_key *key, int64_t now_sec, int64_t now_nsec )
++{
++    int64_t now = now_sec * 1000000000ll + now_nsec;
++    int64_t m = key->mtime_sec * 1000000000ll + key->mtime_nsec;
++    int64_t c = key->ctime_sec * 1000000000ll + key->ctime_nsec;
++    return now - m < (int64_t)DIR_CACHE_RACY_NS || now - c < (int64_t)DIR_CACHE_RACY_NS;
++}
++
++static inline void dir_cache_free( struct dir_cache_dir *dir )
++{
++    if (!dir) return;
++    free( dir->slots );
++    free( dir->names );
++    free( dir->uppers );
++    free( dir );
++}
++
++static inline struct dir_cache_dir *dir_cache_new( const struct dir_cache_key *key, int case_sensitive )
++{
++    struct dir_cache_dir *dir = calloc( 1, sizeof(*dir) );
++    if (!dir) return NULL;
++    dir->key = *key;
++    dir->case_sensitive = case_sensitive;
++    dir->size = 16;
++    if (!(dir->slots = malloc( dir->size * sizeof(*dir->slots) )))
++    {
++        free( dir );
++        return NULL;
++    }
++    memset( dir->slots, 0xff, dir->size * sizeof(*dir->slots) );
++    dir->bytes = sizeof(*dir) + dir->size * sizeof(*dir->slots);
++    return dir;
++}
++
++static inline struct dir_cache_slot *dir_cache_probe( const struct dir_cache_dir *dir, const uint16_t *upper,
++                                                         uint32_t len, uint32_t hash )
++{
++    uint32_t i = hash & (dir->size - 1);
++    for (;; i = (i + 1) & (dir->size - 1))
++    {
++        struct dir_cache_slot *s = &dir->slots[i];
++        if (s->name == UINT32_MAX) return s;
++        if (s->hash == hash && s->len == len && !memcmp( dir->uppers + s->upper, upper, len * sizeof(*upper) ))
++            return s;
++    }
++}
++
++static inline int dir_cache_grow( struct dir_cache_dir *dir )
++{
++    uint32_t size = dir->size * 2, i;
++    struct dir_cache_slot *old = dir->slots, *slots = malloc( size * sizeof(*slots) );
++    if (!slots) return 0;
++    memset( slots, 0xff, size * sizeof(*slots) );
++    dir->slots = slots;
++    for (i = 0; i < dir->size; i++)
++    {
++        uint32_t j = old[i].hash & (size - 1);
++        if (old[i].name == UINT32_MAX) continue;
++        while (slots[j].name != UINT32_MAX) j = (j + 1) & (size - 1);
++        slots[j] = old[i];
++    }
++    dir->bytes += (size - dir->size) * sizeof(*slots);
++    dir->size = size;
++    free( old );
++    return 1;
++}
++
++static inline int dir_cache_append( void **buf, uint32_t *len, uint32_t *cap, const void *data, uint32_t n,
++                                      size_t elem, size_t *bytes )
++{
++    if (*len + n > *cap)
++    {
++        uint32_t cap2 = *cap ? *cap : 256;
++        void *p;
++        while (*len + n > cap2) cap2 *= 2;
++        if (!(p = realloc( *buf, (size_t)cap2 * elem ))) return 0;
++        *bytes += (size_t)(cap2 - *cap) * elem;
++        *buf = p;
++        *cap = cap2;
++    }
++    memcpy( (char *)*buf + (size_t)*len * elem, data, (size_t)n * elem );
++    *len += n;
++    return 1;
++}
++
++/* Adds an entry in directory order: the first of names that fold alike wins, as
++ * find_file_in_dir's own scan returns the first one readdir gives. 0 when out of
++ * memory or too many entries (then the listing must not be kept). */
++static inline int dir_cache_add( struct dir_cache_dir *dir, const char *unix_name, const uint16_t *upper,
++                                   uint32_t len )
++{
++    uint32_t hash = dir_cache_hash( upper, len ), nlen = (uint32_t)strlen( unix_name ) + 1;
++    struct dir_cache_slot *s;
++    char *names = dir->names;
++    uint16_t *uppers = dir->uppers;
++
++    if (dir->count >= DIR_CACHE_MAX_ENTRIES) return 0;
++    if ((dir->count + 1) * 4 > dir->size * 3 && !dir_cache_grow( dir )) return 0;
++    s = dir_cache_probe( dir, upper, len, hash );
++    if (s->name != UINT32_MAX) return 1;
++    s->hash = hash;
++    s->len = len;
++    s->name = dir->names_len;
++    s->upper = dir->uppers_len;
++    if (!dir_cache_append( (void **)&names, &dir->names_len, &dir->names_cap, unix_name, nlen, 1, &dir->bytes ) ||
++        !dir_cache_append( (void **)&uppers, &dir->uppers_len, &dir->uppers_cap, upper, len, sizeof(*upper),
++                             &dir->bytes ))
++    {
++        dir->names = names;
++        dir->uppers = uppers;
++        s->name = UINT32_MAX;
++        return 0;
++    }
++    dir->names = names;
++    dir->uppers = uppers;
++    dir->count++;
++    return 1;
++}
++
++/* The unix name of the entry that folds to `upper`, or NULL. */
++static inline const char *dir_cache_find( const struct dir_cache_dir *dir, const uint16_t *upper, uint32_t len )
++{
++    const struct dir_cache_slot *s = dir_cache_probe( dir, upper, len, dir_cache_hash( upper, len ) );
++    return s->name == UINT32_MAX ? NULL : dir->names + s->name;
++}
++
++/* The cached listing of a directory whose fresh stat gave `key`, or NULL. A
++ * listing of the same directory with an older key is dropped. */
++static inline struct dir_cache_dir *dir_cache_get( struct dir_cache *cache, const struct dir_cache_key *key )
++{
++    unsigned i;
++    for (i = 0; i < cache->count; i++)
++    {
++        struct dir_cache_dir *dir = cache->dirs[i];
++        if (dir->key.dev != key->dev || dir->key.ino != key->ino) continue;
++        if (dir_cache_key_equal( &dir->key, key ))
++        {
++            dir->used = ++cache->clock;
++            return dir;
++        }
++        cache->bytes -= dir->bytes;
++        dir_cache_free( dir );
++        cache->dirs[i] = cache->dirs[--cache->count];
++        break;
++    }
++    return NULL;
++}
++
++/* Keeps a listing, evicting the least recently used ones to stay within the
++ * limits. Returns 0 when it is not kept (too big, or another thread kept the
++ * same listing first); the caller frees it then. A kept listing of the same
++ * directory with another key is replaced. */
++static inline int dir_cache_put( struct dir_cache *cache, struct dir_cache_dir *dir )
++{
++    unsigned i;
++
++    if (dir->bytes > DIR_CACHE_MAX_BYTES / 2) return 0;
++    for (i = 0; i < cache->count; i++)
++    {
++        struct dir_cache_dir *old = cache->dirs[i];
++        if (old->key.dev != dir->key.dev || old->key.ino != dir->key.ino) continue;
++        if (dir_cache_key_equal( &old->key, &dir->key )) return 0;
++        cache->bytes -= old->bytes;
++        dir_cache_free( old );
++        cache->dirs[i] = cache->dirs[--cache->count];
++        break;
++    }
++    while (cache->count && (cache->count >= DIR_CACHE_MAX_DIRS || cache->bytes + dir->bytes > DIR_CACHE_MAX_BYTES))
++    {
++        unsigned i, lru = 0;
++        for (i = 1; i < cache->count; i++) if (cache->dirs[i]->used < cache->dirs[lru]->used) lru = i;
++        cache->bytes -= cache->dirs[lru]->bytes;
++        dir_cache_free( cache->dirs[lru] );
++        cache->dirs[lru] = cache->dirs[--cache->count];
++    }
++    dir->used = ++cache->clock;
++    cache->dirs[cache->count++] = dir;
++    cache->bytes += dir->bytes;
++    return 1;
++}
++
++#endif /* DIR_CACHE_H */
+diff --git a/dlls/ntdll/unix/file.c b/dlls/ntdll/unix/file.c
+index 51581a4..18be292 100644
+--- a/dlls/ntdll/unix/file.c
++++ b/dlls/ntdll/unix/file.c
+@@ -135,6 +135,9 @@
+ #include "wine/list.h"
+ #include "wine/debug.h"
+ #include "unix_private.h"
++#ifdef __APPLE__
++#include "dir_cache.h"
++#endif
+ 
+ WINE_DEFAULT_DEBUG_CHANNEL(file);
+ WINE_DECLARE_DEBUG_CHANNEL(winediag);
+@@ -2672,15 +2675,129 @@ NTSTATUS WINAPI NtQueryDirectoryFile( HANDLE handle, HANDLE event, PIO_APC_ROUTI
+ }
+ 
+ 
++#ifdef __APPLE__
++
++static pthread_mutex_t dir_cache_mutex = PTHREAD_MUTEX_INITIALIZER;
++static struct dir_cache dir_cache;
++
++static struct dir_cache_key get_dir_cache_key( const struct stat *st )
++{
++    struct dir_cache_key key = { .dev = st->st_dev, .ino = st->st_ino,
++                                 .mtime_sec = st->st_mtimespec.tv_sec, .mtime_nsec = st->st_mtimespec.tv_nsec,
++                                 .ctime_sec = st->st_ctimespec.tv_sec, .ctime_nsec = st->st_ctimespec.tv_nsec };
++    return key;
++}
++
++/***********************************************************************
++ *           read_dir_cache_entry
++ *
++ * Read the listing of a directory. Return NULL if it can't be read completely.
++ */
++static struct dir_cache_dir *read_dir_cache_entry( int root_fd, const char *unix_name, const struct dir_cache_key *key )
++{
++    struct dir_cache_dir *dir;
++    WCHAR buffer[MAX_DIR_ENTRY_LEN];
++    struct dirent *de;
++    BOOL ok = TRUE;
++    DIR *d;
++    int i, fd, len;
++
++    if (!(dir = dir_cache_new( key, get_dir_case_sensitivity( root_fd, unix_name )))) return NULL;
++    if (!dir->case_sensitive) return dir;
++
++    if ((fd = openat( root_fd, unix_name, O_RDONLY )) == -1) goto failed;
++    if (!(d = fdopendir( fd )))
++    {
++        close( fd );
++        goto failed;
++    }
++    while (ok)
++    {
++        errno = 0;
++        if (!(de = readdir( d )))
++        {
++            ok = !errno;
++            break;
++        }
++        if ((len = ntdll_umbstowcs( de->d_name, strlen(de->d_name), buffer, MAX_DIR_ENTRY_LEN )) < 0) continue;
++        for (i = 0; i < len; i++) buffer[i] = ntdll_towupper( buffer[i] );
++        ok = dir_cache_add( dir, de->d_name, buffer, len );
++    }
++    closedir( d );
++    if (ok) return dir;
++
++failed:
++    dir_cache_free( dir );
++    return NULL;
++}
++
++
++/***********************************************************************
++ *           find_file_in_cached_dir
++ *
++ * Case-insensitive search in a directory through the cache, unix_name ends at pos - 1.
++ * Return 1 if found (appended to unix_name at pos), 0 if it isn't there, -1 if the cache can't tell.
++ */
++static int find_file_in_cached_dir( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
++                                    const struct stat *dir_st )
++{
++    struct dir_cache_key key, new_key;
++    struct dir_cache_dir *dir;
++    WCHAR upper[MAX_DIR_ENTRY_LEN];
++    BOOL is_new = FALSE, keep = FALSE;
++    const char *found;
++    struct timespec now;
++    struct stat st;
++    int i, ret = 0;
++
++    if (length > MAX_DIR_ENTRY_LEN) return -1;
++    if (dir_st) st = *dir_st;
++    else if (fstatat( root_fd, unix_name, &st, 0 )) return -1;
++    if (!S_ISDIR( st.st_mode )) return -1;
++    key = get_dir_cache_key( &st );
++    for (i = 0; i < length; i++) upper[i] = ntdll_towupper( name[i] );
++
++    mutex_lock( &dir_cache_mutex );
++    if (!(dir = dir_cache_get( &dir_cache, &key )))
++    {
++        mutex_unlock( &dir_cache_mutex );
++        if (!(dir = read_dir_cache_entry( root_fd, unix_name, &key ))) return -1;
++
++        /* keep it unless the directory has changed, or could change without a new time */
++        clock_gettime( CLOCK_REALTIME, &now );
++        if (!fstatat( root_fd, unix_name, &st, 0 ))
++        {
++            new_key = get_dir_cache_key( &st );
++            keep = dir_cache_key_equal( &key, &new_key ) && !dir_cache_racy( &key, now.tv_sec, now.tv_nsec );
++        }
++        mutex_lock( &dir_cache_mutex );
++        is_new = TRUE;
++    }
++    if (dir->case_sensitive && (found = dir_cache_find( dir, upper, length )))
++    {
++        unix_name[pos - 1] = '/';
++        strcpy( unix_name + pos, found );
++        ret = 1;
++    }
++    if (is_new && (!keep || !dir_cache_put( &dir_cache, dir ))) dir_cache_free( dir );
++    mutex_unlock( &dir_cache_mutex );
++    return ret;
++}
++
++#endif  /* __APPLE__ */
++
++
+ /***********************************************************************
+  *           find_file_in_dir
+  *
+  * Find a file in a directory the hard way, by doing a case-insensitive search.
+  * The file found is appended to unix_name at pos.
+  * There must be at least MAX_DIR_ENTRY_LEN+2 chars available at pos.
++ * dir_st is the stat data of the directory if the caller has it. If missing is set, the caller knows that
++ * there is no file with exactly this name.
+  */
+ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const WCHAR *name, int length,
+-                                  BOOLEAN check_case )
++                                  BOOLEAN check_case, const struct stat *dir_st, BOOL missing )
+ {
+     WCHAR buffer[MAX_DIR_ENTRY_LEN];
+     BOOLEAN is_name_8_dot_3;
+@@ -2696,7 +2813,7 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
+     if (ret >= 0 && ret <= MAX_DIR_ENTRY_LEN)
+     {
+         unix_name[pos + ret] = 0;
+-        if (!fstatat( root_fd, unix_name, &st, 0 )) return STATUS_SUCCESS;
++        if (!missing && !fstatat( root_fd, unix_name, &st, 0 )) return STATUS_SUCCESS;
+     }
+     if (check_case) goto not_found;  /* we want an exact match */
+ 
+@@ -2710,6 +2827,16 @@ static NTSTATUS find_file_in_dir( int root_fd, char *unix_name, int pos, const W
+     is_name_8_dot_3 = is_name_8_dot_3 && length >= 8 && name[4] == '~';
+ #endif
+ 
++#ifdef __APPLE__
++    if (!is_name_8_dot_3)
++    {
++        switch (find_file_in_cached_dir( root_fd, unix_name, pos, name, length, dir_st ))
++        {
++        case 1: return STATUS_SUCCESS;
++        case 0: goto not_found;
++        }
++    }
++#endif
+     if (!is_name_8_dot_3 && !get_dir_case_sensitivity( root_fd, unix_name )) goto not_found;
+ 
+     /* now look for it through the directory */
+@@ -3260,7 +3387,8 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
+     unsigned int name_len = (attr->ObjectName->Length / sizeof(WCHAR)) - nt_pos;
+     NTSTATUS status;
+     int ret;
+-    struct stat st;
++    struct stat st, dir_st;
++    BOOL last_only = FALSE;
+     char *unix_name = *buffer;
+     const WCHAR *ptr, *end;
+ 
+@@ -3309,6 +3437,27 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
+     if (is_unix && (disposition == FILE_OPEN || disposition == FILE_OVERWRITE))
+         return STATUS_OBJECT_NAME_NOT_FOUND;
+ 
++    /* if everything up to the last component exists with this exact name, only search for the last one */
++
++    if (!is_unix && ret >= 0 && ret < unix_len - pos - 1)
++    {
++        char *slash = strrchr( unix_name + pos, '/' );
++
++        for (ptr = name + name_len; ptr > name && ptr[-1] != '\\'; ptr--) /* nothing */;
++        if (slash > unix_name + pos && ptr > name && ptr < name + name_len)
++        {
++            *slash = 0;
++            if (!fstatat( root_fd, unix_name, &dir_st, 0 ) && S_ISDIR( dir_st.st_mode ))
++            {
++                last_only = TRUE;
++                pos = slash - unix_name;
++                nt_pos += ptr - name;
++                name_len -= ptr - name;
++                name = ptr;
++            }
++        }
++    }
++
+     /* now do it component by component */
+ 
+     while (name_len)
+@@ -3332,7 +3481,8 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
+             unix_name = *buffer = new_name;
+         }
+ 
+-        status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix );
++        status = find_file_in_dir( root_fd, unix_name, pos, name, end - name, is_unix,
++                                   last_only ? &dir_st : NULL, last_only );
+ 
+         /* try to resolve it as a reparse point */
+         if (status == STATUS_OBJECT_NAME_NOT_FOUND && (reparse_name = malloc( (end - name + 1) * sizeof(WCHAR) )))
+@@ -3344,11 +3494,13 @@ static NTSTATUS lookup_unix_name( int root_fd, OBJECT_ATTRIBUTES *attr, UNICODE_
+ 
+             if (!name_len && open_reparse)
+             {
+-                status = find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix );
++                status = find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix,
++                                           last_only ? &dir_st : NULL, FALSE );
+             }
+             else
+             {
+-                if (!find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix )
++                if (!find_file_in_dir( root_fd, unix_name, pos, reparse_name, end - name + 1, is_unix,
++                                       last_only ? &dir_st : NULL, FALSE )
+                     && (reparse_fd = openat( root_fd, unix_name, O_RDONLY )) >= 0)
+                 {
+                     status = resolve_reparse_point( reparse_fd, root_fd, attr, nt_name, nt_pos, next - name, buffer,
+-- 
+2.54.0 (Apple Git-157)
+
