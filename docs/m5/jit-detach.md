@@ -89,7 +89,7 @@ enabling JIT again before the start tops it up.
 ## 5. Cost
 
 Prepared pages are dirty at once, touched by Box64 or not: preparing writes to each one. 64 MB took the footprint from 17
-to 81 MB (`docs/perf/jit-pool.md`). So a pool costs its full size from the start.
+to 81 MB (`docs/spikes/M2-signed-code-results.md`). So a pool costs its full size from the start.
 
 | Pool | Memory | StikDebug (about 470 MB/s, from 8 MB in 0.017 s) | lldb over USB (0.70 ms per page) |
 |---|---|---|---|
