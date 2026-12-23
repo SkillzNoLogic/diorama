@@ -145,7 +145,7 @@ is what the phone runs.
 | What | State | To test |
 |---|---|---|
 | **Let the debugger go** (JIT screen; `-wine-jit=pool`) | works on the phone with lldb: 99 % speed, Steam starts a game in 19 s instead of 54 | with StikDebug, long sessions, a pool that runs out, the switch itself. It takes 110 MB, with Steam 500 MB, only while switched on |
-| **Built-in JIT helper**, pairing on the phone | compiled and Mac-tested only; left out of normal builds | `scripts/bootstrap-idevice.sh`, then `WINIOS_JIT_HELPER=1 scripts/device-build.sh ...`. **Ask the owner first:** it registers a second App ID on their account. They need LocalDevVPN and pair once by hand |
+| **Built-in JIT helper**, pairing on the phone | compiled and Mac-tested only; left out of normal builds | `scripts/bootstrap-idevice.sh`, then `WINIOS_JIT_HELPER=1 scripts/device-build.sh ...`. It registers a second App ID on the owner's account (they agreed, 2026-12-23). They need LocalDevVPN and pair once by hand |
 | Sword comparison without a debugger | stopped, to be done with the rest of this list | normal against `BOX64_LRCPC=1 BOX64_DYNAREC_STRONGMEM=1`; judge the pictures by eye, the poses differ in this mode |
 
 ### Phone test queue, 2026-12-23 (only once the owner says that the phone is free)
