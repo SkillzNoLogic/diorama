@@ -152,4 +152,8 @@ Wine starts).
 `STRONGMEM=1` on the phone (Doom, `-noblit`): off 961 fps, barriers 586, LRCPC2 459 with the debugger attached and 530 without
 (the other two are the same either way). So LRCPC2 is slower than barriers on this chip, the opposite of the Mac (M2 Pro: 125, 325, 504).
 
+**The setting "Let the debugger go"** (run with `-jitPool YES`, which is how the app reads the switch; the switch itself wasn't
+tapped): Doom 58 fps on and off. Steam to Deepest Sword's window, from the launch: 28 to 29 s on (3 of 3 starts), 48 to 57 s off
+(6 starts). About 20 s of the 28 are lldb preparing 512 MB over USB.
+
 Not run yet: StikDebug and the built-in helper with a pool, long sessions, a pool that runs out.

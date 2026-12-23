@@ -499,3 +499,14 @@ not usable on MoltenVK. Wine's vkd3d is the one to try.
 4. MoltenVK in the acknowledgements screen.
 5. A Mac run of the whole Windows path (host Wine with Vulkan), if a phone is not at hand.
 6. FNA3D Vulkan with a 64-bit FNA test program.
+
+## Format lists for render targets on the phone (2026-12-23, iPhone 18 Pro)
+
+Deepest Sword's title, `WINIOS_GFX_LOG=1`, three starts each way in turn, both at 60 fps:
+
+| | GPU time per frame |
+|---|---|
+| any view format (`WINIOS_NO_FORMAT_LIST=1`, as before) | 1.19 to 1.21 ms |
+| listed formats (default now) | 1.02 ms (about 15 % less) |
+
+`viewformats-x86_64.exe` (tests/pe-winefix): 0 failures both ways. `WINIOS_MAX_FPS=30` holds 30.0 fps.

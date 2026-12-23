@@ -1,0 +1,62 @@
+From 3c79303174d979b848bf67fad69a8a22b7533b5c Mon Sep 17 00:00:00 2001
+From: SkillzNoLogic <ar.filmstudios85@gmail.com>
+Date: Wed, 23 Dec 2026 19:03:19 +1100
+Subject: [PATCH] ntdll: Store the control message options before a receive can
+ be completed
+
+sock_recv() stored them after the server call. When the data came in between, async_recv_proc() ran from the
+signal first and left out the TOS and ECN of the message.
+
+Co-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>
+---
+ dlls/ntdll/unix/socket.c | 9 ++++++++-
+ 1 file changed, 8 insertions(+), 1 deletion(-)
+
+diff --git a/dlls/ntdll/unix/socket.c b/dlls/ntdll/unix/socket.c
+index 2b27a1d..f88b009 100644
+--- a/dlls/ntdll/unix/socket.c
++++ b/dlls/ntdll/unix/socket.c
+@@ -25,6 +25,8 @@
+ #include "config.h"
+ #include <assert.h>
+ #include <errno.h>
++#include <pthread.h>
++#include <signal.h>
+ #include <stdint.h>
+ #include <sys/types.h>
+ #include <sys/socket.h>
+@@ -1050,6 +1052,7 @@ static NTSTATUS sock_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
+     BOOL nonblocking;
+     unsigned int i, status;
+     ULONG options;
++    sigset_t sigset;
+ 
+     for (i = 0; i < async->count; ++i)
+     {
+@@ -1060,18 +1063,22 @@ static NTSTATUS sock_recv( HANDLE handle, HANDLE event, PIO_APC_ROUTINE apc, voi
+         }
+     }
+ 
++    /* If the data comes in now, the server interrupts this thread to call async_recv_proc(). That needs
++     * ctrlrecv_options, so keep the signal back until it is stored. */
++    pthread_sigmask( SIG_BLOCK, &server_block_set, &sigset );
+     SERVER_START_REQ( recv_socket )
+     {
+         req->force_async = force_async;
+         req->async  = server_async( handle, &async->io, event, apc, apc_user, iosb_client_ptr(io) );
+         req->oob    = !!(async->unix_flags & MSG_OOB);
+-        status = wine_server_call( req );
++        status = server_call_unlocked( req );
+         wait_handle = wine_server_ptr_handle( reply->wait );
+         options     = reply->options;
+         nonblocking = reply->nonblocking;
+         async->ctrlrecv_options = reply->ctrlrecv_options;
+     }
+     SERVER_END_REQ;
++    pthread_sigmask( SIG_SETMASK, &sigset, NULL );
+ 
+     /* the server currently will never succeed immediately */
+     assert(status == STATUS_ALERTED || status == STATUS_PENDING || NT_ERROR(status));
+-- 
+2.54.0 (Apple Git-157)
+
