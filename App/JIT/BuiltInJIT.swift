@@ -12,8 +12,12 @@ enum JITMethod: String, CaseIterable, Identifiable {
     var id: String { rawValue }
     var label: String { self == .stikDebug ? "StikDebug" : "Built-in (experimental)" }
 
+    /// Whether this build was made with the helper (project-jit-helper.yml). Without it there is no choice to show.
+    static let hasHelper = Bundle.main.object(forInfoDictionaryKey: "WiniOSJITHelper") as? String == "1"
+
     static var current: JITMethod {
-        UserDefaults.standard.string(forKey: key).flatMap(JITMethod.init(rawValue:)) ?? .stikDebug
+        guard hasHelper else { return .stikDebug }
+        return UserDefaults.standard.string(forKey: key).flatMap(JITMethod.init(rawValue:)) ?? .stikDebug
     }
 }
 

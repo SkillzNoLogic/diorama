@@ -70,5 +70,7 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
+	<key>WiniOSJITHelper</key>
+	<string>$(WINIOS_JIT_HELPER)</string>
 </dict>
 </plist>

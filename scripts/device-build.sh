@@ -5,7 +5,8 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 DEV="$1"; TEAM="$2"
 mkdir -p build
-xcodegen generate --quiet
+SPEC=project.yml; [ "${WINIOS_JIT_HELPER:-0}" = 1 ] && SPEC=project-jit-helper.yml   # built-in JIT: off by default
+xcodegen generate --quiet --spec "$SPEC"
 xcodebuild -project WiniOS.xcodeproj -scheme WiniOS -configuration Debug \
   -destination "id=$DEV" -derivedDataPath build/DeviceData \
   -allowProvisioningUpdates DEVELOPMENT_TEAM="$TEAM" CODE_SIGN_STYLE=Automatic \

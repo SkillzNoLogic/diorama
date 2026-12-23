@@ -28,7 +28,10 @@ struct JITStatusView: View {
     @State private var runNote: String?
     @State private var runStarted = false
     @State private var logs: [DiagnosticLogs] = []
-    @AppStorage(JITMethod.key) private var method = JITMethod.stikDebug
+    @AppStorage(JITMethod.key) private var savedMethod = JITMethod.stikDebug
+    @AppStorage(RunStarter.jitPoolKey) private var letDebuggerGo = false
+
+    private var method: JITMethod { JITMethod.hasHelper ? savedMethod : .stikDebug }
 
     private var attachedText: String {
         jit.debuggerAttached ? "Yes" : jit.wasDebugged ? "No (was attached, has left)" : "No"
@@ -56,12 +59,18 @@ struct JITStatusView: View {
             }
 
             Section {
-                Picker("JIT method", selection: $method) {
+                Toggle("Let the debugger go", isOn: $letDebuggerGo)
+            } footer: {
+                Text("Experimental. Sets aside all memory for translated code before a program starts, then the debugger leaves. Uses about 110 MB more memory, with Steam about 500 MB. ARM64 programs you import keep the debugger. Applies from the next start of a program.")
+            }
+
+            if JITMethod.hasHelper { Section {
+                Picker("JIT method", selection: $savedMethod) {
                     ForEach(JITMethod.allCases) { Text($0.label).tag($0) }
                 }
             } footer: {
                 if method == .builtIn { Text("Not yet proven on a device. If it doesn't work, switch back to StikDebug.") }
-            }
+            } }
             if method == .builtIn { BuiltInJITSection() }
 
             Section {

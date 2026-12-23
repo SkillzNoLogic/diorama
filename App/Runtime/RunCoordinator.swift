@@ -27,6 +27,9 @@ struct RunOptions {
 
 @MainActor
 enum RunStarter {
+    /// Setting "Let the debugger go" (JIT screen), off by default.
+    nonisolated static let jitPoolKey = "jitPool"
+
     /// Wine's default classes (err, fixme) plus one line per loaded DLL: small, and the
     /// first thing needed when a program doesn't start.
     nonisolated static let defaultWinedebug = "+loaddll"
@@ -96,6 +99,8 @@ enum RunStarter {
         request.winedebug = options.winedebug ?? defaultWinedebug
         request.logPath = log.path
         request.jitMode = options.jitMode
+        // Off unless switched on (JIT screen): the memory for it counts as used from the start.
+        wi_wine_set_jit_pool(UserDefaults.standard.bool(forKey: Self.jitPoolKey), 0)
         request.jitReserveMB = options.jitReserveMB
         request.serverDebug = options.serverDebug
         // An included program with a display of its own (Minesweeper) gets it unless the

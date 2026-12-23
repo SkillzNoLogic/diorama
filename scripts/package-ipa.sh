@@ -8,7 +8,8 @@ BUILD="build"
 mkdir -p "$BUILD"
 
 command -v xcodegen >/dev/null || { echo "xcodegen missing: brew install xcodegen" >&2; exit 1; }
-xcodegen generate --quiet
+SPEC=project.yml; [ "${WINIOS_JIT_HELPER:-0}" = 1 ] && SPEC=project-jit-helper.yml   # built-in JIT: off by default
+xcodegen generate --quiet --spec "$SPEC"
 
 xcodebuild -project WiniOS.xcodeproj -scheme WiniOS -configuration "$CONFIG" \
   -sdk iphoneos -destination 'generic/platform=iOS' \
@@ -21,15 +22,19 @@ APP="$BUILD/DerivedData/Build/Products/$CONFIG-iphoneos/WiniOS.app"
 
 # The built-in JIT needs its helper, with the debugger library in it.
 HELPER="PlugIns/DioramaJITHelper.appex"
-nm "$APP/$HELPER/DioramaJITHelper" 2>/dev/null | grep debug_proxy_connect_rsd > /dev/null || {
-  echo "The JIT helper is missing or has no debugger library: run scripts/bootstrap-idevice.sh first" >&2; exit 1; }
+if [ "$SPEC" = project-jit-helper.yml ]; then
+  nm "$APP/$HELPER/DioramaJITHelper" 2>/dev/null | grep debug_proxy_connect_rsd > /dev/null || {
+    echo "The JIT helper is missing or has no debugger library: run scripts/bootstrap-idevice.sh first" >&2; exit 1; }
+else
+  rm -rf "$APP/$HELPER"    # left over from an earlier build with it
+fi
 
 rm -rf "$BUILD/Payload" "$BUILD/Diorama.ipa"
 mkdir -p "$BUILD/Payload"
 cp -R "$APP" "$BUILD/Payload/"
 # Signed ad hoc (no certificate, no account): this only records which entitlements the app asks for, above all
 # increased-memory-limit, so that a sideloader can see them. It signs the app again with the user's Apple ID.
-codesign --force --sign - --entitlements App/JITHelper/JITHelper.entitlements "$BUILD/Payload/WiniOS.app/$HELPER"
+[ ! -d "$BUILD/Payload/WiniOS.app/$HELPER" ] || codesign --force --sign - --entitlements App/JITHelper/JITHelper.entitlements "$BUILD/Payload/WiniOS.app/$HELPER"
 codesign --force --sign - --entitlements App/Resources/WiniOS-FreeTeam.entitlements "$BUILD/Payload/WiniOS.app"
 (cd "$BUILD" && zip -qry Diorama.ipa Payload)
 rm -rf "$BUILD/Payload"

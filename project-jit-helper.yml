@@ -1,0 +1,30 @@
+# project.yml plus the built-in JIT's helper extension. Used by scripts/device-build.sh and
+# scripts/package-ipa.sh with WINIOS_JIT_HELPER=1; off by default until it has run on a device
+# (HANDOFF.md). The extension needs a second App ID on the Apple account that signs the app.
+include: project.yml
+settings:
+  base:
+    WINIOS_JIT_HELPER: "1"
+targets:
+  WiniOS:
+    dependencies:
+      - target: DioramaJITHelper      # embedded in PlugIns/
+  # The built-in JIT's debugger (App/JIT/BuiltInJIT.swift): a process of its own, because a
+  # process can't debug itself. Links libidevice_ffi.a from scripts/bootstrap-idevice.sh; without
+  # it the helper still builds and says so when it is asked.
+  DioramaJITHelper:
+    type: app-extension
+    platform: iOS
+    sources:
+      - path: App/JITHelper
+      - path: App/JIT/JITHelperMessages.swift
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: $(WINIOS_BUNDLE_ID).JITHelper
+        INFOPLIST_FILE: App/JITHelper/Info.plist
+        CODE_SIGN_ENTITLEMENTS: App/JITHelper/JITHelper.entitlements
+        GENERATE_INFOPLIST_FILE: NO
+        TARGETED_DEVICE_FAMILY: "1,2"
+        SWIFT_INCLUDE_PATHS: $(SRCROOT)/build/idevice/out
+        LIBRARY_SEARCH_PATHS: $(SRCROOT)/build/idevice/out
+        SKIP_INSTALL: YES
