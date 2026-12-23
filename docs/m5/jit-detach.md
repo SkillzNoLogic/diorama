@@ -149,7 +149,7 @@ Wine starts).
 | Memory | +111 MB for the 128 MB pool, +496 MB for 512 MB |
 | Preparing over USB with lldb | 128 MB 4.6 to 5.8 s, 512 MB 16.7 s |
 
-`STRONGMEM=1` on the phone (Doom, `-noblit`): barriers 586 fps, LRCPC2 459 fps, off 961 fps, the same with and without a debugger for
-the first and the last. So LRCPC2 is slower than barriers on this chip, the opposite of the Mac (M2 Pro: 125, 325, 504).
+`STRONGMEM=1` on the phone (Doom, `-noblit`): off 961 fps, barriers 586, LRCPC2 459 with the debugger attached and 530 without
+(the other two are the same either way). So LRCPC2 is slower than barriers on this chip, the opposite of the Mac (M2 Pro: 125, 325, 504).
 
 Not run yet: StikDebug and the built-in helper with a pool, long sessions, a pool that runs out.
