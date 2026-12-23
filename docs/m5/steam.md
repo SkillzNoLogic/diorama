@@ -311,3 +311,16 @@ has to be measured on the phone (`-wine-stacks-at=`).
 web helper is ended, when `console_log.txt` has `chrome_ipc_client.cpp (1195) : m_hCEFHandle != INVALID_PROCESS_HANDLE`; a thread that also
 does Steam's networking loads `crashhandler64.dll` just before. The runs before `0044` had it as well; there the assertion about
 `GetAdaptersAddresses` is a candidate, which `0047` may end. Not proven.
+
+## 13. On the phone, 2026-12-23 (`0046`-`0048`, Release build 0.1.0)
+
+| Checked | Result |
+|---|---|
+| Steam's window | store page drawn at 75 s, signed in |
+| `GetAdaptersAddresses failed` in `cef_log.txt` | gone; no "no route table" line, so iOS answers the query |
+| `directmanipulation.dll` | loads, the window is drawn as before |
+| Web helper's first start | **ended with 0x80000003** at 16 s: no room for a 32 GB block. Steam started it again at 25 s and that one stayed. Open |
+| Deepest Sword, normal settings | 2 of 2 reach the title screen at 60 fps, sword in the ground both times |
+| `gldriverquery64.exe` exit code 2; the 32-bit driver queries 0xc0000017; `conhost.exe` 0xc0000135 | no visible effect |
+
+Not run yet: the Play button, the comparison of Box64 settings (`sword3.sh`), stacks during the start.

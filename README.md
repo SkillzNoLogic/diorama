@@ -29,6 +29,7 @@ Windows environments that each have their own `C:` drive, like CrossOver on the 
 6. [Usage guide](#usage-guide)
 7. [Controls and input](#controls-and-input)
 8. [Example: play Doom (Freedoom)](#example-play-doom-freedoom)
+   and [Steam](#example-steam)
 9. [Performance](#performance)
 10. [Limitations](#limitations)
 11. [Troubleshooting](#troubleshooting)
@@ -53,6 +54,9 @@ Windows environments that each have their own `C:` drive, like CrossOver on the 
 | **.NET programs** (Wine Mono) | ✅ |
 | Wine's own accessories built in: Notepad, WordPad, Minesweeper, File Manager, regedit, winecfg, Task Manager. They run at full speed with no JIT | ✅ |
 | The app stays open with an end screen when a program closes or crashes | ✅ |
+| **Several Windows programs at once** and programs that start other programs (up to 6) | ✅ |
+| **Another program after the first**, without restarting the app | ✅ |
+| **Steam** (the official client): sign in, store and library, start an installed game. Tested with one game ([how](#example-steam)) | ✅ experimental |
 | Program runs that worked on the phone include Notepad++ x64, PuTTY x64, SumatraPDF x64 and Crispy Doom x64 | ✅ |
 
 ### Graphics and sound
@@ -76,22 +80,23 @@ Windows environments that each have their own `C:` drive, like CrossOver on the 
 | `D:` drive is the app's **Documents** folder, which appears as the Diorama folder in the Files app | ✅ |
 | **Logs** of every run, with a Last run summary and sharing | ✅ |
 | Per-game speed profiles for Box64 (for example, Doom gets faster settings automatically) | 🧪 |
-| Root certificates (Mozilla's set) in every bottle, so programs can check HTTPS certificates | 🧪 |
-| HTTPS from Windows programs through GnuTLS, including TLS 1.3 | 🧪 |
+| Root certificates (Mozilla's set) in every bottle, so programs can check HTTPS certificates | ✅ |
+| HTTPS from Windows programs through GnuTLS | ✅ |
 
 ### Input
 
-Everything below is wired through one input hub. Scripted touches and keys ran on the phone.
-Real fingers, keyboards, mice and controllers have not been tested by a person yet.
+Everything below is wired through one input hub. Playing by touch with real fingers works on the phone
+(Doom, and joysticks made in the Input Builder). "Scripted" means tested with scripted touches only.
 
 | Feature | Status |
 |---|---|
 | **Tap, drag and long-press** on the desktop act as the mouse; two-finger drag is the wheel | ✅ |
 | **iOS keyboard with a key bar:** Esc, Tab, Ctrl, Alt, Shift and the arrows | ✅ |
 | **Full PC keyboard** on screen, with F-keys, numpad and several keys held at once | ✅ scripted |
-| **Touch controls:** buttons, 4-way, 8-way or analogue joysticks, and a mouse-look area | ✅ scripted |
-| **Ready-made Doom controls**, picked automatically for Doom programs | ✅ scripted |
-| **Input Builder:** design your own on-screen layout, save it as a profile, and assign it to a program | 🧪 (ran in the Mac build of the app) |
+| **Touch controls:** buttons, 4-way, 8-way or analogue joysticks, and a mouse-look area | ✅ |
+| **Ready-made Doom controls**, picked automatically for Doom programs | ✅ |
+| **Input Builder:** design your own on-screen layout, save it as a profile, and assign it to a program | ✅ |
+| **Crosshair** over any game, from the ⋯ menu | ✅ drawn on the phone; the menu itself 🧪 |
 | Profile **import and export** as `.winios-profile.json` | 🧪 |
 | **Bluetooth keyboard** (122 keys, left and right modifiers, key repeat) | 🧪 |
 | **Mouse**: moves, 5 buttons, scroll, mouse capture for games (pointer lock on iPad) | 🧪 |
@@ -105,13 +110,10 @@ Rough order of priority. Nothing here works yet unless marked 🧪.
 
 | Feature | Where it stands |
 |---|---|
-| **Several Windows programs at once** (launchers, installers, child processes) | 🧪 Prototype works on the Mac (16/16 tests). App integration is next, about 4 weeks to the phone. This is the biggest missing piece |
-| **Steam** (the official client) | 🧪 Steam's login window draws on the Mac through our x64 path, but its web helper still restarts every 30–80 s. Needs the multi-process work above |
-| **steamcmd downloads** of games you own, with login and Steam Guard screens in the app | 🧪 The 64-bit steamcmd runs and downloads correctly on the Mac; the app screens are not built |
-| **Faster no-JIT mode** | 🧪 About twice as fast on Doom on the Mac (interpreter patches 0021–0025). Phone test pending |
-| **Cheaper x64→Windows calls** | 🧪 20–45 % cheaper on the Mac (Box64 0011–0014). Phone test pending |
+| **More Steam games** | Only Deepest Sword has been tried. No Steam overlay |
+| **steamcmd downloads** of games you own, with login and Steam Guard screens in the app | steamcmd runs and downloads on the phone; the app screens are not built |
 | Native ARM builds of common game libraries (SDL2 first), so less code needs translating | 🔜 SDL2 built, not measured |
-| **Installers**: `.msi` and `setup.exe` | 🔜 Needs multi-process |
+| **Installers**: `.msi` and `setup.exe` | 🔜 Programs can start other programs now; installers have not been tried |
 | Component recipes: DirectX extras, core fonts, more runtimes (like winetricks) | 🔜 |
 | **32-bit Windows programs** (WoW64) | 🔜 Experimental. A 32-bit console program ran on the phone; windowed programs need weeks of work. Hard on iOS because nothing can be mapped below 4 GB |
 | DirectInput controllers (older games) | 🔜 XInput works; DirectInput needs its own backend |
@@ -131,8 +133,9 @@ Rough order of priority. Nothing here works yet unless marked 🧪.
 | For fast x64 (recommended) | **StikDebug**, plus Developer Mode on the device (see [JIT](#turning-on-jit-fast-mode)) |
 | To build | A Mac with Apple Silicon and Xcode (iOS 27 SDK). Homebrew `xcodegen`, `bison`, `flex` and `autoconf`. About **40 GB** free disk for a full build |
 
-There is no pre-built download. The repository is private and has no releases, so you build the
-IPA yourself ([Building from source](#building-from-source-developers)).
+A pre-built, unsigned IPA is on the [Releases page](https://github.com/SkillzNoLogic/diorama/releases)
+(you need access to this private repository). You can also build it yourself
+([Building from source](#building-from-source-developers)).
 
 ---
 
@@ -140,12 +143,9 @@ IPA yourself ([Building from source](#building-from-source-developers)).
 
 ### With Sideloadly (for users)
 
-1. Build the IPA on the Mac (full steps in [Building from source](#building-from-source-developers)):
-   ```sh
-   scripts/stage-all.sh --x64 --apps --dotnet    # put Wine, Box64, fonts and runtimes into the app
-   scripts/package-ipa.sh                        # → build/Diorama.ipa (about 135 MB)
-   ```
-2. Open **Sideloadly** and connect the iPhone or iPad. Drag in `build/Diorama.ipa`, enter your
+1. Download `Diorama-<version>.ipa` from the [Releases page](https://github.com/SkillzNoLogic/diorama/releases),
+   or build it (see [Building from source](#building-from-source-developers)).
+2. Open **Sideloadly** and connect the iPhone or iPad. Drag in the IPA, enter your
    Apple ID and press Start.
 3. On the device, trust the developer: **Settings → General → VPN & Device Management**.
 4. Turn on **Developer Mode** (**Settings → Privacy & Security → Developer Mode**) and restart.
@@ -247,9 +247,7 @@ Installers don't run yet (see [Limitations](#limitations)).
 5. After **Hide Desktop**, **Running now → Show …** in the bottle returns you to the program.
 6. **End Session…** stops the program at once, and unsaved work is lost.
 
-> **One Windows program per app launch.** When the program ends, Diorama shows an end screen. Close
-> the app and open it again to run another program. Running several at once is
-> [upcoming](#upcoming-features).
+> When a program ends you can run another one without restarting the app.
 
 ### 5. Files and saving
 
@@ -345,7 +343,22 @@ files.
 | Top row | Menu (Esc), Enter, Yes (Y), Map (Tab) |
 | 1–7 | Weapons |
 
-On the phone this ran at 30 fps with JIT and 16.9 fps without JIT, before the latest speed work.
+On the phone this runs at a steady 35 fps with JIT, which is Doom's own speed limit.
+
+---
+
+## Example: Steam
+
+Experimental. Only Deepest Sword has been tried. JIT must be on.
+
+1. Install Steam on a Windows PC, start it once so that it updates, then exit it.
+2. Zip the whole `Steam` folder and put the zip into **Files → Diorama**. If you were signed in on
+   that PC the folder can hold your login, so don't share the zip, and delete it after the import.
+3. In a bottle, **Import → Program or Zip Archive…**, choose the zip, and add `steam.exe`.
+4. Set **Arguments** to `-noverifyfiles` and **Screen** to a fixed size of 1280 × 800.
+5. Turn on JIT, tap **Run**, and sign in in Steam's own window. Be patient: the start takes up to a minute.
+
+Steam's browser is closed while a game runs, which frees about 1 GB of memory, and comes back afterwards.
 
 ---
 
@@ -355,7 +368,8 @@ On the phone this ran at 30 fps with JIT and 16.9 fps without JIT, before the la
 |---|---|
 | x64 code with JIT, benchmark suite | ~46 % of native ARM speed. 49.5 % with the newest patches on the Mac 🧪 |
 | x64 code without JIT (interpreter) | Much slower. Newest patches halve Doom's CPU use on the Mac 🧪 |
-| Crispy Doom | 30 fps with JIT; 16.9 fps without |
+| Crispy Doom | steady 35 fps with JIT when playing (the game's own limit). Timed demo: 58 fps with JIT, 45 without |
+| Deepest Sword through Steam | about 60 fps with JIT |
 | Wine's own code (accessories, system DLLs) | Native speed, signed code, no JIT needed |
 
 Tips:
@@ -372,7 +386,9 @@ Measurements and ideas:
 
 | Limitation | Why |
 |---|---|
-| One Windows program per app launch; no child processes, so most installers and launchers (Steam) don't run yet | iOS apps can't start other processes (no `fork` or `exec`). Fix in progress: several Windows processes inside one app |
+| At most 6 Windows processes at once | iOS apps can't start other processes, so Diorama runs them all inside one app |
+| Deepest Sword sometimes starts with the sword stuck in the ground | Not understood yet. If the tip is in the ground on the title screen, restart the game |
+| No Steam overlay | It puts code into other programs, which can't work when they share one app |
 | JIT needs a debugger at every launch | iOS rule for sideloaded apps. Without JIT, x64 code uses the slower interpreter |
 | No 32-bit programs yet | iOS reserves all memory below 4 GB, where 32-bit programs must live. Experimental work exists |
 | No DirectInput controllers | Wine's controller stack needs driver processes. XInput works |
@@ -417,7 +433,7 @@ scripts/build-box64-ios.sh
 scripts/build-prefix-template.sh
 
 # stage into the app and package
-scripts/stage-all.sh --x64 --apps --dotnet
+WINE_SLOTS=6 scripts/stage-all.sh --x64 --apps --dotnet
 scripts/package-ipa.sh              # → build/Diorama.ipa
 xcodegen generate && open WiniOS.xcodeproj
 ```

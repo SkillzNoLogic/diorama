@@ -142,6 +142,10 @@ is what the phone runs.
 - Next: steamcmd, then Steam in the app (`WINE_SLOTS=6`).
 
 ### Phone test queue, 2026-12-23 (only once the owner says that the phone is free)
+**Status:** release **v0.1.0** (IPA on GitHub) is this build in Release configuration; the phone has it too, signed by Xcode.
+Items 1 to 3 have run (`docs/m5/steam.md` section 13): stress 2 of 2, multiproc 37 of 37, orphan 2 of 2 and one skip, Doom timed
+demo 58 fps with JIT and 45 without, `suspend_hang` passes without JIT. Still open: `suspend_hang` with JIT (under lldb it needs
+`-wine-env=EXC_ROUNDS=500 -wine-env=HANG_ROUNDS=1500`, or it runs out of time), items 4 to 6.
 1. Install the build with Wine patches 0046-0048 and the two new DLLs (`docs/m5/steam.md` section 12).
 2. Regression, not rerun since 0040: `multiproc`, orphan, stress, Doom; `exceptions-x86_64.exe suspend_hang`.
 3. Steam: is `GetAdaptersAddresses failed` gone from `cef_log.txt`? Any "no route table" line in Wine's log? Login window as before
