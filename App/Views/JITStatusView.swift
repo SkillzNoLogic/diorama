@@ -5,26 +5,30 @@ struct JITBanner: View {
     var body: some View {
         Label {
             VStack(alignment: .leading) {
-                Text(jit.debuggerAttached ? "JIT available" : "JIT not enabled")
+                Text(jit.available ? "JIT available" : "JIT not enabled")
                 Text(jit.debuggerAttached ? "Debugger attached"
+                     : jit.poolReady ? "Memory is prepared, no debugger needed"
                      : Runtime.hasSignedCode ? "Programs run in the slow mode. Tap for setup and tests"
                      : "Tap for setup steps")
                     .font(.caption).foregroundStyle(.secondary)
             }
         } icon: {
-            Image(systemName: jit.debuggerAttached ? "bolt.fill" : "bolt.slash")
-                .foregroundStyle(jit.debuggerAttached ? .green : .orange)
+            Image(systemName: jit.available ? "bolt.fill" : "bolt.slash")
+                .foregroundStyle(jit.available ? .green : .orange)
         }
     }
 }
 
 /// JIT status, and the checks that can be run on the phone without a Mac.
 struct JITStatusView: View {
+    /// Off when pushed from the setup check, which has a back button.
+    var showsDone = true
     @Environment(JITMonitor.self) private var jit
     @Environment(\.dismiss) private var dismiss
     @State private var runNote: String?
     @State private var runStarted = false
     @State private var logs: [DiagnosticLogs] = []
+    @AppStorage(JITMethod.key) private var method = JITMethod.stikDebug
 
     private var attachedText: String {
         jit.debuggerAttached ? "Yes" : jit.wasDebugged ? "No (was attached, has left)" : "No"
@@ -32,6 +36,7 @@ struct JITStatusView: View {
 
     private var modeText: String {
         if jit.debuggerAttached { return "JIT" }
+        if jit.poolReady { return "JIT from prepared memory (x64 programs)" }
         return Runtime.hasSignedCode ? "No JIT (interpreter)" : "Can't run programs"
     }
 
@@ -42,12 +47,22 @@ struct JITStatusView: View {
                 LabeledContent("Programs start with", value: modeText)
                 LabeledContent("Code-sign flags", value: String(format: "0x%08X", jit.codesignFlags))
                 if !jit.debuggerAttached {
-                    Button("Enable JIT via StikDebug") { jit.requestJITFromStikDebug() }
+                    Button(method == .stikDebug ? "Enable JIT via StikDebug" : "Enable JIT") { jit.requestJIT() }
+                        .disabled(method == .builtIn && (BuiltInJIT.shared.isWorking || BuiltInJIT.unavailable != nil))
                 }
-                if let note = jit.stikDebugNote { Text(note).font(.footnote).foregroundStyle(.secondary) }
+                if method == .stikDebug, let note = jit.stikDebugNote { Text(note).font(.footnote).foregroundStyle(.secondary) }
             } header: { Text("Status") } footer: {
                 Text("Updates by itself. Without a debugger only Diorama's own signed code runs: x86 programs go through the slow interpreter, and ARM64 programs you import can't start.")
             }
+
+            Section {
+                Picker("JIT method", selection: $method) {
+                    ForEach(JITMethod.allCases) { Text($0.label).tag($0) }
+                }
+            } footer: {
+                if method == .builtIn { Text("Not yet proven on a device. If it doesn't work, switch back to StikDebug.") }
+            }
+            if method == .builtIn { BuiltInJITSection() }
 
             Section {
                 Button(jit.jitTestRunning ? "Testing…" : "JIT test") { jit.runJITTest() }
@@ -75,11 +90,11 @@ struct JITStatusView: View {
 
             Section("Why JIT is needed") {
                 Text("The x86 translator generates code as it runs, and Windows programs aren't signed by Apple. iOS only lets a sideloaded app run such code while a debugger is attached.")
-                Text("1. Install StikDebug and pair it with this device.\n2. Tap Enable JIT via StikDebug above, or open StikDebug and enable JIT for Diorama (script: universal.js).\n3. Come back here. Debugger attached should say Yes.")
+                if method == .stikDebug { Text("1. Install StikDebug and pair it with this device.\n2. Tap Enable JIT via StikDebug above, or open StikDebug and enable JIT for Diorama (script: universal.js).\n3. Come back here. Debugger attached should say Yes.") }
             }
         }
         .navigationTitle("JIT")
-        .toolbar { Button("Done") { dismiss() } }
+        .toolbar { if showsDone { Button("Done") { dismiss() } } }
         .onAppear {
             jit.refresh()
             logs = DiagnosticLogs.read()

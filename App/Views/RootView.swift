@@ -5,6 +5,7 @@ struct RootView: View {
     @Environment(WineSession.self) private var session
     @State private var showNewBottle = false
     @State private var showJIT = false
+    @State private var showSetup = false
     @State private var showAbout = false
     @State private var showSettings = false     // input, graphics, sound, 32-bit, .NET (App/Input/SettingsView.swift)
     @State private var path: [UUID] = []
@@ -17,6 +18,7 @@ struct RootView: View {
             List {
                 Section {
                     JITBanner().onTapGesture { showJIT = true }
+                    SetupCheckBanner { showSetup = true }
                 }
                 if session.isRunning, !session.isPresented { runningSection }
                 Section("Bottles") {
@@ -60,6 +62,7 @@ struct RootView: View {
         .fullScreenCover(isPresented: $session.isPresented) { DesktopScreen().environment(session) }
         .sheet(isPresented: $showNewBottle) { NewBottleView().environment(store) }
         .sheet(isPresented: $showJIT) { NavigationStack { JITStatusView() } }
+        .sheet(isPresented: $showSetup) { NavigationStack { SetupCheckView() } }
         .sheet(isPresented: $showAbout) { NavigationStack { AboutView() } }
         .sheet(isPresented: $showSettings) { SettingsView().environment(InputSystem.shared) }
         .alert("Error", isPresented: Binding(get: { store.lastError != nil },
@@ -84,6 +87,7 @@ struct RootView: View {
                 case "about": showAbout = true
                 case "new-bottle": showNewBottle = true
                 case "jit": showJIT = true
+                case "setup": showSetup = true
                 case "settings", "input-profiles", "input-builder", "input-keyboard": showSettings = true
                 default: break
                 }

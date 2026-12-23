@@ -4,7 +4,7 @@ import UIKit
 /// Launch arguments for looking at the app's own screens without a person at the device
 /// (the Windows desktop has its own: -wine-shot= and friends in DesktopView.swift):
 ///   -ui-open=<bottle name or id>   start on that bottle's screen
-///   -ui-show=about|new-bottle|jit|logs|import:<path in Documents>|desktop-demo[:<screen>]
+///   -ui-show=about|new-bottle|jit|setup|logs|import:<path in Documents>|desktop-demo[:<screen>]
 ///                                  also present that screen (logs and import need -ui-open;
 ///                                  import runs a real import of the file or folder into the
 ///                                  bottle and stops at the sheet's list of programs)

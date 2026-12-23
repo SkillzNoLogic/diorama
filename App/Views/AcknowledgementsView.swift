@@ -75,6 +75,21 @@ struct Acknowledgement: Identifiable {
             about: "The x86-64 emulator (interpreter and dynamic recompiler), built as an ARM64EC emulator DLL for Wine. Copyright (c) 2020 ptitSeb and contributors.",
             files: ["Box64-MIT"]),
         Acknowledgement(
+            name: "idevice",
+            license: "MIT License; its Rust crates: MIT, Apache 2.0, ISC, BSD, CDLA-Permissive 2.0 and others",
+            about: "The connection to the device's own debugger, in the JIT helper (PlugIns/DioramaJITHelper.appex). By Jackson Coxson and contributors, https://github.com/jkcoxson/idevice. Built from the pinned commit in scripts/bootstrap-idevice.sh.",
+            files: ["idevice-licenses"]),
+        Acknowledgement(
+            name: "StikJIT",
+            license: "Mozilla Public License 2.0",
+            about: "The JIT helper's App/JITHelper/DeviceServices.swift comes from StikJIT (https://github.com/StikDebug/StikJIT) and stays under the MPL; its source is in the Diorama repository.",
+            files: ["MPL-2.0"]),
+        Acknowledgement(
+            name: "Porthole, Madeira, Playport",
+            license: "GNU GPL 3.0 or later",
+            about: "Parts of the built-in JIT: pairing with the device itself is from Porthole (copyright (C) 2026 the Porthole authors, https://github.com/tylerkaska112/Porthole), starting the helper and pairing in the background from Madeira (https://github.com/willfaust/madeira), connecting LocalDevVPN from Playport (https://github.com/playportdev/playport). All changed for Diorama; the changes are named in each file.",
+            files: ["WiniOS-GPL-3.0"]),
+        Acknowledgement(
             name: "FreeType",
             license: "FreeType License (FTL)",
             about: "Font rasteriser used by Wine's win32u. Portions of this software are copyright (c) The FreeType Project (www.freetype.org). All rights reserved.",
@@ -163,13 +178,15 @@ struct LicenseTextView: View {
     var header: String?
     let urls: [URL]
     var missing: [String] = []
+    @State private var pieces: [String] = []
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .leading, spacing: 16) {
+            LazyVStack(alignment: .leading, spacing: 16) {
                 if let header { Text(header) }
-                ForEach(urls, id: \.self) { url in
-                    Text((try? String(contentsOf: url, encoding: .utf8)) ?? (try? String(contentsOf: url, encoding: .isoLatin1)) ?? "")
+                // In pieces: one Text can't show the several thousand lines of the longest file.
+                ForEach(pieces.indices, id: \.self) { i in
+                    Text(pieces[i])
                         .font(.system(size: 10, design: .monospaced))
                         .textSelection(.enabled)
                 }
@@ -184,5 +201,19 @@ struct LicenseTextView: View {
         }
         .navigationTitle(title)
         .navigationBarTitleDisplayMode(.inline)
+        .onAppear { if pieces.isEmpty { pieces = urls.flatMap(Self.pieces(of:)) } }
+    }
+
+    /// The file's text, about 100 lines at a time, cut at empty lines.
+    private static func pieces(of url: URL) -> [String] {
+        let text = (try? String(contentsOf: url, encoding: .utf8)) ?? (try? String(contentsOf: url, encoding: .isoLatin1)) ?? ""
+        var pieces: [String] = [], piece: [Substring] = []
+        for line in text.split(separator: "\n", omittingEmptySubsequences: false) {
+            if line.allSatisfy(\.isWhitespace), piece.count >= 100 {
+                pieces.append(piece.joined(separator: "\n"))
+                piece = []
+            } else { piece.append(line) }
+        }
+        return pieces + [piece.joined(separator: "\n")]
     }
 }

@@ -35,6 +35,8 @@ struct WiniOSApp: App {
 ///   -stikdebug           ask StikDebug for JIT from inside the app (opens the
 ///                        stikdebug://enable-jit link once the app is active, keeps the app
 ///                        running in the background meanwhile) and wait up to 120 s
+///   -builtin-jit         the same with the built-in JIT helper (App/JIT/BuiltInJIT.swift); needs
+///                        a pairing, made once on the JIT screen
 ///   -jit-mprotect        the M0 self-test (mprotect to r-x). Crashes on TXM devices even
 ///                        with working JIT; kept only to show that
 ///   -jit-assisted        debugger-assisted JIT basics + throughput
@@ -97,23 +99,24 @@ enum DiagnosticReport {
 
     /// The JIT screen's test. Blocks while the debugger primes the pool (call it off the
     /// main thread). The message is also in selftest.txt.
-    static func jitTest() -> String {
-        guard claim() else { return "Skipped: another diagnostic run is in progress." }
+    static func jitTest() -> JITTestOutcome {
+        guard claim() else { return JITTestOutcome(result: .skipped, message: "Skipped: another diagnostic run is in progress.") }
         defer { stateLock.withLock { running = false } }
         try? FileManager.default.removeItem(at: out)
         wi_spike_set_log(out.path)
         logHeader(what: "jit test (in app)")
-        let message = safeJITTest()
+        let outcome = safeJITTest()
         log("done")
-        return message
+        return outcome
     }
 
-    private static func safeJITTest() -> String {
+    @discardableResult
+    private static func safeJITTest() -> JITTestOutcome {
         var buffer = [CChar](repeating: 0, count: 600)
         let result = wi_diag_jit_test(4 << 20, &buffer, buffer.count)
         let message = String(cString: buffer)
         log("RESULT jit-test: \(result == WI_DIAG_PASSED ? "pass" : result == WI_DIAG_SKIPPED ? "skipped" : "FAIL"): \(message)")
-        return message
+        return JITTestOutcome(result: result == WI_DIAG_PASSED ? .passed : result == WI_DIAG_SKIPPED ? .skipped : .failed, message: message)
     }
 
     private static func logHeader(what: String) {
@@ -141,6 +144,22 @@ enum DiagnosticReport {
         log("stikdebug: \(asked ? "opened" : "app never became active; did not open") \(JITMonitor.stikDebugURL?.absoluteString ?? "")")
     }
 
+    /// The same for the built-in helper.
+    private static func askBuiltInJIT() {
+        for _ in 0..<75 {
+            let asked = DispatchQueue.main.sync {
+                MainActor.assumeIsolated {
+                    guard UIApplication.shared.applicationState == .active else { return false }
+                    BuiltInJIT.shared.enable()
+                    return true
+                }
+            }
+            if asked { log("built-in jit: asked"); return }
+            usleep(200_000)
+        }
+        log("built-in jit: app never became active; did not ask")
+    }
+
     /// Appends through the C logger so Swift and C lines share one file and clock.
     static func log(_ s: String) {
         s.withCString { wi_spike_log_line($0) }
@@ -150,8 +169,9 @@ enum DiagnosticReport {
         logHeader(what: "args " + args.dropFirst().joined(separator: " "))
 
         if args.contains("-stikdebug") && !wi_jit_debugger_attached() { askStikDebug() }
+        if args.contains("-builtin-jit") && !wi_jit_debugger_attached() { askBuiltInJIT() }
         if !args.contains("-no-wait") {
-            let limit = Double(arg("wait") ?? "") ?? (args.contains("-stikdebug") ? 120 : 30)
+            let limit = Double(arg("wait") ?? "") ?? (args.contains("-stikdebug") || args.contains("-builtin-jit") ? 120 : 30)
             let start = Date()
             while !wi_jit_debugger_attached() && Date().timeIntervalSince(start) < limit { usleep(200_000) }
             log(String(format: "waited %.1f s for a debugger", Date().timeIntervalSince(start)))
