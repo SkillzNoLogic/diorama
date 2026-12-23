@@ -372,3 +372,26 @@ When a game has started, end every Steam process that the game doesn't need; bri
 - When: only after the game has its first window and `SteamAPI_Init` is through, because launch dialogs (first-time setup,
   cloud sync) need the web helper.
 - Also frees a slot and about 80 GB of address space for the game.
+
+## Similar apps: what we can take from them (2026-12-23)
+
+Madeira, Madeira Dock, Playport, Porthole and iDeck (Wine + FEX, GPL-3.0). `thebcd69/bcd-games` is gone (404). Read only: nothing
+of this has been built or run here, and their speed figures are their own. Reports with file references:
+`docs/research/similar-apps-2026-12-23/` (`graphics`, `jit`, `steam`, `wow64`, `speed`).
+
+| Order | Idea | Effort | Remarks |
+|---|---|---|---|
+| 1 | LRCPC2 on (registry `CP 4031`), then `STRONGMEM=1` again | S | checked: Box64 reads it (`hostext_wine.c:34`), uses it only with strongmem (`dynarec_arm64_pass0.h:45`) |
+| 1 | Format list for wined3d's mutable textures, so Metal keeps compression | S | checked: `texture_vk.c:808` sets MUTABLE for typeless formats. Measure with a Metal capture first |
+| 1 | Reserve Chromium's blocks at app start | S | against the web helper's 0x80000003 |
+| 1 | Playport's Wine fixes: job termination, missing-file lookups, CPU topology | S-M | LGPL. Check first that we have each bug |
+| 1 | Setup check: JIT, memory limit | S | the IPA now asks for increased-memory-limit |
+| 2 | Prepare a JIT pool, then detach the debugger | M | Steam plus a game used 384 MB; imported ARM64 programs must stay attached |
+| 2 | Built-in JIT helper (StikJIT), pairing on the phone | M | free accounts need LocalDevVPN |
+| 2 | Keep `steam.exe` between games | S-M | needs the owner's account |
+| 3 | 32-bit programs: 4 GB window per process, wowbox64 with a base register | L, 5-8 weeks | Playport's Wine patches are LGPL |
+| 3 | DXVK on KosmicKrisp, later vkd3d-proton | M + M | not on MoltenVK: `nullDescriptor`, `robustBufferAccess2` missing |
+| later | DXMT | L | conflicts with one unix library per process |
+
+**Not used:** Playport's Steam API emulator (never), Madeira Dock for now (two fixed client builds, private interfaces, account risk),
+Apple's Metal Shader Converter (proprietary), FEX as a second translator. GPL code stays out of `patches/wine` and `patches/box64`.

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Builds an unsigned Diorama.ipa for Sideloadly (Sideloadly does the signing).
+# Builds Diorama.ipa without a certificate for Sideloadly (Sideloadly does the signing).
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -22,6 +22,9 @@ APP="$BUILD/DerivedData/Build/Products/$CONFIG-iphoneos/WiniOS.app"
 rm -rf "$BUILD/Payload" "$BUILD/Diorama.ipa"
 mkdir -p "$BUILD/Payload"
 cp -R "$APP" "$BUILD/Payload/"
+# Signed ad hoc (no certificate, no account): this only records which entitlements the app asks for, above all
+# increased-memory-limit, so that a sideloader can see them. It signs the app again with the user's Apple ID.
+codesign --force --sign - --entitlements App/Resources/WiniOS-FreeTeam.entitlements "$BUILD/Payload/WiniOS.app"
 (cd "$BUILD" && zip -qry Diorama.ipa Payload)
 rm -rf "$BUILD/Payload"
 echo "IPA ready: $(pwd)/$BUILD/Diorama.ipa"
