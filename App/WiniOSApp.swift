@@ -44,7 +44,7 @@ struct WiniOSApp: App {
 ///   -wine-hello          boot Wine (in-process server + __wine_main) and run C:\hello.exe
 ///                        (bundled tests/pe-hello aarch64 build). Wine output: Documents/wine.log.
 ///                        Options: -winedebug=<channels>  -wine-server-debug=<n>
-///                        -wine-jit=none|detach|attached  -wine-jit-mb=<n>  -wine-fresh (new prefix)
+///                        -wine-jit=none|detach|attached|pool  -wine-jit-mb=<n>  -wine-fresh (new prefix)
 ///                        -wine-exe=<file in wine/tests/>  -wine-timeout=<s> (how long to wait for the program, default 90)
 ///                        -wine-env=K=V (repeatable): set an environment variable for Wine and the
 ///                        Windows program (e.g. -wine-env=BOX64_DYNAREC=0 -wine-env=BOX64_LOG=2)
@@ -226,8 +226,8 @@ enum DiagnosticReport {
         var o = wi_wine_default_options()
         // Stay attached by default: with this ntdll every native DLL is primed on load
         // (docs/m2/ntdll-host-hooks.md "Detaching").
-        let jit = arg("wine-jit") ?? (wi_jit_debugger_attached() ? "attached" : "none")
-        o.jit_mode = jit == "attached" ? WI_WINE_JIT_ATTACHED : jit == "detach" ? WI_WINE_JIT_DETACH : WI_WINE_JIT_NONE
+        let jit = arg("wine-jit") ?? (wi_jit_debugger_attached() || wi_wine_jit_pool_ready() ? "attached" : "none")
+        o.jit_mode = wi_wine_jit_mode_named(jit)
         if let mb = arg("wine-jit-mb").flatMap(Int.init) { o.jit_reserve = mb << 20 }
         o.server_debug = Int32(arg("wine-server-debug").flatMap(Int.init) ?? 0)
         let debug = arg("winedebug") ?? "err+all,warn+all,+loaddll,+module,+process"

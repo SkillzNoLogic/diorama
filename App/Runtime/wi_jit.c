@@ -132,7 +132,8 @@ typedef struct {
     size_t len;
 } alias_map;
 
-enum { GROW_INIT, GROW_AHEAD, GROW_BLOCKING, GROW_DETACH };
+enum { GROW_INIT, GROW_AHEAD, GROW_BLOCKING, GROW_DETACH, GROW_POOL };
+#define POOL_STEP ((size_t)64 << 20)   // wi_jit_prepare_pool: per debugger stop
 
 // g_lock guards all of G. It is never held while the debugger is asked for anything
 // (except in wi_jit_init, before the pool exists for anybody else): a thread that
@@ -169,7 +170,7 @@ static struct {
     bool primer_running;
     bool ahead_failed;    // the primer's last try failed; it waits for a blocking grow to succeed
     bool reclaim;
-    bool said_full, said_detached;
+    bool said_full;
     pthread_t primer;
     uint8_t *rx, *rw;
     size_t reserve, chunk, initial, low_water;
@@ -181,7 +182,8 @@ static struct {
     size_t reusable_bytes;
     // statistics
     double prime_s, init_s, grow_s, grow_max_s, wait_s, fixed_s;
-    unsigned grows, grows_blocking, grow_failures, waits;
+    unsigned grows, grows_blocking, grow_failures, waits, refused;
+    size_t refused_bytes;
     size_t fixed_bytes;
     alias_map *maps;
     size_t nmaps, capmaps;
@@ -189,6 +191,8 @@ static struct {
 
 // Facts about the process rather than the pool: they survive wi_jit_shutdown.
 static atomic_bool g_detached;
+static atomic_bool g_left;         // ... and P_TRACED was seen clear since
+static double g_detach_s;
 static atomic_int g_server;        // 0 = not asked yet, 1 = stock StikDebug, 2 = WiniOS lldb server
 static const char *const PRIME_MODES[] = { "byte", "zero", "pair", "byte-raw", "pair-raw" };
 static atomic_int g_prime_mode;    // index into PRIME_MODES, as last accepted by the server
@@ -276,7 +280,7 @@ static bool grow_range(uint8_t *rx, uint8_t *rw, size_t from, size_t n, double *
 
 // Books the result of grow_range. Caller holds g_lock; `line` gets the log text.
 static void grow_done(bool ok, int why, size_t from, size_t n, double total_s, double trap_s, char *line, size_t len) {
-    static const char *const names[] = { "init", "ahead", "blocking", "detach" };
+    static const char *const names[] = { "init", "ahead", "blocking", "detach", "pool" };
     G.prime_s += trap_s;
     if (!ok) {
         G.grow_failures++;
@@ -298,6 +302,7 @@ static void grow_done(bool ok, int why, size_t from, size_t n, double total_s, d
                  atomic_load(&g_server) == 2 ? "lldb server" : "StikDebug", PRIME_MODES[atomic_load(&g_prime_mode)]);
         return;
     }
+    if (why == GROW_POOL) { G.init_s += total_s; return; }   // wi_jit_prepare_pool logs the sum
     G.grows++;
     if (why == GROW_BLOCKING) G.grows_blocking++;
     G.grow_s += total_s;
@@ -467,9 +472,10 @@ const char *wi_jit_init_ex(const wi_jit_options *opts) {
     G.reclaim = opts->reclaim_idle;
     G.reusable = G.reclaim ? calloc(reserve / PAGE, 1) : NULL;
     G.reusable_bytes = 0;
-    G.ahead_failed = G.said_full = G.said_detached = false;
+    G.ahead_failed = G.said_full = false;
     G.prime_s = G.init_s = G.grow_s = G.grow_max_s = G.wait_s = 0;
-    G.grows = G.grows_blocking = G.grow_failures = G.waits = 0;
+    G.grows = G.grows_blocking = G.grow_failures = G.waits = G.refused = 0;
+    G.refused_bytes = 0;
 
     // Nobody else can use the pool before G.init is set, so the lock stays held here.
     double trap_s, t0 = now_s();
@@ -526,7 +532,8 @@ void wi_jit_shutdown(void) {
     G.rx = G.rw = NULL;
     G.reserve = G.chunk = G.initial = G.low_water = G.primed = G.used = G.peak = G.tail = G.reusable_bytes = 0;
     G.prime_s = G.init_s = G.grow_s = G.grow_max_s = G.wait_s = 0;
-    G.grows = G.grows_blocking = G.grow_failures = G.waits = 0;
+    G.grows = G.grows_blocking = G.grow_failures = G.waits = G.refused = 0;
+    G.refused_bytes = 0;
     G.primer_running = G.stop = false;
     pthread_cond_broadcast(&g_grow_done);
     unlock_state();
@@ -576,7 +583,12 @@ wi_jit_block wi_jit_alloc(size_t size, size_t align) {
             // Only the free run at the end of the range reaches past G.primed: the pool has to grow.
             if (atomic_load(&g_detached)) {
                 fail("code cache exhausted (only %zu MB was prepared before detaching)", G.primed >> 20);
-                if (!G.said_detached) { G.said_detached = true; snprintf(line, sizeof(line), "%s", t_err); }
+                G.refused++;
+                G.refused_bytes += size;
+                // the 1st, 2nd, 4th, 8th...: Box64 asks again for every block that it can't store
+                if (!(G.refused & (G.refused - 1)))
+                    snprintf(line, sizeof(line), "%s: %zu KB in use, request %zu KB refused (%u so far); code that finds "
+                             "no room is interpreted (slow)", t_err, G.used >> 10, size >> 10, G.refused);
                 break;
             }
             if (!wait_from) { wait_from = now_s(); G.waits++; }
@@ -793,6 +805,8 @@ bool wi_jit_release_alias(void *addr) {
 
 // ------------------------------------------------------------------ detach, status
 
+#define DETACH_WAIT_S 2.0
+
 bool wi_jit_detach(bool prime_rest) {
     WI_SIGNALS_WAIT;        // this thread owns G.growing for a while
     t_err[0] = 0;
@@ -817,8 +831,18 @@ bool wi_jit_detach(bool prime_rest) {
         unlock_state();
     }
     if (ok) {
+        double t0 = now_s();
+        atomic_store(&g_left, false);
         wi_jit_dbg_detach();
         atomic_store(&g_detached, true);
+        // The debugger resumes the app by detaching from it, so this is normally true at once.
+        bool left;
+        while (!(left = !wi_jit_debugger_attached()) && now_s() - t0 < DETACH_WAIT_S) usleep(2000);
+        atomic_store(&g_left, left);
+        g_detach_s = now_s() - t0;
+        if (!left)
+            logf_("the debugger was asked to leave %.1f s ago and is still attached: it will not be asked for anything again, "
+                  "but signals still go through it", g_detach_s);
     }
     lock_state();
     G.growing = false;
@@ -826,6 +850,49 @@ bool wi_jit_detach(bool prime_rest) {
     unlock_state();
     if (line[0]) logf_("%s", line);
     if (ok && init) logf_("detached: the code cache stays at %zu KB prepared", (from + n) >> 10);
+    return ok;
+}
+
+bool wi_jit_reattach(void) {
+    t_err[0] = 0;
+    if (!atomic_load(&g_detached)) return true;
+    bool attached = wi_jit_debugger_attached();
+    if (!attached) {
+        atomic_store(&g_left, true);
+        return (void)fail("no debugger is attached"), false;
+    }
+    if (!atomic_load(&g_left))
+        return (void)fail("the debugger that was asked to leave has not left"), false;
+    atomic_store(&g_server, 0);     // it may be another kind: ask again
+    atomic_store(&g_detached, false);
+    return true;
+}
+
+bool wi_jit_prepare_pool(size_t total) {
+    WI_SIGNALS_WAIT;
+    t_err[0] = 0;
+    bool ok = true;
+    double t0 = now_s();
+    size_t want = round_up(total, PAGE);
+    lock_state();
+    size_t before = G.primed, end = want < G.reserve ? want : G.reserve;
+    while (G.init && G.primed < end) {
+        if (G.growing) { wait_state(&g_grow_done); continue; }
+        size_t n = end - G.primed;
+        if (!(ok = grow_locked(G.primed + (n < POOL_STEP ? n : POOL_STEP), GROW_POOL))) break;
+    }
+    if (!G.init) {
+        fail("wi_jit_prepare_pool: wi_jit_init not called (or failed)");
+        ok = false;
+    } else if (ok && G.primed < want) {
+        fail("only %zu MB of address space were reserved for code", G.reserve >> 20);
+        ok = false;
+    }
+    if (G.init && G.reclaim) advise(round_up(G.tail, PAGE) / PAGE, G.primed / PAGE, true);
+    size_t primed = G.primed;
+    unlock_state();
+    logf_("pool: %zu MB prepared (+%zu MB in %.3f s)%s%s", primed >> 20, (primed - before) >> 20, now_s() - t0,
+          ok ? "" : ", less than wanted: ", ok ? "" : t_err);
     return ok;
 }
 
@@ -851,6 +918,10 @@ static void fill_status(wi_jit_status *s) {   // caller holds g_lock
     s->grow_max_seconds = G.grow_max_s;
     s->alloc_waits = G.waits;
     s->alloc_wait_seconds = G.wait_s;
+    s->refused = G.refused;
+    s->refused_bytes = G.refused_bytes;
+    s->debugger_left = s->detached && atomic_load(&g_left);
+    s->detach_seconds = g_detach_s;
     s->fixed_bytes = G.fixed_bytes;
     s->fixed_seconds = G.fixed_s;
     s->rx_base = G.rx;
@@ -881,6 +952,8 @@ size_t wi_jit_status_line(char *buf, size_t len) {
     if (!s.initialized)
         return (size_t)snprintf(buf, len, "no code cache; fixed-address code %.1f MB prepared in %.2f s%s",
                                 (double)s.fixed_bytes / 1048576, s.fixed_seconds, s.detached ? "; detached" : "");
+    char end[80] = "";
+    if (s.detached) snprintf(end, sizeof(end), "; detached, %u requests (%zu MB) refused", s.refused, s.refused_bytes >> 20);
     return (size_t)snprintf(buf, len,
         "code cache %.1f of %zu MB prepared (initial %.1f, chunk %.1f, ahead below %.1f), used %.1f MB (peak %.1f), "
         "%u grows (%u blocking, %u failed) in %.2f s (longest %.2f s), init %.2f s, %u allocations waited %.2f s, "
@@ -889,7 +962,7 @@ size_t wi_jit_status_line(char *buf, size_t len) {
         (double)s.low_water / 1048576, (double)s.used / 1048576, (double)s.peak_used / 1048576,
         s.grows, s.grows_blocking, s.grow_failures, s.grow_seconds, s.grow_max_seconds, s.init_seconds,
         s.alloc_waits, s.alloc_wait_seconds, (double)s.reusable / 1048576,
-        (double)s.fixed_bytes / 1048576, s.fixed_seconds, s.prime_seconds, s.detached ? "; detached" : "");
+        (double)s.fixed_bytes / 1048576, s.fixed_seconds, s.prime_seconds, end);
 }
 
 #ifdef WI_JIT_HOST_TEST

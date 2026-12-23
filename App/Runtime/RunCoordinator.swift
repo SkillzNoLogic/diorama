@@ -88,7 +88,7 @@ enum RunStarter {
         record.arguments = arguments
         record.logFile = log.lastPathComponent
         record.screen = screen.text
-        record.jit = jit.debuggerAttached
+        record.jit = jit.debuggerAttached || wi_wine_jit_pool_ready()
         record.pid = getpid()
 
         var request = WineLaunchRequest(prefix: layout.prefix.path, program: program.windowsPath)

@@ -39,6 +39,9 @@ typedef enum {
     WI_WINE_JIT_NONE = 0,      // no code cache (Box64 interpreter); native code is still primed on demand
     WI_WINE_JIT_DETACH = 1,    // prime the code cache, then let the debugger go before Wine starts
     WI_WINE_JIT_ATTACHED = 2,  // prime, and keep the debugger attached (hooks can prepare more)
+    WI_WINE_JIT_POOL = 3,      // prime a large pool, let the debugger go, and run x64 programs at full JIT
+                               // speed out of it (docs/m5/jit-detach.md). Becomes ATTACHED by itself for
+                               // programs that need the debugger: imported ARM64
 } wi_wine_jit_mode;
 
 typedef struct {
@@ -56,6 +59,16 @@ typedef struct {
 } wi_wine_options;
 
 wi_wine_options wi_wine_default_options(void);
+
+/// The mode for "attached", "detach", "pool"; WI_WINE_JIT_NONE for anything else (-wine-jit=<name>).
+wi_wine_jit_mode wi_wine_jit_mode_named(const char *name);
+/// For a setting in the app: from now on a launch that asks for WI_WINE_JIT_ATTACHED gets
+/// WI_WINE_JIT_POOL. Off at start. `bytes` is the pool's size, 0: chosen by the kind of program.
+/// The launch arguments -wine-jit= and -wine-jit-pool-mb= win over it.
+void wi_wine_set_jit_pool(bool on, size_t bytes);
+/// True if an x64 program started now gets JIT although no debugger is attached: the pool of an
+/// earlier launch in this app run is still there. (With a debugger: wi_jit_debugger_attached().)
+bool wi_wine_jit_pool_ready(void);
 
 /// True if the bundle contains ntdll.so, the PE DLLs and the server library.
 bool wi_wine_runtime_present(void);
